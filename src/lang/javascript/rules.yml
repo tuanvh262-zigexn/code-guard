@@ -1,0 +1,90 @@
+# Luật JavaScript / TypeScript / Vue. Nguồn tham khảo: eslint-plugin-no-only-tests, claudekit (MIT).
+rules:
+  - id: js.debugger
+    category: debug
+    languages: [javascript, typescript, vue]
+    pattern: '^\s*debugger\s*;?\s*$'
+    message: Còn lệnh debugger.
+    fix: Xoá trước khi commit.
+    examples:
+      bad: ['  debugger;']
+      good: ['const debuggerEnabled = false']
+
+  - id: js.console
+    severity: warning
+    category: debug
+    languages: [javascript, typescript, vue]
+    files: source
+    exclude: ['scripts/**', 'bin/**', '**/*.config.*']
+    pattern: '\bconsole\.(log|debug|trace|dir)\s*\('
+    message: Còn console.log.
+    fix: Dùng logger của dự án hoặc xoá.
+    examples:
+      bad: ['console.log(user)']
+      good: ['console.error(err)']
+
+  - id: js.test.focused
+    category: test-gaming
+    languages: [javascript, typescript, vue]
+    files: test
+    pattern: '\b(describe|it|test|context|suite|fixture)(\.(concurrent|serial|each))*\.only\s*\(|^\s*f(it|describe)\s*\('
+    message: Test bị .only, các test khác sẽ không chạy.
+    fix: Bỏ .only.
+    examples:
+      bad: ['it.only("works", () => {', 'describe.only("x", () => {', 'fit("x", () => {']
+      good: ['it("works", () => {']
+
+  - id: js.test.skipped
+    category: test-gaming
+    languages: [javascript, typescript, vue]
+    files: test
+    pattern: '\b(it|test|describe|context|suite)(\.(each|concurrent))*\.(skip|skipIf|todo)\b|^\s*x(it|describe|context|test)\s*\('
+    message: Test bị tắt (.skip / xit / .todo).
+    fix: Sửa code hoặc assertion, không tắt test.
+    examples:
+      bad: ['it.skip("x", () => {', 'xit("x", () => {', 'test.todo("x")']
+      good: ['it("skips empty rows", () => {']
+
+  - id: js.empty-catch
+    severity: warning
+    category: reliability
+    languages: [javascript, typescript, vue]
+    pattern: 'catch\s*(\(\s*\w*\s*\))?\s*\{\s*\}'
+    message: catch rỗng nuốt lỗi.
+    fix: Xử lý lỗi hoặc ném lại.
+    examples:
+      bad: ['try { f() } catch (e) {}', '} catch {}']
+      good: ['} catch (e) { report(e) }']
+
+  - id: ts.any
+    severity: warning
+    category: types
+    languages: [typescript, vue]
+    pattern: ':\s*any\b|<any>|\bas\s+any\b|\bas\s+unknown\s+as\b'
+    not_pattern: 'expect\.any\('
+    message: Dùng `any` / ép kiểu kép làm mất kiểm tra kiểu.
+    fix: Khai báo kiểu cụ thể hoặc `unknown` + thu hẹp kiểu.
+    examples:
+      bad: ['function f(x: any) {', 'const y = x as unknown as User']
+      good: ['expect(fn).toHaveBeenCalledWith(expect.any(String))']
+
+  - id: js.eval
+    category: security
+    languages: [javascript, typescript, vue]
+    pattern: '\beval\s*\(|\bnew\s+Function\s*\('
+    message: eval / new Function chạy chuỗi động.
+    fix: Không thực thi chuỗi; dùng bảng tra hàm.
+    examples:
+      bad: ['eval(code)', 'new Function("a", body)']
+      good: ['const fn = handlers[name]']
+
+  - id: js.inner-html
+    severity: warning
+    category: security
+    languages: [javascript, typescript, vue]
+    pattern: '\.innerHTML\s*=|dangerouslySetInnerHTML|\bv-html='
+    message: Gán HTML thô, nguy cơ XSS.
+    fix: Dùng textContent hoặc sanitize trước.
+    examples:
+      bad: ['el.innerHTML = html', '<div v-html="body"></div>']
+      good: ['el.textContent = text']

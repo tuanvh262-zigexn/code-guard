@@ -1,0 +1,546 @@
+//! `codeguard init`: tạo cấu hình và cắm hook / MCP vào Claude Code (gộp, không ghi đè cấu hình cũ).
+
+use crate::config::{CONFIG_FILE, Config};
+use crate::engine::Engine;
+use crate::{git, lang};
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+const CONFIG_TEMPLATE: &str = r#"# Cấu hình codeguard. Bỏ trống mục nào thì dùng mặc định.
+version: 1
+
+# Module ngôn ngữ của dự án (luật chung universal luôn chạy). Có: {available}
+languages: [{languages}]
+
+# Version runtime / framework (init tự tìm từ file dự án; sửa tay nếu sai). Luật theo version dựa vào đây.
+versions:{versions}
+{workspaces}
+# Đổi mức luật: id hoặc tiền tố có `*` -> off | warning | error
+# severity:
+#   js.console: off
+#   ruby.rails.*: warning
+
+# Bỏ qua khi quét (ngoài .gitignore)
+# ignore: ['**/vendor/**', '**/node_modules/**', '**/tmp/**', '**/log/**']
+
+# File AI không được sửa
+# protected_paths: [.codeguard.yml, .codeguard/**, .claude/settings.json, .mcp.json, .git/hooks/**]
+
+# Chặn lệnh shell nguy hiểm
+# bash_guard:
+#   allow: ['^git reset --hard origin/main$']
+#   deny:
+#     - pattern: '\bkubectl\s+apply\b'
+#       message: Deploy phải qua CI.
+"#;
+
+const PROJECT_RULES_TEMPLATE: &str = r#"# Luật riêng của dự án. Mỗi luật nên có ví dụ bad/good; kiểm tra bằng `codeguard rules --test`.
+rules: []
+#  - id: project.no-raw-axios
+#    severity: error            # error chặn, warning chỉ nhắc
+#    languages: [javascript, typescript, vue]
+#    files: source              # all | source | test
+#    exclude: ['src/services/httpClient.ts']
+#    pattern: '\baxios\.(get|post|put|delete|patch)\s*\('
+#    message: Không gọi thẳng axios.
+#    fix: Dùng apiClient trong src/services/httpClient.ts.
+#    examples:
+#      bad: ['axios.get(url)']
+#      good: ['apiClient.get(url)']
+"#;
+
+const PRE_COMMIT: &str =
+    "#!/bin/sh\n# codeguard: chặn vi phạm mới trong file đã stage\nexec codeguard check --staged\n";
+
+fn write_if_missing(root: &Path, rel: &str, body: &str, log: &mut Vec<String>) -> Result<()> {
+    let path = root.join(rel);
+    if path.exists() {
+        log.push(format!("giữ nguyên {rel} (đã có)"));
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, body)?;
+    log.push(format!("tạo {rel}"));
+    Ok(())
+}
+
+fn read_json(path: &Path) -> Result<Value> {
+    if !path.exists() {
+        return Ok(json!({}));
+    }
+    let text = std::fs::read_to_string(path)?;
+    serde_json::from_str(&text)
+        .with_context(|| format!("{} không phải JSON hợp lệ; sửa tay trước", path.display()))
+}
+
+fn write_json(path: &Path, v: &Value) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, serde_json::to_string_pretty(v)? + "\n")?;
+    Ok(())
+}
+
+/// Gộp hook codeguard vào settings của Claude Code; hook đã có thì bỏ qua.
+pub fn merge_claude_hooks(settings: &mut Value) -> Result<bool> {
+    let entries = [
+        (
+            "PreToolUse",
+            Some("Bash|Write|Edit|MultiEdit|NotebookEdit"),
+            "codeguard hook pre-tool-use",
+        ),
+        (
+            "PostToolUse",
+            Some("Write|Edit|MultiEdit|NotebookEdit"),
+            "codeguard hook post-tool-use",
+        ),
+        ("Stop", None, "codeguard hook stop"),
+    ];
+    let obj = settings
+        .as_object_mut()
+        .context("settings phải là object JSON")?;
+    let hooks = obj.entry("hooks").or_insert_with(|| json!({}));
+    let hooks = hooks.as_object_mut().context("`hooks` phải là object")?;
+    let mut changed = false;
+    for (event, matcher, command) in entries {
+        let list = hooks.entry(event).or_insert_with(|| json!([]));
+        let list = list
+            .as_array_mut()
+            .with_context(|| format!("hooks.{event} phải là mảng"))?;
+        let present = list.iter().any(|e| {
+            e.get("hooks").and_then(Value::as_array).is_some_and(|hs| {
+                hs.iter()
+                    .any(|h| h.get("command").and_then(Value::as_str) == Some(command))
+            })
+        });
+        if present {
+            continue;
+        }
+        let mut entry = json!({"hooks": [{"type": "command", "command": command}]});
+        if let Some(m) = matcher {
+            entry["matcher"] = json!(m);
+        }
+        list.push(entry);
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// Module ngôn ngữ có file trong repo, xếp theo số file giảm dần.
+pub struct Options {
+    pub git_hook: bool,
+    pub claude: bool,
+    /// Module chọn sẵn (`--languages`); `None` thì tự nhận diện (và hỏi nếu `ask`).
+    pub languages: Option<Vec<String>>,
+    pub ask: bool,
+}
+
+/// File khai báo dự án: thư mục chứa một trong các file này là một workspace.
+const MANIFESTS: &[&str] = &[
+    "Gemfile",
+    "Gemfile.lock",
+    ".ruby-version",
+    "package.json",
+    "go.mod",
+    "pyproject.toml",
+    "requirements.txt",
+    "composer.json",
+];
+
+/// Workspace tự nhận diện: thư mục (rỗng = gốc) và số file theo module, xếp giảm dần.
+pub struct Detected {
+    pub path: String,
+    pub modules: Vec<(&'static str, usize)>,
+}
+
+/// Tìm workspace theo file khai báo dự án; mỗi file nguồn thuộc workspace sâu nhất chứa nó.
+pub fn detect_workspaces(root: &Path) -> Result<Vec<Detected>> {
+    let engine = Engine::load_with(root, Config::default())?;
+    let files = engine.all_files();
+    let mut dirs = std::collections::BTreeSet::from([String::new()]);
+    for f in &files {
+        let (dir, name) = f.rsplit_once('/').unwrap_or(("", f.as_str()));
+        if MANIFESTS.contains(&name) {
+            dirs.insert(dir.to_string());
+        }
+    }
+    let mut deepest_first: Vec<&String> = dirs.iter().collect();
+    deepest_first.sort_by_key(|d| std::cmp::Reverse(d.len()));
+    let mut counts: BTreeMap<&str, BTreeMap<&'static str, usize>> = BTreeMap::new();
+    for f in &files {
+        let Some(m) = lang::detect(f).and_then(|l| lang::module_of(l.id)) else {
+            continue;
+        };
+        let owner = deepest_first
+            .iter()
+            .find(|d| d.is_empty() || f.starts_with(&format!("{d}/")))
+            .expect("gốc chứa mọi file");
+        *counts
+            .entry(owner.as_str())
+            .or_default()
+            .entry(m.id)
+            .or_default() += 1;
+    }
+    Ok(dirs
+        .iter()
+        .filter_map(|dir| {
+            let mut modules: Vec<_> = counts
+                .get(dir.as_str())
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            modules.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+            (dir.is_empty() || !modules.is_empty()).then(|| Detected {
+                path: dir.clone(),
+                modules,
+            })
+        })
+        .collect())
+}
+
+fn parse_modules(list: &[String]) -> Result<Vec<&'static str>> {
+    list.iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .map(|id| {
+            lang::module(id).map(|m| m.id).with_context(|| {
+                let have: Vec<_> = lang::modules().iter().map(|m| m.id).collect();
+                format!("không có module `{id}` (có: {})", have.join(", "))
+            })
+        })
+        .collect()
+}
+
+/// Chọn module cho một workspace: `--languages` (chỉ cho gốc), hỏi người dùng (Enter = nhận gợi ý), hoặc gợi ý.
+fn choose_modules(
+    ws: &Detected,
+    opts: &Options,
+    ask: &mut dyn FnMut(&str) -> Result<String>,
+) -> Result<Vec<&'static str>> {
+    if let (true, Some(list)) = (ws.path.is_empty(), &opts.languages) {
+        return parse_modules(list);
+    }
+    let suggested: Vec<&str> = ws.modules.iter().map(|(id, _)| *id).collect();
+    if !opts.ask {
+        return Ok(suggested);
+    }
+    let found: Vec<String> = ws
+        .modules
+        .iter()
+        .map(|(id, n)| format!("{id} ({n} file)"))
+        .collect();
+    let available: Vec<&str> = lang::modules().iter().map(|m| m.id).collect();
+    let label = if ws.path.is_empty() {
+        "gốc repo".to_string()
+    } else {
+        format!("workspace `{}`", ws.path)
+    };
+    let answer = ask(&format!(
+        "[{label}] Phát hiện: {}. Có: {}.\nModule dùng [{}]: ",
+        if found.is_empty() {
+            "không có".into()
+        } else {
+            found.join(", ")
+        },
+        available.join(", "),
+        suggested.join(", ")
+    ))?;
+    if answer.trim().is_empty() {
+        return Ok(suggested);
+    }
+    parse_modules(&answer.split(',').map(String::from).collect::<Vec<_>>())
+}
+
+/// Version tìm được trong `dir` cho các module đã chọn, và thành phần luật cần mà chưa tìm thấy.
+fn detect_versions(
+    dir: &Path,
+    modules: &[&str],
+) -> Result<(BTreeMap<String, String>, Vec<String>)> {
+    let mut found = BTreeMap::new();
+    let mut needed = std::collections::BTreeSet::new();
+    for id in modules {
+        let m = lang::module(id).expect("module đã kiểm tra");
+        for (k, v) in (m.detect_versions)(dir) {
+            found.insert(k.to_string(), v);
+        }
+        for r in crate::rule::parse_file(m.rules, m.id)? {
+            needed.extend(r.def.requires.keys().cloned());
+        }
+    }
+    let missing = needed
+        .into_iter()
+        .filter(|k| !found.contains_key(k))
+        .collect();
+    Ok((found, missing))
+}
+
+fn yaml_versions(v: &BTreeMap<String, String>) -> String {
+    let items: Vec<String> = v.iter().map(|(k, v)| format!("{k}: \"{v}\"")).collect();
+    format!("{{{}}}", items.join(", "))
+}
+
+pub fn init(
+    root: &Path,
+    opts: &Options,
+    ask: &mut dyn FnMut(&str) -> Result<String>,
+) -> Result<Vec<String>> {
+    let mut log = Vec::new();
+    if root.join(CONFIG_FILE).exists() {
+        log.push(format!("giữ nguyên {CONFIG_FILE} (đã có)"));
+    } else {
+        let mut root_part = (Vec::new(), BTreeMap::new());
+        let mut sub = String::new();
+        for ws in detect_workspaces(root)? {
+            let modules = choose_modules(&ws, opts, ask)?;
+            let (versions, missing) = detect_versions(&root.join(&ws.path), &modules)?;
+            let label = if ws.path.is_empty() {
+                "(gốc)".to_string()
+            } else {
+                ws.path.clone()
+            };
+            log.push(format!(
+                "{label}: module [{}], version {}",
+                modules.join(", "),
+                yaml_versions(&versions)
+            ));
+            for k in missing {
+                log.push(format!("{label}: chưa tìm thấy version {k}, luật theo version {k} chưa chạy (điền tay trong {CONFIG_FILE})"));
+            }
+            if ws.path.is_empty() {
+                root_part = (modules, versions);
+            } else {
+                sub += &format!(
+                    "  - path: {}\n    languages: [{}]\n    versions: {}\n",
+                    ws.path,
+                    modules.join(", "),
+                    yaml_versions(&versions)
+                );
+            }
+        }
+        let workspaces = if sub.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n# Thư mục con có ngôn ngữ / version riêng (init tự tìm theo Gemfile.lock, package.json...)\nworkspaces:\n{sub}"
+            )
+        };
+        let available: Vec<&str> = lang::modules().iter().map(|m| m.id).collect();
+        let config = CONFIG_TEMPLATE
+            .replace("{available}", &available.join(", "))
+            .replace("{languages}", &root_part.0.join(", "))
+            .replace("{versions}", &format!(" {}", yaml_versions(&root_part.1)))
+            .replace("{workspaces}", &workspaces);
+        write_if_missing(root, CONFIG_FILE, &config, &mut log)?;
+    }
+    write_if_missing(
+        root,
+        ".codeguard/rules/project.yml",
+        PROJECT_RULES_TEMPLATE,
+        &mut log,
+    )?;
+
+    if opts.claude {
+        let mcp_path = root.join(".mcp.json");
+        let mut mcp = read_json(&mcp_path)?;
+        let servers = mcp
+            .as_object_mut()
+            .context(".mcp.json phải là object")?
+            .entry("mcpServers")
+            .or_insert_with(|| json!({}));
+        if servers.get("codeguard").is_none() {
+            servers["codeguard"] = json!({"command": "codeguard", "args": ["serve"]});
+            write_json(&mcp_path, &mcp)?;
+            log.push("thêm MCP server codeguard vào .mcp.json".into());
+        }
+        let settings_path = root.join(".claude/settings.json");
+        let mut settings = read_json(&settings_path)?;
+        if merge_claude_hooks(&mut settings)? {
+            write_json(&settings_path, &settings)?;
+            log.push("thêm hook PreToolUse / PostToolUse / Stop vào .claude/settings.json".into());
+        }
+    }
+
+    if opts.git_hook {
+        let hook = git::hooks_dir(root)?.join("pre-commit");
+        if hook.exists() {
+            log.push(format!(
+                "đã có {}: tự thêm dòng `codeguard check --staged` vào đó",
+                hook.display()
+            ));
+        } else {
+            std::fs::create_dir_all(hook.parent().expect("hooks có thư mục cha"))?;
+            std::fs::write(&hook, PRE_COMMIT)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+            }
+            log.push(format!("tạo git hook {}", hook.display()));
+        }
+    }
+    Ok(log)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gop_hook_khong_trung_va_giu_cau_hinh_cu() {
+        let mut s = json!({"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "other"}]}]}});
+        assert!(merge_claude_hooks(&mut s).unwrap());
+        assert!(!merge_claude_hooks(&mut s).unwrap());
+        assert_eq!(s["model"], "x");
+        assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            s["hooks"]["PreToolUse"][0]["matcher"],
+            "Bash|Write|Edit|MultiEdit|NotebookEdit"
+        );
+    }
+
+    #[test]
+    fn init_tao_file_va_chay_lai_khong_doi() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("app")).unwrap();
+        std::fs::write(d.path().join("app/a.rb"), "x = 1\n").unwrap();
+        std::fs::write(d.path().join("app/b.rb"), "x = 1\n").unwrap();
+        std::fs::write(d.path().join("app/c.ts"), "x = 1\n").unwrap();
+        std::fs::write(d.path().join(".ruby-version"), "3.3.3\n").unwrap();
+        let opts = Options {
+            git_hook: false,
+            claude: true,
+            languages: None,
+            ask: false,
+        };
+        let mut no_ask = |_: &str| -> Result<String> { panic!("không được hỏi") };
+        let log = init(d.path(), &opts, &mut no_ask).unwrap();
+        assert!(
+            log.iter()
+                .any(|l| l.contains("chưa tìm thấy version rails")),
+            "{log:?}"
+        );
+        let cfg = std::fs::read_to_string(d.path().join(".codeguard.yml")).unwrap();
+        assert!(cfg.contains("languages: [ruby, javascript]"), "{cfg}");
+        let mcp = read_json(&d.path().join(".mcp.json")).unwrap();
+        assert_eq!(mcp["mcpServers"]["codeguard"]["args"][0], "serve");
+        let log = init(d.path(), &opts, &mut no_ask).unwrap();
+        assert!(log.iter().all(|l| l.starts_with("giữ nguyên")), "{log:?}");
+        assert!(cfg.contains("ruby: \"3.3.3\""), "{cfg}");
+        // Template cấu hình phải nạp được; luật cần version rails bị bỏ qua và báo lý do.
+        let e = crate::engine::Engine::load(d.path()).unwrap();
+        assert!(
+            e.workspace_of("a.rb")
+                .skipped
+                .iter()
+                .any(|(id, why)| id == "ruby.rails.update-attributes" && why.contains("rails"))
+        );
+        assert!(
+            e.workspace_of("a.rb")
+                .skipped
+                .iter()
+                .any(|(id, why)| id == "ruby.compat.dig" && why.contains("không thoả"))
+        );
+    }
+
+    #[test]
+    fn init_tim_workspace_monorepo() {
+        let d = tempfile::tempdir().unwrap();
+        let w = |rel: &str, body: &str| {
+            let p = d.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        let lock = |rails: &str, ruby: &str| {
+            format!("GEM\n  specs:\n    rails ({rails})\n\nRUBY VERSION\n   ruby {ruby}p0\n")
+        };
+        w("legacy/Gemfile.lock", &lock("3.2.22", "2.1.5"));
+        w("legacy/app/a.rb", "x\n");
+        w("api/Gemfile.lock", &lock("7.1.3.4", "3.3.3"));
+        w("api/app/a.rb", "x\n");
+        w(
+            "frontend/package.json",
+            r#"{"engines": {"node": ">=20"}, "dependencies": {"vue": "^3.4.0"}}"#,
+        );
+        w("frontend/src/a.ts", "x\n");
+        w("frontend/node_modules/x/package.json", "{}");
+        w("frontend/node_modules/x/i.js", "x\n");
+        w("docs/package.json", "{}"); // không có file nguồn: không thành workspace
+        w("scripts/run.sh", "x\n");
+        let found: Vec<(String, Vec<&str>)> = detect_workspaces(d.path())
+            .unwrap()
+            .into_iter()
+            .map(|w| (w.path, w.modules.into_iter().map(|(m, _)| m).collect()))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                (String::new(), vec![]),
+                ("api".into(), vec!["ruby"]),
+                ("frontend".into(), vec!["javascript"]),
+                ("legacy".into(), vec!["ruby"]),
+            ]
+        );
+        let opts = Options {
+            git_hook: false,
+            claude: false,
+            languages: None,
+            ask: false,
+        };
+        let mut no_ask = |_: &str| -> Result<String> { panic!("không được hỏi") };
+        init(d.path(), &opts, &mut no_ask).unwrap();
+        let cfg = std::fs::read_to_string(d.path().join(".codeguard.yml")).unwrap();
+        assert!(cfg.contains("  - path: legacy\n    languages: [ruby]\n    versions: {rails: \"3.2.22\", ruby: \"2.1.5\"}"), "{cfg}");
+        assert!(
+            cfg.contains("versions: {node: \"20\", vue: \"3.4.0\"}"),
+            "{cfg}"
+        );
+        let e = crate::engine::Engine::load(d.path()).unwrap();
+        let ids = |rel: &str, t: &str| -> Vec<String> {
+            e.scan_text(rel, t, crate::rule::Stage::Ci)
+                .into_iter()
+                .map(|f| f.rule_id)
+                .collect()
+        };
+        assert_eq!(
+            ids("legacy/app/b.rb", "x = u&.name\n"),
+            vec!["ruby.compat.safe-navigation"]
+        );
+        assert!(ids("api/app/b.rb", "x = u&.name\n").is_empty());
+    }
+
+    #[test]
+    fn init_hoi_ngon_ngu() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.rb"), "x\n").unwrap();
+        let opts = Options {
+            git_hook: false,
+            claude: false,
+            languages: None,
+            ask: true,
+        };
+        let asked = std::cell::RefCell::new(String::new());
+        let mut ask = |q: &str| -> Result<String> {
+            *asked.borrow_mut() = q.to_string();
+            Ok("python".into())
+        };
+        init(d.path(), &opts, &mut ask).unwrap();
+        assert!(
+            asked.borrow().contains("ruby (1 file)"),
+            "{}",
+            asked.borrow()
+        );
+        let cfg = std::fs::read_to_string(d.path().join(".codeguard.yml")).unwrap();
+        assert!(cfg.contains("languages: [python]"));
+        let bad = Options {
+            languages: Some(vec!["cobol".into()]),
+            ..opts
+        };
+        let d2 = tempfile::tempdir().unwrap();
+        assert!(init(d2.path(), &bad, &mut ask).is_err());
+    }
+}

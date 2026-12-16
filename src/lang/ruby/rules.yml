@@ -1,0 +1,174 @@
+# Luật Ruby / Rails. Nguồn tham khảo: rubocop, rubocop-rspec (MIT).
+rules:
+  - id: ruby.debugger
+    category: debug
+    languages: [ruby, erb]
+    pattern: '\b(binding\.(pry|irb|b|break|console|remote_pry|pry_remote)|byebug|remote_byebug|save_and_open_page|save_and_open_screenshot)\b|^\s*debugger\s*$'
+    message: Còn lệnh debug.
+    fix: Xoá lệnh debug trước khi commit.
+    examples:
+      bad: ['    binding.pry', 'byebug', '  debugger', '<% binding.irb %>']
+      good: ['logger.debug("x")']
+
+  - id: ruby.rescue-nil
+    category: reliability
+    languages: [ruby, erb]
+    pattern: '\brescue\s+nil\b'
+    message: '`rescue nil` nuốt mọi lỗi, bug chạy tiếp với giá trị nil.'
+    fix: Rescue đúng lớp lỗi dự kiến và xử lý rõ ràng; không biết thì để lỗi lộ ra.
+    examples:
+      bad: ['x = Integer(v) rescue nil', 'rescue nil']
+      good: ['rescue ArgumentError => e']
+
+  - id: ruby.rescue-modifier
+    severity: warning
+    category: reliability
+    languages: [ruby, erb]
+    pattern: '\S\s+rescue\s+\S'
+    not_pattern: '\brescue\s+nil\b'
+    message: '`x rescue y` bắt mọi StandardError, che lỗi thật.'
+    fix: Dùng begin/rescue với lớp lỗi cụ thể.
+    examples:
+      bad: ['val = JSON.parse(s) rescue {}']
+      good: ['  rescue JSON::ParserError => e']
+
+  - id: ruby.rescue-exception
+    category: reliability
+    languages: [ruby]
+    pattern: '\brescue\s+(::)?Exception\b'
+    message: Rescue `Exception` bắt cả Interrupt/NoMemoryError/SignalException.
+    fix: Rescue StandardError hoặc lớp lỗi cụ thể.
+    examples:
+      bad: ['rescue Exception => e']
+      good: ['rescue StandardError => e']
+
+  - id: ruby.empty-rescue
+    severity: warning
+    category: reliability
+    languages: [ruby]
+    pattern: '\brescue(\s+[A-Z][\w:]*)?(\s*=>\s*\w+)?\s*;\s*end\b'
+    message: Rescue rỗng nuốt lỗi.
+    fix: Xử lý lỗi hoặc ghi log + báo Sentry.
+    examples:
+      bad: ['begin; foo; rescue StandardError; end']
+      good: ['begin; foo; rescue StandardError => e; log(e); end']
+
+  - id: ruby.test.focused
+    category: test-gaming
+    languages: [ruby]
+    files: test
+    pattern: '^\s*(fit|fdescribe|fcontext|fspecify|fexample|ffeature|fscenario)\b|,\s*focus:\s*true\b|,\s*:focus\b'
+    message: Spec bị focus, các spec khác sẽ không chạy.
+    fix: Bỏ focus.
+    examples:
+      bad: ['  fit "works" do', 'describe User, focus: true do']
+      good: ['  it "works" do']
+
+  - id: ruby.test.skipped
+    category: test-gaming
+    languages: [ruby]
+    files: test
+    pattern: '^\s*x(it|describe|context|specify|example|feature|scenario)\b|^\s*(skip|pending)\b\s*(\(|["'']|$)|,\s*skip:\s*(true|["''])'
+    message: Spec bị tắt (xit / skip / pending).
+    fix: Sửa code hoặc sửa assertion, không tắt spec.
+    examples:
+      bad: ['  xit "works" do', '    skip "chưa làm"', '  pending', 'it "x", skip: true do']
+      good: ['  it "skips invalid rows" do']
+
+  - id: ruby.rails.sql-interpolation
+    category: security
+    languages: [ruby]
+    pattern: '\.(where|order|reorder|group|having|joins|select|pluck|find_by_sql|exists\?|from|lock|count_by_sql|delete_all|update_all)\s*\(?\s*"[^"]*#\{'
+    message: Nội suy chuỗi trong SQL, nguy cơ SQL injection.
+    fix: 'Dùng placeholder `where("a = ?", v)` hoặc hash `where(a: v)`.'
+    examples:
+      bad: ['User.where("name = ''#{params[:name]}''")', 'scope.order("#{col} desc")']
+      good: ['User.where("name = ?", name)']
+
+  - id: ruby.rails.html-safe
+    severity: warning
+    category: security
+    languages: [ruby, erb]
+    pattern: '\.html_safe\b|\braw\s*\(|<%=='
+    message: Tắt escape HTML, nguy cơ XSS.
+    fix: Chỉ dùng với nội dung đã sanitize; ưu tiên `sanitize` / `safe_join`.
+    examples:
+      bad: ['<%= raw(@body) %>', 'msg.html_safe', '<%== @x %>']
+      good: ['<%= sanitize(@body) %>']
+
+  - id: ruby.rails.skip-validation
+    severity: warning
+    category: reliability
+    languages: [ruby]
+    pattern: '\.(update_column|update_columns|update_all|delete_all|insert_all|upsert_all)\b|\bsave!?\s*\(\s*validate:\s*false'
+    message: Bỏ qua validation/callback của model.
+    fix: Dùng update/save thường, trừ khi chủ đích bỏ qua (ghi rõ lý do).
+    examples:
+      bad: ['user.update_column(:name, x)', 'user.save(validate: false)']
+      good: ['user.update!(name: x)']
+
+  - id: ruby.eval
+    category: security
+    languages: [ruby]
+    pattern: '\beval\s*\(|\b(instance|class|module)_eval\s*\(\s*["'']'
+    message: eval chuỗi động.
+    fix: Dùng public_send / define_method với danh sách cho phép.
+    examples:
+      bad: ['eval(code)', 'klass.class_eval("def #{n}; end")']
+      good: ['klass.class_eval do']
+
+  # --- Luật theo version (chỉ chạy khi version dự án khớp `requires`) -------
+  - id: ruby.compat.safe-navigation
+    category: compat
+    languages: [ruby]
+    requires: {ruby: "<2.3"}
+    pattern: '\w&\.\w'
+    message: Ruby < 2.3 chưa có toán tử `&.` (lỗi cú pháp khi chạy).
+    fix: Dùng `x && x.foo` hoặc `x.try(:foo)`.
+    examples:
+      bad: ['name = user&.name']
+      good: ['ok = a && b.name']
+
+  - id: ruby.compat.dig
+    category: compat
+    languages: [ruby]
+    requires: {ruby: "<2.3"}
+    pattern: '\.dig\('
+    message: Ruby < 2.3 chưa có Hash#dig / Array#dig.
+    fix: Truy cập từng tầng có kiểm tra nil.
+    examples:
+      bad: ['v = params.dig(:a, :b)']
+      good: ['v = params[:a] && params[:a][:b]']
+
+  - id: ruby.compat.yield-self
+    category: compat
+    languages: [ruby]
+    requires: {ruby: "<2.5"}
+    pattern: '\.yield_self\b|\.then\s*(\{|do\b)'
+    message: Ruby < 2.5 chưa có yield_self / then.
+    fix: Gán biến tạm rồi gọi tiếp.
+    examples:
+      bad: ['x.yield_self { |v| v + 1 }', 'x.then { |v| v }']
+      good: ['promise.then_call']
+
+  - id: ruby.rails.update-attributes
+    category: compat
+    languages: [ruby]
+    requires: {rails: ">=6.1"}
+    pattern: '\.update_attributes!?\b'
+    message: Rails 6.1 đã bỏ update_attributes.
+    fix: Dùng update / update!.
+    examples:
+      bad: ['user.update_attributes(name: x)']
+      good: ['user.update(name: x)']
+
+  - id: ruby.rails.filter-callbacks
+    category: compat
+    languages: [ruby]
+    requires: {rails: ">=5.1"}
+    pattern: '^\s*(before|after|around|skip_before|skip_after|skip_around|prepend_before)_filter\b'
+    message: Rails 5.1 đã bỏ *_filter.
+    fix: Dùng before_action / after_action / around_action.
+    examples:
+      bad: ['  before_filter :authenticate']
+      good: ['  before_action :authenticate']

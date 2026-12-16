@@ -1,0 +1,12 @@
+services:
+  dev:
+    build: .
+    volumes:
+      - .:/app
+      - cargo-registry:/usr/local/cargo/registry
+      - target:/app/target
+    command: cargo test
+
+volumes:
+  cargo-registry:
+  target:

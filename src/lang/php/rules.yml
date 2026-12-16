@@ -1,0 +1,32 @@
+# Luật PHP.
+rules:
+  - id: php.debug
+    category: debug
+    languages: [php]
+    pattern: '(^|[^>\w$])(var_dump|dd|dump)\s*\('
+    message: Còn lệnh debug.
+    fix: Xoá trước khi commit.
+    examples:
+      bad: ['var_dump($x);', 'dd($user);']
+      good: ['$logger->debug($x);']
+
+  - id: php.eval
+    category: security
+    languages: [php]
+    pattern: '(^|[^>\w$])eval\s*\('
+    message: eval chuỗi động.
+    fix: Không thực thi chuỗi.
+    examples:
+      bad: ['eval($code);']
+      good: ['$parser->evaluate($x);']
+
+  - id: php.shell
+    severity: warning
+    category: security
+    languages: [php]
+    pattern: '(^|[^>\w$])(shell_exec|system|passthru|popen|proc_open|exec)\s*\('
+    message: Chạy lệnh shell.
+    fix: Dùng escapeshellarg hoặc tránh gọi shell.
+    examples:
+      bad: ['exec("ls " . $dir);', 'shell_exec($cmd);']
+      good: ['$pdo->exec($sql);']

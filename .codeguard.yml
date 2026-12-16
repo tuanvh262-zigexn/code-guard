@@ -1,0 +1,3 @@
+version: 1
+languages: []
+ignore: [target/**, "**/rules.yml", rules/**, src/bash.rs, src/lang/mod.rs, README.md]

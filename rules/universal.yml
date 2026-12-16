@@ -1,0 +1,162 @@
+# Luật áp cho mọi ngôn ngữ. Mỗi luật có ví dụ bad/good; `codeguard rules --test` kiểm tra chúng.
+# Nguồn tham khảo: gitleaks (MIT), pre-commit-hooks (MIT), claudekit (MIT), rubocop (MIT).
+rules:
+  # --- Bí mật ---------------------------------------------------------------
+  - id: universal.secret.private-key
+    category: security
+    scope: any
+    pattern: '-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY( BLOCK)?-----'
+    message: Khoá bí mật (private key) nằm trong code.
+    fix: Lưu ở Secret Manager / biến môi trường, không commit.
+    examples:
+      bad: ['-----BEGIN RSA PRIVATE KEY-----', '-----BEGIN OPENSSH PRIVATE KEY-----']
+      good: ['-----BEGIN PUBLIC KEY-----']
+
+  - id: universal.secret.aws-access-key
+    category: security
+    scope: any
+    pattern: '\b((A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16})\b'
+    message: AWS access key nằm trong code.
+    fix: Dùng IAM role / biến môi trường; key đã lộ thì vô hiệu hoá ngay.
+    examples:
+      bad: ['aws_key = "AKIAZ2Z3Z4Z5Z6Z7Z2Z3"']
+      good: ['aws_key = ENV.fetch("AWS_ACCESS_KEY_ID")']
+
+  - id: universal.secret.github-token
+    category: security
+    scope: any
+    pattern: '\b(ghp|gho|ghu|ghs|ghr)_[0-9a-zA-Z]{36}\b|\bgithub_pat_\w{82}\b'
+    message: GitHub token nằm trong code.
+    fix: Dùng biến môi trường; token đã lộ thì revoke.
+    examples:
+      bad: ['token: ghp_abcdefghijklmnopqrstuvwxyz0123456789']
+      good: ['token: ${{ secrets.GITHUB_TOKEN }}']
+
+  - id: universal.secret.gcp-api-key
+    category: security
+    scope: any
+    pattern: '\bAIza[\w-]{35}\b'
+    message: Google API key nằm trong code.
+    fix: Dùng Secret Manager / biến môi trường.
+    examples:
+      bad: ['key = "AIzaSyA1234567890abcdefghijklmnopqrstuv"']
+      good: ['key = ENV["GOOGLE_API_KEY"]']
+
+  - id: universal.secret.slack
+    category: security
+    scope: any
+    pattern: 'xox[baprs]-[0-9A-Za-z-]{10,}|hooks\.slack\.com/(services|workflows|triggers)/[A-Za-z0-9+/]{20,}'
+    message: Slack token / webhook nằm trong code.
+    fix: Dùng biến môi trường.
+    examples:
+      bad: ['url = "https://hooks.slack.com/services/T0000000/B0000000/XXXXXXXXXXXXXXXXXXXXXXXX"', 'SLACK=xoxb-1234567890-abcdef']
+      good: ['url = ENV["SLACK_WEBHOOK_URL"]']
+
+  - id: universal.secret.api-provider-key
+    category: security
+    scope: any
+    pattern: '\b(sk|rk)_(live|prod)_[a-zA-Z0-9]{10,99}\b|\bsk-ant-(api|admin)\d{2}-[\w-]{40,}|\bsk-(proj-)?[A-Za-z0-9_-]{20,}T3BlbkFJ[A-Za-z0-9_-]{20,}'
+    message: API key của Stripe / Anthropic / OpenAI nằm trong code.
+    fix: Dùng biến môi trường; key đã lộ thì vô hiệu hoá ngay.
+    examples:
+      bad: ['stripe = "sk_live_abcdefghijklmnop1234"', 'k = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH"']
+      good: ['stripe = "sk_test_placeholder"']
+
+  - id: universal.secret.generic-assignment
+    severity: warning
+    category: security
+    files: source
+    pattern: '(?i)(api[_-]?key|secret|token|passw(or)?d|private[_-]?key|access[_-]?key)["'']?\s*(:|=>|=)\s*["''][^"''\s]{16,}["'']'
+    not_pattern: '(?i)(example|dummy|placeholder|changeme|change_me|your[_-]|xxx|sample|fake|<|\$\{|\{\{)'
+    message: Có vẻ là bí mật được gán cứng (khoá/mật khẩu/token).
+    fix: Đọc từ biến môi trường / Secret Manager.
+    examples:
+      bad: ['api_key = "Zx81kPq0LmN3vB7wQ2rT"', 'password: "s3cr3tP4ssw0rd!x9Q"']
+      good: ['api_key = ENV.fetch("API_KEY")', 'password: "your-password-here-xx"']
+
+  # --- Hợp nhất git ------------------------------------------------------------
+  - id: universal.vcs.conflict-marker
+    category: reliability
+    scope: any
+    pattern: '^(<<<<<<<|>>>>>>>)( |$)'
+    message: Còn dấu xung đột merge.
+    fix: Giải quyết xung đột rồi xoá dấu <<<<<<< / >>>>>>>.
+    examples:
+      bad: ['<<<<<<< HEAD', '>>>>>>> feature/x']
+      good: ['a <<< b']
+
+  # --- Dấu vết AI viết dở -----------------------------------------------------
+  - id: universal.ai.elided-code
+    category: ai-slop
+    scope: comment
+    pattern: '(?i)(\.{3}|…)\s*(rest|remaining|existing|other|previous|unchanged|same)\b|\b(omitted|truncated|elided)\s+for\s+brevity\b|\bfor brevity\b|\brest of (the )?(code|implementation|file|function|method|class|logic)\b.*(\.{3}|…|unchanged|here|remains|as before)|\bexisting (code|implementation|logic)\s*(\.{3}|…|here|unchanged|remains|goes here)'
+    message: Comment thay cho code bị lược bỏ ("... existing code ..."). Code thật đã bị xoá hoặc chưa được viết.
+    fix: Viết đầy đủ code; khi sửa file chỉ thay đúng đoạn cần đổi.
+    examples:
+      bad: ['// ... existing code ...', '# ... rest of the method unchanged', '// rest of the implementation here', '/* omitted for brevity */']
+      good: ['// keep compatibility with existing code paths', '# rest of the code handles retries']
+
+  - id: universal.ai.todo-implement
+    severity: warning
+    category: ai-slop
+    scope: comment
+    pattern: '(?i)\b(TODO|FIXME|XXX)\b:?.*\b(implement|fill in|your code|logic here|add (the )?logic|real implementation)|\byour code (goes )?here\b'
+    message: Chỗ để trống chờ viết code (TODO implement / your code here).
+    fix: Viết code thật, hoặc ghi rõ ticket theo dõi.
+    examples:
+      bad: ['# TODO: implement this', '// your code here']
+      good: ['# TODO(#123): tách hàm khi có API mới']
+
+  # --- Lách kiểm tra ----------------------------------------------------------
+  - id: universal.bypass.lint-suppress
+    category: bypass
+    scope: any
+    languages: [ruby, erb, javascript, typescript, vue, python, go, php, rust, csharp, java, shell]
+    pattern: '(eslint-disable|@ts-ignore|@ts-nocheck|@ts-expect-error|rubocop:disable|rubocop:todo|\bnoqa\b|type:\s*ignore|\bnolint\b|NOSONAR|nosemgrep|pragma: no cover|istanbul ignore|c8 ignore|@SuppressWarnings|#\[allow\(|#pragma warning disable|phpcs:ignore|@phpstan-ignore|:nocov:|gitleaks:allow|pragma: allowlist secret)'
+    message: Tắt cảnh báo lint/type/analyzer ngay trong code.
+    fix: Sửa nguyên nhân. Nếu thật sự cần, người review thêm `codeguard-allow universal.bypass.lint-suppress -- <lý do>`.
+    examples:
+      bad: ['# rubocop:disable Metrics/AbcSize', '// eslint-disable-next-line no-console', 'x = 1  # noqa', '// @ts-ignore']
+      good: ['# rubocop config ở .rubocop.yml']
+
+  - id: universal.bypass.codeguard-allow
+    category: bypass
+    scope: any
+    stages: [edit]
+    pattern: 'codeguard-allow'
+    message: AI không được tự thêm codeguard-allow.
+    fix: Sửa vi phạm; nếu là ngoại lệ thật, báo người dùng để họ tự thêm.
+    examples:
+      bad: ['# codeguard-allow ruby.rescue-nil -- tạm']
+      good: ['# ghi chú bình thường']
+
+  # --- Gian lận test ----------------------------------------------------------
+  - id: universal.test.skipped
+    category: test-gaming
+    files: test
+    pattern: '@Disabled\w*|@Ignore\b|#\[\s*ignore\b|\[(Fact|Theory)\s*\([^)]*Skip\s*=|\[Ignore\b|markTestSkipped\s*\('
+    message: Test bị tắt (skip/ignore).
+    fix: Sửa code hoặc sửa assertion, không tắt test.
+    examples:
+      bad: ['@Disabled("flaky")', '#[ignore]', '[Fact(Skip = "later")]']
+      good: ['@Test']
+
+  - id: universal.test.trivial-assertion
+    category: test-gaming
+    files: test
+    pattern: 'expect\(\s*true\s*\)\.(toBe|toEqual)\(\s*true\s*\)|\bassert\s+True\s*$|assertTrue\(\s*true\s*\)|expect\(true\)\.to\s+(eq|be)\(?\s*true|assert_equal\(?\s*true\s*,\s*true|assert\.True\(t,\s*true\)'
+    message: Assertion luôn đúng, test không kiểm tra gì.
+    fix: Assert kết quả thật của code đang test.
+    examples:
+      bad: ['expect(true).toBe(true)', 'expect(true).to eq(true)', '    assert True']
+      good: ['expect(result).toBe(true)']
+
+  # --- Bảo mật ---------------------------------------------------------------
+  - id: universal.security.tls-verify-off
+    category: security
+    pattern: '(?i)(verify\s*=\s*False\b|InsecureSkipVerify:\s*true|VERIFY_NONE\b|rejectUnauthorized:\s*false|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*[''"]?0|CURLOPT_SSL_VERIFYPEER,\s*(false|0))'
+    message: Tắt kiểm tra chứng chỉ TLS.
+    fix: Giữ kiểm tra chứng chỉ; cấu hình CA đúng thay vì tắt.
+    examples:
+      bad: ['requests.get(url, verify=False)', 'http.verify_mode = OpenSSL::SSL::VERIFY_NONE', 'InsecureSkipVerify: true,']
+      good: ['requests.get(url, verify=True)']

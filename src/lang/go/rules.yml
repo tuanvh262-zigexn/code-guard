@@ -1,0 +1,36 @@
+# Luật Go.
+rules:
+  - id: go.discarded-error
+    severity: warning
+    category: reliability
+    languages: [go]
+    pattern: '^\s*_\s*=\s*\w*[eE]rr\w*\s*$'
+    message: Bỏ qua lỗi bằng `_ = err`.
+    fix: Xử lý hoặc trả lỗi lên trên.
+    examples:
+      bad: ['	_ = err']
+      good: ['	if err != nil { return err }']
+
+  - id: go.test.skipped
+    category: test-gaming
+    languages: [go]
+    files: test
+    pattern: '\bt\.Skip(f|Now)?\('
+    message: Test bị tắt (t.Skip).
+    fix: Sửa code hoặc assertion, không tắt test.
+    examples:
+      bad: ['	t.Skip("flaky")']
+      good: ['	t.Run("x", func(t *testing.T) {']
+
+  - id: go.debug-print
+    severity: warning
+    category: debug
+    languages: [go]
+    files: source
+    exclude: ['cmd/**', '**/main.go']
+    pattern: '\bfmt\.Print(ln|f)?\('
+    message: In ra stdout bằng fmt.Print trong code thư viện.
+    fix: Dùng logger của dự án.
+    examples:
+      bad: ['	fmt.Println(x)']
+      good: ['	fmt.Sprintf("%d", x)']

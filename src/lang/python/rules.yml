@@ -1,0 +1,65 @@
+# Luật Python. Nguồn tham khảo: pre-commit-hooks, pygrep-hooks (MIT).
+rules:
+  - id: py.debugger
+    category: debug
+    languages: [python]
+    pattern: '\bbreakpoint\(\)|\b(i?pdb|pudb)\.set_trace\(\)|^\s*import\s+(i?pdb|pudb)\b'
+    message: Còn lệnh debug.
+    fix: Xoá trước khi commit.
+    examples:
+      bad: ['breakpoint()', 'import pdb; pdb.set_trace()']
+      good: ['logger.debug(x)']
+
+  - id: py.bare-except
+    severity: warning
+    category: reliability
+    languages: [python]
+    pattern: '^\s*except\s*:'
+    message: '`except:` bắt cả KeyboardInterrupt/SystemExit.'
+    fix: Bắt lớp lỗi cụ thể.
+    examples:
+      bad: ['    except:']
+      good: ['    except ValueError:']
+
+  - id: py.except-pass
+    category: reliability
+    languages: [python]
+    pattern: '^\s*except(\s+[\w.(), ]+)?(\s+as\s+\w+)?\s*:\s*(pass|\.\.\.)\s*$'
+    message: Bắt lỗi rồi bỏ qua.
+    fix: Xử lý lỗi hoặc ghi log.
+    examples:
+      bad: ['    except Exception: pass', '    except (A, B) as e: ...']
+      good: ['    except ValueError as e: log(e)']
+
+  - id: py.test.skipped
+    category: test-gaming
+    languages: [python]
+    files: test
+    pattern: '@pytest\.mark\.(skip|skipif|xfail)\b|@unittest\.skip|\bpytest\.skip\('
+    message: Test bị tắt (skip / xfail).
+    fix: Sửa code hoặc assertion, không tắt test.
+    examples:
+      bad: ['@pytest.mark.skip(reason="later")', '@unittest.skip("x")']
+      good: ['@pytest.mark.parametrize("x", [1])']
+
+  - id: py.eval
+    severity: warning
+    category: security
+    languages: [python]
+    pattern: '(^|[^.\w])(eval|exec)\s*\('
+    message: eval/exec chuỗi động.
+    fix: Dùng ast.literal_eval hoặc bảng tra hàm.
+    examples:
+      bad: ['eval(expr)', 'x = exec(code)']
+      good: ['cursor.execute(sql)', 'ast.literal_eval(s)']
+
+  - id: py.shell-true
+    severity: warning
+    category: security
+    languages: [python]
+    pattern: 'subprocess\.\w+\(.*shell\s*=\s*True'
+    message: subprocess với shell=True, nguy cơ chèn lệnh.
+    fix: Truyền list tham số, shell=False.
+    examples:
+      bad: ['subprocess.run(cmd, shell=True)']
+      good: ['subprocess.run(["ls", path])']
