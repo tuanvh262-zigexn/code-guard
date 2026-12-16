@@ -114,7 +114,10 @@ Luật cho version mà binary chưa có: thêm vào `.codeguard/rules/` của d�
     (`curl -o`, `sort -o`, `git diff --output`).
   - Xoá / đổi tên / chép đè cả thư mục có chứa file được bảo vệ, kể cả qua `find` (theo bộ lọc tên).
   - `| sh`, tên lệnh động, lớp bọc (`bundle exec`, `uv run`, `flock`...), tiền tố tham số dài.
-  - Biến môi trường đổi cấu hình git (`GIT_CONFIG_*`, `GIT_EXTERNAL_DIFF`, `HOME` trước `git`).
+  - Biến môi trường đổi cấu hình git (`GIT_CONFIG_*`, `GIT_EXTERNAL_DIFF`, `HOME` trước `git`) hoặc tắt hook
+    (`HUSKY=0`, `SKIP=`), `pre-commit` / `husky uninstall`. Editor / pager / ssh thông dụng (`GIT_PAGER=cat`,
+    `GIT_EDITOR=true`) được cho qua.
+  - `cd` trong subshell `( ... )` không ảnh hưởng đoạn sau; `git -C dir`, `env -C dir` đổi thư mục chạy.
   - Đích ghi / xoá không giải được thì chặn: `> "$OUT"` với biến lạ bị chặn, và `xargs` kèm lệnh ghi file cũng bị
     chặn (dùng `find -exec` để guard kiểm được).
 - Chưa xử lý: alias / hàm shell, `rsync --delete`, giải nén (`tar x`, `unzip`) đè file, ghi bằng chương trình tự

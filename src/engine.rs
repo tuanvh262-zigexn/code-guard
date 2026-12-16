@@ -357,12 +357,27 @@ impl Engine {
     /// Dùng để biết xoá / đổi tên / chép đè cả một thư mục có đụng tới file được bảo vệ không.
     pub fn protected_files(&self) -> Result<Vec<PathBuf>> {
         let root = &self.canon_root;
+        // Chỗ đặt file guard / hook quen thuộc ở gốc repo, kể cả khi bị gitignore (`.claude/`).
+        let mut known = Vec::new();
+        for name in [
+            ".claude",
+            ".codeguard",
+            ".husky",
+            ".githooks",
+            ".codeguard.yml",
+            ".mcp.json",
+            ".pre-commit-config.yaml",
+        ] {
+            walk_files(&root.join(name), &mut known);
+        }
         let mut out: Vec<PathBuf> = git::listed_files(root)?
             .into_iter()
             .map(|r| root.join(r))
-            .chain([root.join(".claude/settings.local.json")])
+            .chain(known)
             .filter(|p| p.exists() && self.is_protected_at(&p.to_string_lossy(), root))
             .collect();
+        out.sort();
+        out.dedup();
         out.push(resolve(&git::git_path(root, "config")?));
         let hooks = resolve(&git::git_path(root, "hooks")?);
         match std::fs::read_dir(&hooks) {
@@ -721,6 +736,20 @@ impl Engine {
             scan.findings = b.new_findings(scan.findings);
         }
         Ok(scan)
+    }
+}
+
+/// Mọi file dưới `p` (hoặc chính `p` nếu là file); bỏ qua symlink thư mục để không đi vòng.
+fn walk_files(p: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(meta) = std::fs::symlink_metadata(p) else {
+        return;
+    };
+    if !meta.is_dir() {
+        out.push(p.to_path_buf());
+        return;
+    }
+    for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
+        walk_files(&e.path(), out);
     }
 }
 

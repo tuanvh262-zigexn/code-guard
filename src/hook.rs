@@ -473,7 +473,7 @@ mod tests {
         let d = repo();
         // File cục bộ bị gitignore và hook trong .git vẫn được tính.
         std::fs::create_dir_all(d.path().join(".claude")).unwrap();
-        std::fs::write(d.path().join(".claude/settings.local.json"), "{}").unwrap();
+        std::fs::write(d.path().join(".claude/settings.json"), "{}").unwrap();
         std::fs::write(d.path().join(".gitignore"), ".claude/\n").unwrap();
         std::fs::write(d.path().join(".git/hooks/pre-commit"), "x").unwrap();
         let bash = |cmd: &str| {
