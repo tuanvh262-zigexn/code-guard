@@ -345,7 +345,33 @@ impl Engine {
 
     /// File guard / hook mà AI không được sửa (`raw` tương đối thì tính từ `base`).
     pub fn is_protected_at(&self, raw: &str, base: &Path) -> bool {
-        self.matches(&self.protected, raw, base) || self.is_guard_binary(&self.absolute(raw, base))
+        let abs = self.absolute(raw, base);
+        self.matches(&self.protected, raw, base)
+            || self.is_guard_binary(&abs)
+            || is_user_git_config(&abs)
+            || shadows_guard_on_path(&abs)
+    }
+
+    /// Mọi file được bảo vệ đang có trong repo (đường dẫn thật): file git biết, cấu hình / hook
+    /// trong thư mục git, và file cục bộ hay bị ignore (`.claude/settings.local.json`).
+    /// Dùng để biết xoá / đổi tên / chép đè cả một thư mục có đụng tới file được bảo vệ không.
+    pub fn protected_files(&self) -> Result<Vec<PathBuf>> {
+        let root = &self.canon_root;
+        let mut out: Vec<PathBuf> = git::listed_files(root)?
+            .into_iter()
+            .map(|r| root.join(r))
+            .chain([root.join(".claude/settings.local.json")])
+            .filter(|p| p.exists() && self.is_protected_at(&p.to_string_lossy(), root))
+            .collect();
+        out.push(resolve(&git::git_path(root, "config")?));
+        let hooks = resolve(&git::git_path(root, "hooks")?);
+        match std::fs::read_dir(&hooks) {
+            Ok(entries) => out.extend(entries.flatten().map(|e| e.path())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("đọc {}", hooks.display())),
+        }
+        out.push(hooks);
+        Ok(out)
     }
 
     /// Chính binary codeguard đang chạy (hook gọi nó từ PATH): AI ghi đè là tắt được guard.
@@ -696,6 +722,28 @@ impl Engine {
         }
         Ok(scan)
     }
+}
+
+/// Cấu hình git của người dùng (`~/.gitconfig`, `~/.config/git/*`): đặt `core.hooksPath` ở đây là tắt
+/// hook của mọi repo.
+fn is_user_git_config(abs: &Path) -> bool {
+    let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let home = resolve(Path::new(&home));
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|h| !h.is_empty())
+        .map(|x| resolve(Path::new(&x)))
+        .unwrap_or_else(|| home.join(".config"));
+    abs == home.join(".gitconfig") || abs.starts_with(xdg.join("git"))
+}
+
+/// File tên `codeguard` trong một thư mục của PATH: hook gọi `codeguard` qua PATH, file này che binary thật.
+fn shadows_guard_on_path(abs: &Path) -> bool {
+    abs.file_name().is_some_and(|n| n == "codeguard")
+        && std::env::var_os("PATH").is_some_and(|path| {
+            std::env::split_paths(&path).any(|d| abs.parent() == Some(resolve(&d).as_path()))
+        })
 }
 
 #[cfg(test)]

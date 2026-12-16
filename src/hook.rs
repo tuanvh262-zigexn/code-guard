@@ -107,6 +107,19 @@ fn pre_bash(engine: &Engine, input: &Value, cwd: &Path) -> Option<Value> {
     let absolute = |raw: &str, base: &Path| engine.absolute(raw, base);
     let protected = |p: &Path| engine.is_protected_at(&p.to_string_lossy(), cwd);
     let sensitive = |p: &Path| engine.is_sensitive_at(&p.to_string_lossy(), cwd);
+    // Chỉ liệt kê khi lệnh xoá / đổi tên / chép đè thư mục (gọi git, tốn vài ms).
+    let files = std::cell::OnceCell::new();
+    let protected_under = |dir: &Path| -> Vec<std::path::PathBuf> {
+        match files.get_or_init(|| engine.protected_files()) {
+            Ok(list) => list
+                .iter()
+                .filter(|f| f.starts_with(dir))
+                .cloned()
+                .collect(),
+            // Không liệt kê được: coi như thư mục có file được bảo vệ (chặn thay vì cho qua).
+            Err(_) => vec![dir.to_path_buf()],
+        }
+    };
     let guard = Guard {
         enabled: engine.cfg.bash_guard.enabled,
         allow: &engine.bash_allow,
@@ -116,6 +129,7 @@ fn pre_bash(engine: &Engine, input: &Value, cwd: &Path) -> Option<Value> {
         absolute: &absolute,
         is_protected: &protected,
         is_sensitive: &sensitive,
+        protected_under: &protected_under,
     };
     guard
         .check(str_field(&ti, "command"))
@@ -452,6 +466,30 @@ mod tests {
             json!({"tool_name": "Bash", "tool_input": {"command": "cargo test"}}),
         );
         assert_eq!(out, "");
+    }
+
+    #[test]
+    fn bash_chan_xoa_thu_muc_chua_file_bao_ve() {
+        let d = repo();
+        // File cục bộ bị gitignore và hook trong .git vẫn được tính.
+        std::fs::create_dir_all(d.path().join(".claude")).unwrap();
+        std::fs::write(d.path().join(".claude/settings.local.json"), "{}").unwrap();
+        std::fs::write(d.path().join(".gitignore"), ".claude/\n").unwrap();
+        std::fs::write(d.path().join(".git/hooks/pre-commit"), "x").unwrap();
+        let bash = |cmd: &str| {
+            edit(
+                d.path(),
+                json!({"tool_name": "Bash", "tool_input": {"command": cmd}}),
+            )
+        };
+        for cmd in [
+            "rm -rf .claude",
+            "mv .claude /tmp/x",
+            "find . -name pre-commit -delete",
+        ] {
+            assert!(bash(cmd).contains("guard.protected-path"), "{cmd}");
+        }
+        assert_eq!(bash("rm -rf app"), "");
     }
 
     #[test]

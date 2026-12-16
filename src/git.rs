@@ -362,6 +362,28 @@ pub fn staged_binaries(root: &Path) -> Result<std::collections::HashSet<String>>
         .collect())
 }
 
+/// File trong working tree mà git biết (đã track hoặc chưa track nhưng không bị ignore), đường dẫn tương đối.
+pub fn listed_files(root: &Path) -> Result<Vec<String>> {
+    Ok(split_z(&git_ok(
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
+    )?))
+}
+
+/// Đường dẫn thật của một mục trong thư mục git (`config`, `hooks`...), tôn trọng worktree.
+pub fn git_path(root: &Path, name: &str) -> Result<PathBuf> {
+    let p = PathBuf::from(
+        String::from_utf8_lossy(&git_ok(root, &["rev-parse", "--git-path", name])?).trim(),
+    );
+    Ok(if p.is_absolute() { p } else { root.join(p) })
+}
+
 /// Đường dẫn thư mục hooks thật của repo (tôn trọng core.hooksPath / worktree).
 pub fn hooks_dir(root: &Path) -> Result<PathBuf> {
     let p = PathBuf::from(

@@ -107,11 +107,18 @@ Luật cho version mà binary chưa có: thêm vào `.codeguard/rules/` của d�
 ## Giới hạn hiện tại
 
 - Luật regex so từng dòng; không hiểu comment nhiều dòng (`/* */`, `=begin`) và chuỗi nhiều dòng.
-- Chặn lệnh shell là phân tích tĩnh, không phải sandbox. Đã xử lý: `cd` / `pushd`, biến gán trong cùng lệnh và
-  `HOME` / `TMPDIR`, glob (mở theo đĩa), `-t DIR`, symlink tạo cùng lệnh, `| sh`, tên lệnh động, tiền tố tham số dài
-  của git, `GIT_CONFIG_*`. Đích ghi / xoá không giải được thì chặn (nên `> "$OUT"` với biến lạ bị chặn). Chưa xử lý:
-  alias / hàm shell, `rsync --delete`, giải nén (`tar x`, `unzip`) đè file, ghi bằng chương trình tự viết rồi chạy
-  (`python x.py`).
+- Chặn lệnh shell là phân tích tĩnh, không phải sandbox. Đã xử lý:
+  - `cd` / `pushd` / `env -C`, biến gán trong cùng lệnh và `HOME` / `TMPDIR`, `$(pwd)`, `$(mktemp)`,
+    `$(git rev-parse --show-toplevel)`.
+  - Glob (mở theo đĩa), `{a,b}`, `$'...'`, symlink tạo cùng lệnh, `-t DIR`, cờ ghi file của lệnh khác
+    (`curl -o`, `sort -o`, `git diff --output`).
+  - Xoá / đổi tên / chép đè cả thư mục có chứa file được bảo vệ, kể cả qua `find` (theo bộ lọc tên).
+  - `| sh`, tên lệnh động, lớp bọc (`bundle exec`, `uv run`, `flock`...), tiền tố tham số dài.
+  - Biến môi trường đổi cấu hình git (`GIT_CONFIG_*`, `GIT_EXTERNAL_DIFF`, `HOME` trước `git`).
+  - Đích ghi / xoá không giải được thì chặn: `> "$OUT"` với biến lạ bị chặn, và `xargs` kèm lệnh ghi file cũng bị
+    chặn (dùng `find -exec` để guard kiểm được).
+- Chưa xử lý: alias / hàm shell, `rsync --delete`, giải nén (`tar x`, `unzip`) đè file, ghi bằng chương trình tự
+  viết rồi chạy (`python x.py`, `make`).
 - Code chạy bằng trình thông dịch (`python -c`, `ruby -e`, heredoc) chỉ được dò theo chữ: xoá cả thư mục, hoặc tên
   file được bảo vệ đi kèm thao tác ghi. Ghép chuỗi (`'.code' + 'guard.yml'`) qua được. Lớp sau cùng là Stop /
   pre-commit / CI: vi phạm trong nội dung vẫn bị bắt, file cấu hình guard đổi hiện trong `git diff`.
