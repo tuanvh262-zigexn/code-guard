@@ -139,10 +139,8 @@ const DIFF_RAW: &[&str] = &["-M", "--raw", "-z", "--diff-filter=AMRTD"];
 /// File chưa track được đưa vào một index tạm bằng `add -N`, để git nhận cả đổi tên làm bằng `mv`
 /// thường (chưa `git add`); index thật không bị động tới.
 pub fn changed_files(root: &Path) -> Result<Vec<Change>> {
-    let untracked = split_z(&git_ok(
-        root,
-        &["ls-files", "-z", "--others", "--exclude-standard"],
-    )?);
+    let untracked_raw = git_ok(root, &["ls-files", "-z", "--others", "--exclude-standard"])?;
+    let untracked = split_z(&untracked_raw);
     if !has_head(root)? {
         let mut out: Vec<Change> = split_z(&git_ok(root, &["ls-files", "-z", "--cached"])?)
             .into_iter()
@@ -164,15 +162,20 @@ pub fn changed_files(root: &Path) -> Result<Vec<Change>> {
     }
     let index = TempIndex::new(root)?;
     let mut add = Command::new("git");
+    // Tên file là tên thật, không phải pathspec (`:x`, `*` không được hiểu là cú pháp);
+    // `--sparse` để file mới ngoài vùng sparse-checkout vẫn được tính. Gửi bytes gốc, không qua UTF-8.
     add.arg("-C")
         .arg(root)
-        .args(["add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"])
+        .args([
+            "--literal-pathspecs",
+            "add",
+            "-N",
+            "--sparse",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ])
         .env("GIT_INDEX_FILE", &index.0);
-    let list: Vec<u8> = untracked
-        .iter()
-        .flat_map(|p| p.bytes().chain([0]))
-        .collect();
-    run_with_stdin(add, list, "git add -N")?;
+    run_with_stdin(add, untracked_raw, "git add -N")?;
     let mut diff = Command::new("git");
     diff.arg("-C")
         .arg(root)
@@ -181,7 +184,7 @@ pub fn changed_files(root: &Path) -> Result<Vec<Change>> {
     parse_raw(&run_with_stdin(diff, Vec::new(), "git diff HEAD")?)
 }
 
-/// Bản sao index trong thư mục tạm, tự xoá khi xong.
+/// Bản sao index nằm cạnh index thật (trong thư mục git, không ở /tmp dùng chung), tự xoá khi xong.
 struct TempIndex(PathBuf);
 
 impl TempIndex {
@@ -197,15 +200,27 @@ impl TempIndex {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
-        let tmp =
-            std::env::temp_dir().join(format!("codeguard-index-{}-{nanos}", std::process::id()));
-        match std::fs::copy(&real, &tmp) {
-            Ok(_) => {}
-            // Repo có HEAD nhưng chưa có index (hiếm): git tự dựng index trống.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("sao chép {}", real.display())),
+        let tmp = real.with_file_name(format!("codeguard-index-{}-{nanos}", std::process::id()));
+        // Tạo mới (không đi theo file / symlink có sẵn) rồi mới chép nội dung.
+        let mut dst = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("tạo {}", tmp.display()))?;
+        let me = Self(tmp);
+        match std::fs::File::open(&real) {
+            Ok(mut src) => {
+                std::io::copy(&mut src, &mut dst)
+                    .with_context(|| format!("sao chép {}", real.display()))?;
+            }
+            // Repo có HEAD nhưng chưa có index (hiếm): index tạm rỗng, git coi như index trống.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                drop(dst);
+                std::fs::remove_file(&me.0).ok();
+            }
+            Err(e) => return Err(e).with_context(|| format!("đọc {}", real.display())),
         }
-        Ok(Self(tmp))
+        Ok(me)
     }
 }
 
@@ -461,14 +476,32 @@ mod tests {
         .unwrap();
         // git rm --cached nhưng file vẫn trên đĩa: không coi là xoá.
         run(d.path(), &["rm", "-q", "--cached", "t.rb"]);
+        // Tên giống cú pháp pathspec vẫn là tên file thật.
+        std::fs::write(d.path().join(":x.rb"), "y\n").unwrap();
         let c = changed_files(d.path()).unwrap();
         assert_eq!(
             c,
-            vec![Change {
-                path: "b.rb".into(),
-                base: Some("a.rb".into()),
-                deleted: false
-            }]
+            vec![
+                Change {
+                    path: ":x.rb".into(),
+                    base: None,
+                    deleted: false
+                },
+                Change {
+                    path: "b.rb".into(),
+                    base: Some("a.rb".into()),
+                    deleted: false
+                }
+            ]
+        );
+        std::fs::remove_file(d.path().join(":x.rb")).unwrap();
+        let names: Vec<String> = std::fs::read_dir(d.path().join(".git"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.starts_with("codeguard-index")),
+            "{names:?}"
         );
         let staged = staged_files(d.path()).unwrap();
         assert_eq!(staged.len(), 1, "{staged:?}");

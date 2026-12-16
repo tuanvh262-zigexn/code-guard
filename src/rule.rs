@@ -59,7 +59,8 @@ pub struct RuleDef {
     pub severity: Severity,
     #[serde(default = "default_category")]
     pub category: String,
-    /// Id ngôn ngữ trong bảng `lang::LANGUAGES`; `*` = mọi ngôn ngữ.
+    /// Id ngôn ngữ trong bảng `lang::LANGUAGES`; `*` = mọi ngôn ngữ code / cấu hình. File tài liệu
+    /// (`text`: .md, .txt...) chỉ chịu luật ghi rõ `text`, vì tài liệu hay trích code xấu làm ví dụ.
     #[serde(default = "all_languages")]
     pub languages: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -159,7 +160,11 @@ impl Rule {
 
     pub fn applies_to(&self, rel_path: &str, lang: &Language, is_test: bool, stage: Stage) -> bool {
         self.def.stages.contains(&stage)
-            && (self.def.languages.iter().any(|l| l == "*" || l == lang.id))
+            && self
+                .def
+                .languages
+                .iter()
+                .any(|l| l == lang.id || (l == "*" && lang.id != "text"))
             && match self.def.files {
                 FileKind::All => true,
                 FileKind::Source => !is_test,

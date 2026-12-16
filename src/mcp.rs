@@ -290,7 +290,11 @@ fn rules_text(engine: &Engine, rel: Option<&str>, language: Option<&lang::Langua
     for r in engine.active_rules(rel.unwrap_or("")) {
         let applies = match (language, rel) {
             (Some(l), Some(p)) => r.applies_to(p, l, l.is_test_file(p), Stage::Session),
-            (Some(l), None) => r.def.languages.iter().any(|x| x == "*" || x == l.id),
+            (Some(l), None) => r
+                .def
+                .languages
+                .iter()
+                .any(|x| x == l.id || (x == "*" && l.id != "text")),
             (None, _) => true,
         };
         if !applies {
@@ -400,9 +404,12 @@ fn block_end(lines: &[&str], start: usize) -> usize {
     let indent = |l: &str| l.len() - l.trim_start().len();
     let base = indent(lines[start]);
     // Danh sách tham số kéo nhiều dòng: thân khối bắt đầu sau dòng đóng ngoặc.
+    // Ngoặc trong comment / chuỗi có thể làm lệch đếm: không cân bằng trong vài dòng thì coi
+    // khai báo nằm trên một dòng.
+    const MAX_HEAD: usize = 20;
     let mut head = start;
     let mut depth = 0i32;
-    for (j, l) in lines.iter().enumerate().skip(start) {
+    for (j, l) in lines.iter().enumerate().skip(start).take(MAX_HEAD) {
         for ch in l.chars() {
             match ch {
                 '(' | '[' => depth += 1,
@@ -410,8 +417,8 @@ fn block_end(lines: &[&str], start: usize) -> usize {
                 _ => {}
             }
         }
-        head = j;
         if depth <= 0 {
+            head = j;
             break;
         }
     }

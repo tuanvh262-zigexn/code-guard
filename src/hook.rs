@@ -61,7 +61,19 @@ pub fn run(event: Event, input: &Value) -> Result<String> {
     let tool = str_field(input, "tool_name");
     let file = target_file(input).filter(|_| FILE_TOOLS.contains(&tool));
     let out = match (event, file) {
-        (Event::Stop, _) => stop(&cwd, input)?,
+        (Event::Stop, _) => match stop(&cwd, input) {
+            Ok(v) => v,
+            // Lỗi khi kiểm (git hỏng...) không được thành "không có vi phạm": chặn một lần để AI
+            // thấy lỗi; lần sau (stop_hook_active) cho dừng và báo người dùng, tránh lặp vô hạn.
+            Err(e) => {
+                let msg = format!("codeguard không kiểm được thay đổi: {e:#}");
+                if input.get("stop_hook_active").and_then(Value::as_bool) == Some(true) {
+                    Some(json!({ "systemMessage": msg }))
+                } else {
+                    Some(json!({ "decision": "block", "reason": msg }))
+                }
+            }
+        },
         (_, Some(raw)) => {
             let abs = resolve(&cwd.join(crate::engine::expand_home(raw)));
             let root = repo_of(&abs)?.unwrap_or(cwd_root);
@@ -533,7 +545,16 @@ mod tests {
         std::fs::remove_dir_all(d.path().join(".git/objects")).unwrap();
         std::fs::create_dir(d.path().join(".git/objects")).unwrap();
         std::fs::write(d.path().join("app/n.rb"), "x\n").unwrap();
-        let input = json!({"cwd": d.path().to_string_lossy()});
-        assert!(run(Event::Stop, &input).is_err());
+        // Lần đầu chặn để AI thấy lỗi, lần sau cho dừng nhưng báo người dùng.
+        let out = run_at(d.path(), Event::Stop, json!({}));
+        assert!(
+            out.contains("\"block\"") && out.contains("không kiểm được"),
+            "{out}"
+        );
+        let out = run_at(d.path(), Event::Stop, json!({"stop_hook_active": true}));
+        assert!(
+            out.contains("systemMessage") && !out.contains("\"block\""),
+            "{out}"
+        );
     }
 }

@@ -781,6 +781,21 @@ mod tests {
     }
 
     #[test]
+    fn tai_lieu_chi_chiu_luat_bi_mat() {
+        let (_d, e) = engine();
+        let doc = format!(
+            "Dùng `# codeguard-allow ruby.x -- lý do dài`\nrequests.get(u, verify{}False)  # đừng làm\nkey = AKIA{}\n",
+            "=", "Z2Z3Z4Z5Z6Z7Z2Z3"
+        );
+        let ids: Vec<String> = e
+            .scan_text("README.md", &doc, Stage::Session)
+            .into_iter()
+            .map(|f| f.rule_id)
+            .collect();
+        assert_eq!(ids, ["universal.secret.aws-access-key"]);
+    }
+
+    #[test]
     fn delta_chi_lay_vi_pham_moi() {
         let (_d, e) = engine();
         let old = "a = x rescue nil\nb = 1\n";

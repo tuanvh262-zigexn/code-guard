@@ -3,6 +3,7 @@
 rules:
   # --- Bí mật ---------------------------------------------------------------
   - id: universal.secret.private-key
+    languages: ['*', text]
     category: security
     scope: any
     pattern: '-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY( BLOCK)?-----'
@@ -13,6 +14,7 @@ rules:
       good: ['-----BEGIN PUBLIC KEY-----']
 
   - id: universal.secret.aws-access-key
+    languages: ['*', text]
     category: security
     scope: any
     pattern: '\b((A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16})\b'
@@ -23,6 +25,7 @@ rules:
       good: ['aws_key = ENV.fetch("AWS_ACCESS_KEY_ID")']
 
   - id: universal.secret.github-token
+    languages: ['*', text]
     category: security
     scope: any
     pattern: '\b(ghp|gho|ghu|ghs|ghr)_[0-9a-zA-Z]{36}\b|\bgithub_pat_[A-Za-z0-9_]{82}\b'
@@ -33,6 +36,7 @@ rules:
       good: ['token: ${{ secrets.GITHUB_TOKEN }}']
 
   - id: universal.secret.gcp-api-key
+    languages: ['*', text]
     category: security
     scope: any
     pattern: '\bAIza[A-Za-z0-9_-]{35}\b'
@@ -43,6 +47,7 @@ rules:
       good: ['key = ENV["GOOGLE_API_KEY"]']
 
   - id: universal.secret.slack
+    languages: ['*', text]
     category: security
     scope: any
     pattern: 'xox[baprs]-[0-9A-Za-z-]{10,}|hooks\.slack\.com/(services|workflows|triggers)/[A-Za-z0-9+/]{20,}'
@@ -53,6 +58,7 @@ rules:
       good: ['url = ENV["SLACK_WEBHOOK_URL"]']
 
   - id: universal.secret.api-provider-key
+    languages: ['*', text]
     category: security
     scope: any
     pattern: '\b(sk|rk)_(live|prod)_[a-zA-Z0-9]{10,99}\b|\bsk-ant-(api|admin)[0-9]{2}-[A-Za-z0-9_-]{40,}|\bsk-(proj-)?[A-Za-z0-9_-]{20,}T3BlbkFJ[A-Za-z0-9_-]{20,}'
@@ -63,6 +69,7 @@ rules:
       good: ['stripe = "sk_test_placeholder"']
 
   - id: universal.secret.saas-token
+    languages: ['*', text]
     category: security
     scope: any
     pattern: '\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b|\bglpat-[A-Za-z0-9_-]{20,}|\bnpm_[A-Za-z0-9]{36}\b|\bpypi-AgE[A-Za-z0-9_-]{50,}|\bdop_v1_[a-f0-9]{64}\b|\bshpat_[a-fA-F0-9]{32}\b'
@@ -73,6 +80,7 @@ rules:
       good: ['SENDGRID = ENV["SENDGRID_API_KEY"]']
 
   - id: universal.secret.url-credentials
+    languages: ['*', text]
     category: security
     scope: any
     pattern: '\b[a-z][a-z0-9+.-]{1,20}://[^\s:/@"''<>]{1,64}:[^\s:/@"''<>]{3,128}@[A-Za-z0-9.-]+'
@@ -84,6 +92,7 @@ rules:
       good: ['url: mysql2://app:${DB_PASSWORD}@db/prod', 'url = "postgres://u:password@localhost/x"', 'see https://github.com/a/b']
 
   - id: universal.secret.jwt
+    languages: ['*', text]
     severity: warning
     category: security
     scope: any
@@ -95,6 +104,7 @@ rules:
       good: ['t = encode_jwt(payload)']
 
   - id: universal.secret.generic-assignment
+    languages: ['*', text]
     severity: warning
     category: security
     files: source
@@ -108,6 +118,7 @@ rules:
 
   # --- Hợp nhất git ------------------------------------------------------------
   - id: universal.vcs.conflict-marker
+    languages: ['*', text]
     category: reliability
     scope: any
     pattern: '^(<<<<<<<|>>>>>>>)( |$)'

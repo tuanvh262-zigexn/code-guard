@@ -23,6 +23,8 @@ cargo install --git https://github.com/tuanvh262-zigexn/code-guard --locked
 # Từ bản có tag (v*): workflow release build sẵn binary macOS arm64/x86_64, Linux x86_64/arm64 kèm SHA256
 ```
 
+Cần git 2.34 trở lên. Chạy trên macOS / Linux.
+
 ## Cắm vào một dự án
 
 ```bash
@@ -103,7 +105,7 @@ rules:
   - id: project.no-raw-axios
     severity: error              # error chặn, warning chỉ nhắc
     category: convention
-    languages: [javascript, typescript, vue]   # * = mọi ngôn ngữ
+    languages: [javascript, typescript, vue]   # * = mọi ngôn ngữ code / cấu hình; tài liệu (.md, .txt) phải ghi `text`
     files: source                # all | source | test
     scope: code                  # code (bỏ dòng comment) | comment | any
     stages: [edit, session, commit, ci]        # mặc định: tất cả
