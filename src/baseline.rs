@@ -20,10 +20,15 @@ pub struct Entry {
     pub count: usize,
 }
 
+/// Bí mật không bao giờ được khoá vào baseline: key đã lộ phải xoay, không phải "nợ cũ".
+pub fn is_secret(f: &Finding) -> bool {
+    f.rule_id.starts_with("universal.secret.") || f.rule_id == "universal.file.sensitive"
+}
+
 impl Baseline {
     pub fn from_findings(findings: &[Finding]) -> Self {
         let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
-        for f in findings {
+        for f in findings.iter().filter(|f| !is_secret(f)) {
             entries
                 .entry(f.fingerprint.clone())
                 .and_modify(|e| e.count += 1)
@@ -81,14 +86,21 @@ impl Baseline {
             .collect()
     }
 
-    /// Vi phạm chưa có trong baseline.
+    /// Vi phạm chưa có trong baseline; bí mật luôn được báo.
     pub fn new_findings(&self, current: Vec<Finding>) -> Vec<Finding> {
-        subtract(current, &self.as_findings())
+        let (secrets, rest): (Vec<_>, Vec<_>) = current.into_iter().partition(is_secret);
+        let mut out = subtract(rest, &self.as_findings());
+        out.extend(secrets);
+        out
     }
 
     /// Số mục nợ trong baseline đã được sửa (không còn xuất hiện).
     pub fn resolved_count(&self, current: &[Finding]) -> usize {
         subtract(self.as_findings(), current).len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.values().map(|e| e.count).sum()
     }
 
     /// Cập nhật baseline theo hướng chỉ co lại. Có vi phạm mới thì từ chối, trừ khi `allow_grow`.
@@ -133,5 +145,15 @@ mod tests {
         let fixed = Baseline::ratchet(Some(&b), &[], false).unwrap();
         assert!(fixed.entries.is_empty());
         assert_eq!(b.resolved_count(&[]), 1);
+    }
+
+    #[test]
+    fn bi_mat_khong_vao_baseline() {
+        let secret = sample("universal.secret.aws-access-key", "a.yml", "k");
+        let b = Baseline::from_findings(&[secret.clone(), sample("r", "a.rb", "x")]);
+        assert_eq!(b.len(), 1);
+        let new = b.new_findings(vec![secret, sample("r", "a.rb", "x")]);
+        assert_eq!(new.len(), 1);
+        assert!(is_secret(&new[0]));
     }
 }

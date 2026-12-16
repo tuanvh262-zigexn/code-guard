@@ -1,0 +1,166 @@
+//! Kiểm tra CLI từ đầu đến cuối trên repo git thật: pre-commit, baseline, đổi tên file.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn codeguard(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_codeguard"))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap()
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+fn repo() -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    git(d.path(), &["init", "-q"]);
+    git(d.path(), &["config", "user.email", "t@t"]);
+    git(d.path(), &["config", "user.name", "t"]);
+    std::fs::write(
+        d.path().join(".codeguard.yml"),
+        "version: 1\nlanguages: [ruby]\n",
+    )
+    .unwrap();
+    d
+}
+
+fn write(d: &Path, rel: &str, body: &str) {
+    let p = d.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, body).unwrap();
+}
+
+#[test]
+fn pre_commit_chan_vi_pham_moi_ke_ca_repo_chua_co_commit() {
+    let d = repo();
+    write(d.path(), "app/a.rb", "binding.pry\n");
+    git(d.path(), &["add", "."]);
+    let o = codeguard(d.path(), &["check", "--staged"]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(text(&o).contains("ruby.debugger"));
+    write(d.path(), "app/a.rb", "x = 1\n");
+    git(d.path(), &["add", "."]);
+    let o = codeguard(d.path(), &["check", "--staged"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+}
+
+#[test]
+fn doi_ten_file_khong_bien_no_cu_thanh_moi() {
+    let d = repo();
+    write(d.path(), "app/old.rb", "x = g rescue nil\n");
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-qm", "i"]);
+    git(d.path(), &["mv", "app/old.rb", "app/new.rb"]);
+    let o = codeguard(d.path(), &["check", "--staged"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let o = codeguard(d.path(), &["check"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+}
+
+#[test]
+fn commit_file_bi_mat_va_xoa_test_bi_chan() {
+    let d = repo();
+    write(
+        d.path(),
+        "spec/a_spec.rb",
+        "it 'a' do\n  expect(1).to eq 1\nend\n",
+    );
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-qm", "i"]);
+    write(d.path(), ".env", "TOKEN=1\n");
+    write(d.path(), ".env.example", "TOKEN=\n");
+    git(d.path(), &["add", "-f", ".env", ".env.example"]);
+    git(d.path(), &["rm", "-q", "spec/a_spec.rb"]);
+    let o = codeguard(d.path(), &["check", "--staged", "--json"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(
+        out.contains("universal.file.sensitive") && out.contains("\".env\""),
+        "{out}"
+    );
+    assert!(!out.contains(".env.example"), "{out}");
+    // Xoá test chỉ cảnh báo khi commit (người dùng có thể chủ ý xoá).
+    assert!(out.contains("universal.test.removed"), "{out}");
+}
+
+#[test]
+fn baseline_khong_khoa_bi_mat() {
+    let d = repo();
+    // Ghép chuỗi để chính file test không chứa key mẫu.
+    let key = format!("AKIA{}", "Z2Z3Z4Z5Z6Z7Z2Z3");
+    write(
+        d.path(),
+        "app/a.rb",
+        &format!("x = g rescue nil\nk = \"{key}\"\n"),
+    );
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-qm", "i"]);
+    let o = codeguard(d.path(), &["baseline"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).contains("1 bí mật KHÔNG được khoá"),
+        "{}",
+        text(&o)
+    );
+    let o = codeguard(d.path(), &["check", "--all"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(
+        out.contains("aws-access-key") && !out.contains("rescue-nil"),
+        "{out}"
+    );
+}
+
+#[test]
+fn cau_hinh_hong_bao_loi_ro_rang() {
+    let d = repo();
+    write(
+        d.path(),
+        ".codeguard.yml",
+        "version: 1\nlanguages: [cobol]\n",
+    );
+    let o = codeguard(d.path(), &["check"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o).contains("cobol"), "{}", text(&o));
+    write(d.path(), ".codeguard.yml", "version: 1\nrules_dir: ../x\n");
+    let o = codeguard(d.path(), &["rules"]);
+    assert_eq!(o.status.code(), Some(1));
+}
+
+#[test]
+fn hook_pre_tool_use_loi_thi_chan() {
+    let d = repo();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_codeguard"))
+        .args(["hook", "pre-tool-use"])
+        .current_dir(d.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(b"not json").unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
+}

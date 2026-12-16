@@ -56,7 +56,7 @@ rules:
       bad: ['try { f() } catch (e) {}', '} catch {}']
       good: ['} catch (e) { report(e) }']
 
-  - id: ts.any
+  - id: js.ts.any
     severity: warning
     category: types
     languages: [typescript, vue]

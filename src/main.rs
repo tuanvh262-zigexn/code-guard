@@ -12,13 +12,14 @@ mod promote;
 mod report;
 mod rule;
 mod version;
+mod workspace;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use baseline::Baseline;
 use clap::{Parser, Subcommand};
 use engine::Engine;
 use finding::has_errors;
-use rule::Stage;
+use rule::{FileKind, Scope, Stage};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -73,7 +74,7 @@ enum Cmd {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
-    /// Khoá nợ hiện tại vào baseline. Chỉ cho co lại, trừ khi có --allow-grow.
+    /// Khoá nợ hiện tại vào baseline. Chỉ cho co lại, trừ khi có --allow-grow. Bí mật không bao giờ vào baseline.
     Baseline {
         #[arg(long)]
         allow_grow: bool,
@@ -83,30 +84,8 @@ enum Cmd {
         #[arg(long)]
         test: bool,
     },
-    /// Thêm luật vào .codeguard/rules/promoted.yml từ lỗi bắt được khi review.
-    Promote {
-        #[arg(long)]
-        id: String,
-        #[arg(long)]
-        pattern: String,
-        #[arg(long)]
-        message: String,
-        #[arg(long)]
-        not_pattern: Option<String>,
-        #[arg(long)]
-        fix: Option<String>,
-        #[arg(long, value_delimiter = ',')]
-        languages: Vec<String>,
-        /// Ví dụ dòng vi phạm (lặp lại được, bắt buộc ít nhất 1).
-        #[arg(long = "bad", required = true)]
-        bad: Vec<String>,
-        #[arg(long = "good")]
-        good: Vec<String>,
-        #[arg(long)]
-        warning: bool,
-        #[arg(long)]
-        dry_run: bool,
-    },
+    /// Thêm / sửa luật trong <rules_dir>/promoted.yml từ lỗi bắt được khi review.
+    Promote(Box<PromoteArgs>),
     /// Hook cho Claude Code (đọc JSON từ stdin).
     Hook {
         #[arg(value_enum)]
@@ -116,25 +95,52 @@ enum Cmd {
     Serve,
 }
 
+#[derive(clap::Args)]
+struct PromoteArgs {
+    #[arg(long)]
+    id: String,
+    #[arg(long)]
+    pattern: String,
+    #[arg(long)]
+    message: String,
+    #[arg(long)]
+    not_pattern: Option<String>,
+    #[arg(long)]
+    fix: Option<String>,
+    #[arg(long, value_delimiter = ',')]
+    languages: Vec<String>,
+    #[arg(long, value_delimiter = ',')]
+    paths: Vec<String>,
+    #[arg(long, value_delimiter = ',')]
+    exclude: Vec<String>,
+    #[arg(long, value_enum, default_value = "all")]
+    files: FileKind,
+    #[arg(long, value_enum, default_value = "code")]
+    scope: Scope,
+    /// Điều kiện version, ví dụ `--requires 'rails=>=6.1'` (lặp lại được).
+    #[arg(long = "requires")]
+    requires: Vec<String>,
+    /// Ví dụ dòng vi phạm (lặp lại được, bắt buộc ít nhất 1).
+    #[arg(long = "bad", required = true)]
+    bad: Vec<String>,
+    #[arg(long = "good")]
+    good: Vec<String>,
+    #[arg(long)]
+    warning: bool,
+    #[arg(long)]
+    dry_run: bool,
+}
+
 fn resolve_root(arg: Option<PathBuf>) -> Result<PathBuf> {
     let dir = match arg {
         Some(p) => p,
         None => std::env::current_dir()?,
     };
-    Ok(git::toplevel(&dir).unwrap_or(dir))
-}
-
-fn print_findings(findings: &[finding::Finding], json: bool) -> Result<()> {
-    if json {
-        println!("{}", serde_json::to_string_pretty(findings)?);
-    } else {
-        print!("{}", report::human(findings));
-    }
-    Ok(())
+    Ok(git::toplevel(&dir)?.unwrap_or(dir))
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
-    // Hook tự xác định gốc repo theo `cwd` trong JSON của Claude Code.
+    // Hook tự xác định gốc repo theo file / `cwd` trong JSON của Claude Code.
     if let Cmd::Hook { event } = cli.cmd {
         let mut buf = String::new();
         std::io::stdin().read_to_string(&mut buf)?;
@@ -181,20 +187,24 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let findings = if staged {
                 engine.check_staged()?
             } else if all {
-                engine.check_all()?
+                let scan = engine.check_all()?;
+                report::skipped(&scan.too_large, engine.cfg.max_file_bytes);
+                scan.findings
             } else {
                 engine.check_changed(Stage::Ci)?
             };
-            print_findings(&findings, json)?;
+            report::print(&findings, json)?;
             if has_errors(&findings) {
                 return Ok(ExitCode::from(1));
             }
         }
         Cmd::Audit { json, limit } => {
             let engine = Engine::load(&root)?;
-            let findings = engine.scan_all(Stage::Ci);
+            let scan = engine.scan_all(Stage::Ci)?;
+            report::skipped(&scan.too_large, engine.cfg.max_file_bytes);
+            let findings = scan.findings;
             if json {
-                print_findings(&findings, true)?;
+                report::print(&findings, true)?;
             } else {
                 print!("{}", report::summary(&findings));
                 if limit > 0 && !findings.is_empty() {
@@ -213,85 +223,110 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Baseline { allow_grow } => {
             let engine = Engine::load(&root)?;
-            let findings = engine.scan_all(Stage::Ci);
+            let scan = engine.scan_all(Stage::Ci)?;
+            report::skipped(&scan.too_large, engine.cfg.max_file_bytes);
             let path = engine.baseline_path();
             let old = Baseline::load(&path)?;
-            let resolved = old
-                .as_ref()
-                .map(|b| b.resolved_count(&findings))
-                .unwrap_or(0);
-            let b = Baseline::ratchet(old.as_ref(), &findings, allow_grow)?;
+            let resolved = old.as_ref().map_or(0, |b| b.resolved_count(&scan.findings));
+            let b = Baseline::ratchet(old.as_ref(), &scan.findings, allow_grow)?;
             b.save(&path)?;
             println!(
                 "Đã ghi {} ({} vi phạm, {} mục cũ đã được sửa).",
                 path.display(),
-                findings.len(),
+                b.len(),
                 resolved
             );
+            let secrets = scan
+                .findings
+                .iter()
+                .filter(|f| baseline::is_secret(f))
+                .count();
+            if secrets > 0 {
+                println!(
+                    "{secrets} bí mật KHÔNG được khoá vào baseline: xoay key và xoá khỏi code (xem `codeguard audit`)."
+                );
+            }
         }
         Cmd::Rules { test } => {
             let engine = Engine::load(&root)?;
-            let mut failed = 0;
-            for r in &engine.rules {
-                if test {
+            if test {
+                let mut failed = 0;
+                for r in &engine.rules {
                     if let Err(e) = r.verify_examples() {
                         eprintln!("✗ {e:#}");
                         failed += 1;
                     }
-                } else {
-                    println!("{:<45} {:?}  {}", r.def.id, r.def.severity, r.def.message);
                 }
-            }
-            if !test {
-                for ws in engine.workspaces.iter().rev() {
-                    let versions: Vec<String> = ws
-                        .versions
-                        .iter()
-                        .map(|(k, v)| format!("{k} {v}"))
-                        .collect();
-                    println!(
-                        "# workspace {}: module [{}], version [{}]",
-                        ws.label(),
-                        ws.modules.join(", "),
-                        versions.join(", ")
-                    );
-                }
-                for ws in &engine.workspaces {
-                    for (id, why) in &ws.skipped {
-                        println!("{id:<45} (không chạy ở {}: {why})", ws.label());
-                    }
-                }
-            }
-            if test {
                 println!("{} luật, {} lỗi ví dụ.", engine.rules.len(), failed);
                 if failed > 0 {
                     return Ok(ExitCode::from(1));
                 }
+                return Ok(ExitCode::SUCCESS);
+            }
+            for r in &engine.rules {
+                println!("{:<45} {:?}  {}", r.def.id, r.def.severity, r.def.message);
+            }
+            for c in engine::ENGINE_CHECKS {
+                println!("{:<45} (engine)  {}", c.id, c.message);
+            }
+            for ws in engine.workspaces.iter().rev() {
+                let versions: Vec<String> = ws
+                    .versions
+                    .iter()
+                    .map(|(k, v)| format!("{k} {v}"))
+                    .collect();
+                println!(
+                    "# workspace {}: module [{}], version [{}]",
+                    ws.label(),
+                    ws.modules.join(", "),
+                    versions.join(", ")
+                );
+                for (id, why) in &ws.skipped {
+                    println!("#   không chạy {id}: {why}");
+                }
             }
         }
-        Cmd::Promote {
-            id,
-            pattern,
-            message,
-            not_pattern,
-            fix,
-            languages,
-            bad,
-            good,
-            warning,
-            dry_run,
-        } => {
+        Cmd::Promote(args) => {
+            let PromoteArgs {
+                id,
+                pattern,
+                message,
+                not_pattern,
+                fix,
+                languages,
+                paths,
+                exclude,
+                files,
+                scope,
+                requires,
+                bad,
+                good,
+                warning,
+                dry_run,
+            } = *args;
             let engine = Engine::load(&root)?;
-            let args = serde_json::json!({
-                "id": id, "pattern": pattern, "message": message, "not_pattern": not_pattern, "fix": fix,
-                "languages": languages, "bad_examples": bad, "good_examples": good,
-                "severity": if warning { "warning" } else { "error" },
-            });
-            let mut args = args;
-            args.as_object_mut()
-                .expect("object")
-                .retain(|_, v| !v.is_null());
-            let outcome = promote::promote(&engine, mcp::rule_def_from_args(&args)?, dry_run)?;
+            let mut def = promote::new_def(id, pattern, message);
+            if warning {
+                def.severity = finding::Severity::Warning;
+            }
+            if !languages.is_empty() {
+                def.languages = languages;
+            }
+            def.paths = paths;
+            def.exclude = exclude;
+            def.files = files;
+            def.scope = scope;
+            def.not_pattern = not_pattern;
+            def.fix = fix;
+            def.examples = rule::Examples { bad, good };
+            for r in requires {
+                let Some((k, c)) = r.split_once('=') else {
+                    bail!("--requires cần dạng tên=điều-kiện, ví dụ `rails=>=6.1` (nhận `{r}`)");
+                };
+                def.requires
+                    .insert(k.trim().to_string(), c.trim().to_string());
+            }
+            let outcome = promote::promote(&engine, def, dry_run, promote::Caller::User)?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
         Cmd::Serve => mcp::serve(&root)?,

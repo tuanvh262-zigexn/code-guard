@@ -69,6 +69,27 @@ pub fn human(findings: &[Finding]) -> String {
     out
 }
 
+/// In kết quả cho lệnh CLI: JSON hoặc dạng đọc.
+pub fn print(findings: &[Finding], json: bool) -> anyhow::Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(findings)?);
+    } else {
+        print!("{}", human(findings));
+    }
+    Ok(())
+}
+
+/// Báo file bỏ qua vì quá lớn (ra stderr để không lẫn với JSON).
+pub fn skipped(too_large: &[String], max: u64) {
+    if !too_large.is_empty() {
+        eprintln!(
+            "Bỏ qua {} file lớn hơn max_file_bytes ({max} byte): {}",
+            too_large.len(),
+            too_large.join(", ")
+        );
+    }
+}
+
 /// Tóm tắt số vi phạm theo luật (cho `audit`).
 pub fn summary(findings: &[Finding]) -> String {
     let mut by_rule: BTreeMap<&str, (Severity, usize)> = BTreeMap::new();

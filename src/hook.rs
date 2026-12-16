@@ -1,13 +1,17 @@
 //! Hook cho Claude Code: PreToolUse, PostToolUse, Stop. Đọc JSON từ stdin, in JSON quyết định ra stdout.
+//!
+//! Gốc repo lấy theo file đang sửa (không theo `cwd`), để Claude chạy từ thư mục cha của nhiều repo
+//! (monorepo dạng thư mục) vẫn áp đúng cấu hình của repo chứa file.
 
 use crate::bash::Guard;
-use crate::engine::Engine;
-use crate::finding::{Finding, Severity, has_errors, subtract};
+use crate::config::CONFIG_FILE;
+use crate::engine::{Engine, Source, resolve};
+use crate::finding::{Finding, Severity, has_errors};
 use crate::rule::Stage;
 use crate::{git, lang, report};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Event {
@@ -17,30 +21,6 @@ pub enum Event {
 }
 
 const FILE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
-
-/// Gốc repo theo `cwd` của phiên Claude Code.
-pub fn root_from_input(input: &Value) -> PathBuf {
-    let cwd = input
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir());
-    let cwd =
-        cwd.unwrap_or_else(|| std::env::current_dir().expect("không đọc được thư mục hiện tại"));
-    git::toplevel(&cwd).unwrap_or(cwd)
-}
-
-/// Chạy một hook; trả về nội dung in ra stdout (rỗng = cho qua, không ý kiến).
-pub fn run(event: Event, input: &Value) -> Result<String> {
-    let root = root_from_input(input);
-    let engine = Engine::load(&root).context("nạp cấu hình codeguard")?;
-    let out = match event {
-        Event::PreToolUse => pre_tool_use(&engine, input)?,
-        Event::PostToolUse => post_tool_use(&engine, input)?,
-        Event::Stop => stop(&engine, input)?,
-    };
-    Ok(out.map(|v| v.to_string()).unwrap_or_default())
-}
 
 fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
@@ -53,6 +33,53 @@ fn target_file(input: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
+/// Thư mục làm việc của phiên Claude Code.
+fn cwd_of(input: &Value) -> Result<PathBuf> {
+    match input.get("cwd").and_then(Value::as_str) {
+        Some(c) if Path::new(c).is_dir() => Ok(resolve(Path::new(c))),
+        Some(c) => anyhow::bail!("cwd `{c}` trong input của hook không phải thư mục"),
+        None => Ok(resolve(&std::env::current_dir()?)),
+    }
+}
+
+/// Gốc repo chứa `path` (file có thể chưa tồn tại); ngoài mọi repo git thì `None`.
+fn repo_of(path: &Path) -> Result<Option<PathBuf>> {
+    let mut dir = path.parent();
+    while let Some(d) = dir {
+        if d.is_dir() {
+            return git::toplevel(d);
+        }
+        dir = d.parent();
+    }
+    Ok(None)
+}
+
+/// Chạy một hook; trả về nội dung in ra stdout (rỗng = cho qua, không ý kiến).
+pub fn run(event: Event, input: &Value) -> Result<String> {
+    let cwd = cwd_of(input)?;
+    let cwd_root = git::toplevel(&cwd)?.unwrap_or_else(|| cwd.clone());
+    let tool = str_field(input, "tool_name");
+    let file = target_file(input).filter(|_| FILE_TOOLS.contains(&tool));
+    let out = match (event, file) {
+        (Event::Stop, _) => stop(&cwd, input)?,
+        (_, Some(raw)) => {
+            let abs = resolve(&cwd.join(crate::engine::expand_home(raw)));
+            let root = repo_of(&abs)?.unwrap_or(cwd_root);
+            let engine = Engine::load(&root).context("nạp cấu hình codeguard")?;
+            match event {
+                Event::PreToolUse => pre_file(&engine, input, tool, &abs)?,
+                _ => post_file(&engine, &abs)?,
+            }
+        }
+        (Event::PreToolUse, None) if tool == "Bash" => {
+            let engine = Engine::load(&cwd_root).context("nạp cấu hình codeguard")?;
+            pre_bash(&engine, input, &cwd)
+        }
+        _ => None,
+    };
+    Ok(out.map(|v| v.to_string()).unwrap_or_default())
+}
+
 fn deny(reason: String) -> Option<Value> {
     Some(json!({
         "hookSpecificOutput": {
@@ -63,74 +90,112 @@ fn deny(reason: String) -> Option<Value> {
     }))
 }
 
-fn pre_tool_use(engine: &Engine, input: &Value) -> Result<Option<Value>> {
-    let tool = str_field(input, "tool_name");
+fn pre_bash(engine: &Engine, input: &Value, cwd: &Path) -> Option<Value> {
     let ti = input.get("tool_input").cloned().unwrap_or(Value::Null);
-    if tool == "Bash" {
-        let protected = |p: &str| engine.is_protected(p);
-        let guard = Guard::new(&engine.cfg.bash_guard, &engine.root, &protected);
-        return Ok(guard
-            .check(str_field(&ti, "command"))?
-            .and_then(|v| deny(format!("[codeguard {}] {}", v.id, v.reason))));
-    }
-    if !FILE_TOOLS.contains(&tool) {
-        return Ok(None);
-    }
-    let Some(path) = target_file(input) else {
-        return Ok(None);
+    let absolute = |raw: &str| engine.absolute(raw, cwd);
+    let protected = |raw: &str| engine.is_protected_at(raw, cwd);
+    let sensitive = |raw: &str| engine.is_sensitive_at(raw, cwd);
+    let guard = Guard {
+        enabled: engine.cfg.bash_guard.enabled,
+        allow: &engine.bash_allow,
+        deny: &engine.bash_deny,
+        root: engine.canon_root(),
+        absolute: &absolute,
+        is_protected: &protected,
+        is_sensitive: &sensitive,
     };
-    let Some(rel) = engine.relative(path) else {
-        return Ok(None);
-    };
-    if engine.is_protected(&rel) {
+    guard
+        .check(str_field(&ti, "command"))
+        .and_then(|v| deny(format!("[codeguard {}] {}", v.id, v.reason)))
+}
+
+/// Áp một lần thay chuỗi như tool Edit; `None` khi không tìm thấy (tool sẽ tự báo lỗi).
+fn apply_edit(text: &str, old: &str, new: &str, all: bool) -> Option<String> {
+    if old.is_empty() {
+        return text.is_empty().then(|| new.to_string());
+    }
+    if !text.contains(old) {
+        return None;
+    }
+    Some(if all {
+        text.replace(old, new)
+    } else {
+        text.replacen(old, new, 1)
+    })
+}
+
+fn pre_file(engine: &Engine, input: &Value, tool: &str, abs: &Path) -> Result<Option<Value>> {
+    let raw = abs.to_string_lossy();
+    if engine.is_protected_at(&raw, &engine.root) {
         return Ok(deny(format!(
-            "[codeguard guard.protected-path] `{rel}` là file được bảo vệ (cấu hình guard / hook). Chỉ người dùng được sửa; hãy đưa nội dung cần đổi để họ tự sửa."
+            "[codeguard guard.protected-path] `{raw}` là file được bảo vệ (cấu hình guard / hook). Chỉ người dùng được sửa; hãy đưa nội dung cần đổi để họ tự sửa."
         )));
     }
-    // Cặp (cũ, mới) của phần AI định ghi.
-    let pairs: Vec<(String, String)> = match tool {
-        "Write" => vec![(
-            engine.read_source(&rel).unwrap_or_default(),
-            str_field(&ti, "content").to_string(),
-        )],
+    if engine.is_sensitive_at(&raw, &engine.root) {
+        return Ok(deny(format!(
+            "[codeguard secret.write-sensitive] `{raw}` là file chứa bí mật (.env / khoá / credentials). Người dùng tự điền; AI chỉ sửa file mẫu (.env.example...)."
+        )));
+    }
+    let Some(rel) = engine.relative(&raw) else {
+        return Ok(None);
+    };
+    if tool == "NotebookEdit" {
+        return Ok(None);
+    }
+    let before = match engine.read_source(&rel)? {
+        Source::Text(t) => t,
+        Source::Missing => String::new(),
+        // Post / Stop cũng bỏ qua các file này; giữ nhất quán.
+        Source::TooLarge | Source::Unsupported => return Ok(None),
+    };
+    let ti = input.get("tool_input").cloned().unwrap_or(Value::Null);
+    let edits: Vec<(String, String, bool)> = match tool {
+        "Write" => Vec::new(),
         "Edit" => vec![(
-            str_field(&ti, "old_string").to_string(),
-            str_field(&ti, "new_string").to_string(),
+            str_field(&ti, "old_string").into(),
+            str_field(&ti, "new_string").into(),
+            ti.get("replace_all").and_then(Value::as_bool) == Some(true),
         )],
-        "MultiEdit" => ti
+        _ => ti
             .get("edits")
             .and_then(Value::as_array)
             .map(|es| {
                 es.iter()
                     .map(|e| {
                         (
-                            str_field(e, "old_string").to_string(),
-                            str_field(e, "new_string").to_string(),
+                            str_field(e, "old_string").into(),
+                            str_field(e, "new_string").into(),
+                            e.get("replace_all").and_then(Value::as_bool) == Some(true),
                         )
                     })
                     .collect()
             })
-            .unwrap_or_default(),
-        _ => vec![(String::new(), str_field(&ti, "new_source").to_string())],
+            .context("MultiEdit thiếu `edits`")?,
     };
-    if tool == "Edit" || tool == "MultiEdit" {
-        if let Some(lang) = lang::detect(&rel) {
-            if pairs
-                .iter()
-                .any(|(old, new)| replaces_code_with_comment(lang, old, new))
-            {
-                return Ok(deny(format!(
-                    "[codeguard ai.code-replaced-by-comment] Sửa `{rel}` thay code thật bằng comment. Giữ nguyên code không liên quan, chỉ sửa đúng đoạn cần đổi."
-                )));
+    let after = if tool == "Write" {
+        str_field(&ti, "content").to_string()
+    } else {
+        let mut text = before.clone();
+        for (old, new, all) in &edits {
+            match apply_edit(&text, old, new, *all) {
+                Some(t) => text = t,
+                None => return Ok(None),
             }
         }
+        text
+    };
+    if let Some(language) = lang::detect(&rel) {
+        if edits
+            .iter()
+            .any(|(old, new, _)| replaces_code_with_comment(language, old, new))
+        {
+            return Ok(deny(format!(
+                "[codeguard ai.code-replaced-by-comment] Sửa `{rel}` thay code thật bằng comment. Giữ nguyên code không liên quan, chỉ sửa đúng đoạn cần đổi."
+            )));
+        }
     }
-    let mut added = Vec::new();
-    for (old, new) in &pairs {
-        let now = engine.scan_text(&rel, new, Stage::Edit);
-        added.extend(subtract(now, &engine.scan_text(&rel, old, Stage::Edit)));
-    }
-    let errors: Vec<Finding> = added
+    let errors: Vec<Finding> = engine
+        .edit_findings(&rel, &before, &after)
         .into_iter()
         .filter(|f| f.severity == Severity::Error)
         .collect();
@@ -154,27 +219,22 @@ fn replaces_code_with_comment(lang: &lang::Language, old: &str, new: &str) -> bo
             .filter(|l| !l.trim().is_empty() && !lang.is_comment_line(l))
             .count()
     };
-    let old_code = code_lines(old);
     let new_nonblank = new.lines().filter(|l| !l.trim().is_empty()).count();
-    old_code >= 3 && new_nonblank > 0 && code_lines(new) == 0
+    code_lines(old) >= 3 && new_nonblank > 0 && code_lines(new) == 0
 }
 
-fn post_tool_use(engine: &Engine, input: &Value) -> Result<Option<Value>> {
-    if !FILE_TOOLS.contains(&str_field(input, "tool_name")) {
+fn post_file(engine: &Engine, abs: &Path) -> Result<Option<Value>> {
+    let Some(rel) = engine.relative(&abs.to_string_lossy()) else {
         return Ok(None);
+    };
+    let Source::Text(text) = engine.read_source(&rel)? else {
+        return Ok(None);
+    };
+    let prev = engine.head_content(&rel)?;
+    let mut new = engine.delta(&rel, &text, prev.as_deref(), Stage::Session);
+    if let Some(prev) = &prev {
+        new.extend(engine.test_shrink(&rel, &text, prev, Stage::Session));
     }
-    let Some(rel) = target_file(input).and_then(|p| engine.relative(p)) else {
-        return Ok(None);
-    };
-    let Some(text) = engine.read_source(&rel) else {
-        return Ok(None);
-    };
-    let new = engine.delta(
-        &rel,
-        &text,
-        git::head_content(&engine.root, &rel).as_deref(),
-        Stage::Session,
-    );
     if new.is_empty() {
         return Ok(None);
     }
@@ -192,19 +252,48 @@ fn post_tool_use(engine: &Engine, input: &Value) -> Result<Option<Value>> {
     })))
 }
 
-fn stop(engine: &Engine, input: &Value) -> Result<Option<Value>> {
-    let errors: Vec<Finding> = engine
-        .check_changed(Stage::Session)?
-        .into_iter()
-        .filter(|f| f.severity == Severity::Error)
-        .collect();
+/// Repo cần kiểm khi dừng: repo chứa `cwd`; nếu `cwd` là thư mục cha (không phải git) thì các repo
+/// con trực tiếp đã cài codeguard.
+fn stop_roots(cwd: &Path) -> Result<Vec<PathBuf>> {
+    if let Some(root) = git::toplevel(cwd)? {
+        return Ok(vec![root]);
+    }
+    let mut roots = Vec::new();
+    for e in std::fs::read_dir(cwd).with_context(|| format!("đọc {}", cwd.display()))? {
+        let p = e?.path();
+        if p.join(CONFIG_FILE).is_file() && p.join(".git").exists() {
+            roots.push(p);
+        }
+    }
+    roots.sort();
+    Ok(roots)
+}
+
+fn stop(cwd: &Path, input: &Value) -> Result<Option<Value>> {
+    let mut errors: Vec<Finding> = Vec::new();
+    for root in stop_roots(cwd)? {
+        let engine = Engine::load(&root)
+            .with_context(|| format!("nạp cấu hình codeguard ở {}", root.display()))?;
+        let prefix = root
+            .strip_prefix(cwd)
+            .ok()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| format!("{}/", p.display()))
+            .unwrap_or_default();
+        for mut f in engine.check_changed(Stage::Session)? {
+            if f.severity == Severity::Error {
+                f.file = format!("{prefix}{}", f.file);
+                errors.push(f);
+            }
+        }
+    }
     if errors.is_empty() {
         return Ok(None);
     }
     // Đã bị chặn một lần mà vẫn còn lỗi: cho dừng để tránh vòng lặp, báo cho người dùng.
     if input.get("stop_hook_active").and_then(Value::as_bool) == Some(true) {
         return Ok(Some(json!({
-            "systemMessage": format!("codeguard: còn {} vi phạm chưa sửa trong file đã đổi. Chạy `codeguard check` để xem.", errors.len()),
+            "systemMessage": format!("codeguard: còn {} vi phạm chưa sửa trong file đã đổi (pre-commit / CI vẫn chặn). Chạy `codeguard check` để xem.", errors.len()),
         })));
     }
     Ok(Some(json!({
@@ -213,100 +302,157 @@ fn stop(engine: &Engine, input: &Value) -> Result<Option<Value>> {
     })))
 }
 
-/// Dùng cho test: chạy hook với root cố định.
-#[cfg(test)]
-fn run_at(root: &std::path::Path, event: Event, mut input: Value) -> String {
-    input["cwd"] = json!(root.to_string_lossy());
-    run(event, &input).unwrap()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
+    use crate::git::testutil::{git, repo as empty_repo};
+
+    fn run_at(cwd: &Path, event: Event, mut input: Value) -> String {
+        input["cwd"] = json!(cwd.to_string_lossy());
+        run(event, &input).unwrap()
+    }
 
     fn repo() -> tempfile::TempDir {
-        let d = tempfile::tempdir().unwrap();
-        let git = |args: &[&str]| {
-            assert!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(d.path())
-                    .args(args)
-                    .output()
-                    .unwrap()
-                    .status
-                    .success()
-            )
-        };
-        git(&["init", "-q"]);
-        git(&["config", "user.email", "t@t"]);
-        git(&["config", "user.name", "t"]);
+        let d = empty_repo();
         std::fs::create_dir_all(d.path().join("app")).unwrap();
         std::fs::write(
             d.path().join("app/a.rb"),
             "def f\n  x = g rescue nil\nend\n",
         )
         .unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-qm", "init"]);
+        git(d.path(), &["add", "."]);
+        git(d.path(), &["commit", "-qm", "init"]);
         d
+    }
+
+    fn edit(d: &Path, json_input: Value) -> String {
+        run_at(d, Event::PreToolUse, json_input)
     }
 
     #[test]
     fn pre_chan_vi_pham_moi_cho_qua_no_cu() {
         let d = repo();
         let path = d.path().join("app/a.rb");
-        let edit = |old: &str, new: &str| {
-            run_at(
+        let e = |old: &str, new: &str| {
+            edit(
                 d.path(),
-                Event::PreToolUse,
                 json!({"tool_name": "Edit", "tool_input": {"file_path": path, "old_string": old, "new_string": new}}),
             )
         };
         // Sửa dòng cạnh nợ cũ: cho qua.
-        assert_eq!(
-            edit("def f\n  x = g rescue nil", "def f(a)\n  x = g rescue nil"),
-            ""
-        );
+        assert_eq!(e("def f\n", "def f(a)\n"), "");
         // Thêm rescue nil mới: chặn.
-        let out = edit("end", "  y = h rescue nil\nend");
+        let out = e("end", "  y = h rescue nil\nend");
         assert!(
             out.contains("\"deny\"") && out.contains("ruby.rescue-nil"),
             "{out}"
         );
+        // old_string không có trong file: tool tự báo lỗi, guard không ý kiến.
+        assert_eq!(e("không có", "binding.pry"), "");
     }
 
     #[test]
-    fn pre_chan_file_bao_ve_va_lenh_nguy_hiem() {
+    fn pre_edit_tinh_tren_ca_file() {
         let d = repo();
-        let out = run_at(
+        let path = d.path().join("app/b.rb");
+        std::fs::write(
+            &path,
+            "# codeguard-allow ruby.rescue-nil -- giữ vì API cũ\nx = g rescue nil\ny = 1\ny = 1\n",
+        )
+        .unwrap();
+        // Dòng được allow ở dòng trên vẫn được allow khi sửa.
+        let out = edit(
             d.path(),
-            Event::PreToolUse,
-            json!({"tool_name": "Write", "tool_input": {"file_path": d.path().join(".codeguard.yml"), "content": "x"}}),
+            json!({"tool_name": "Edit", "tool_input": {"file_path": path, "old_string": "x = g rescue nil", "new_string": "x = g(1) rescue nil"}}),
         );
-        assert!(out.contains("guard.protected-path"));
-        let out = run_at(
+        assert_eq!(out, "");
+        // replace_all đếm đúng số vi phạm thêm vào.
+        let out = edit(
             d.path(),
-            Event::PreToolUse,
+            json!({"tool_name": "Edit", "tool_input": {"file_path": path, "old_string": "y = 1", "new_string": "binding.pry", "replace_all": true}}),
+        );
+        assert!(out.contains("thêm 2 vi phạm"), "{out}");
+        // MultiEdit áp lần lượt.
+        let out = edit(
+            d.path(),
+            json!({"tool_name": "MultiEdit", "tool_input": {"file_path": path, "edits": [
+                {"old_string": "y = 1\ny = 1", "new_string": "z = 2"},
+                {"old_string": "z = 2", "new_string": "binding.pry"}
+            ]}}),
+        );
+        assert!(out.contains("ruby.debugger"), "{out}");
+    }
+
+    #[test]
+    fn pre_chan_file_bao_ve_bi_mat_va_lenh_nguy_hiem() {
+        let d = repo();
+        for p in [
+            ".codeguard.yml",
+            "app/../.codeguard.yml",
+            ".claude/settings.json",
+        ] {
+            let out = edit(
+                d.path(),
+                json!({"tool_name": "Write", "tool_input": {"file_path": d.path().join(p), "content": "x"}}),
+            );
+            assert!(out.contains("guard.protected-path"), "{p}: {out}");
+        }
+        let out = edit(
+            d.path(),
+            json!({"tool_name": "Write", "tool_input": {"file_path": d.path().join(".env"), "content": "A=1"}}),
+        );
+        assert!(out.contains("secret.write-sensitive"), "{out}");
+        let out = edit(
+            d.path(),
             json!({"tool_name": "Bash", "tool_input": {"command": "git reset --hard"}}),
         );
         assert!(out.contains("git.reset-hard"));
-        let out = run_at(
+        let out = edit(
             d.path(),
-            Event::PreToolUse,
             json!({"tool_name": "Bash", "tool_input": {"command": "cargo test"}}),
         );
         assert_eq!(out, "");
     }
 
     #[test]
+    fn monorepo_cwd_la_thu_muc_cha() {
+        let parent = tempfile::tempdir().unwrap();
+        let api = parent.path().join("api");
+        std::fs::create_dir_all(&api).unwrap();
+        git(&api, &["init", "-q"]);
+        git(&api, &["config", "user.email", "t@t"]);
+        git(&api, &["config", "user.name", "t"]);
+        std::fs::write(api.join(CONFIG_FILE), "version: 1\n").unwrap();
+        git(&api, &["add", "."]);
+        git(&api, &["commit", "-qm", "i"]);
+        // Sửa cấu hình guard của repo con khi cwd là thư mục cha: chặn.
+        let out = edit(
+            parent.path(),
+            json!({"tool_name": "Write", "tool_input": {"file_path": api.join(CONFIG_FILE), "content": "bash_guard: {enabled: false}\n"}}),
+        );
+        assert!(out.contains("guard.protected-path"), "{out}");
+        let out = edit(
+            parent.path(),
+            json!({"tool_name": "Bash", "tool_input": {"command": "echo x > api/.codeguard.yml"}}),
+        );
+        assert!(out.contains("guard.protected-path"), "{out}");
+        // Vi phạm trong repo con: Stop từ thư mục cha vẫn thấy.
+        std::fs::write(api.join("b.rb"), "binding.pry\n").unwrap();
+        let out = run_at(parent.path(), Event::Stop, json!({}));
+        assert!(
+            out.contains("api/b.rb") && out.contains("\"block\""),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn pre_chan_thay_code_bang_comment() {
         let d = repo();
-        let out = run_at(
+        let path = d.path().join("app/c.rb");
+        std::fs::write(&path, "a = 1\nb = 2\nc = 3\n").unwrap();
+        let out = edit(
             d.path(),
-            Event::PreToolUse,
-            json!({"tool_name": "Edit", "tool_input": {"file_path": d.path().join("app/a.rb"), "old_string": "a = 1\nb = 2\nc = 3\n", "new_string": "# giữ nguyên\n"}}),
+            json!({"tool_name": "Edit", "tool_input": {"file_path": path, "old_string": "a = 1\nb = 2\nc = 3\n", "new_string": "# giữ nguyên\n"}}),
         );
         assert!(out.contains("ai.code-replaced-by-comment"), "{out}");
     }
@@ -328,5 +474,38 @@ mod tests {
         // File cũ không đổi thì nợ cũ không bị nhắc.
         std::fs::remove_file(d.path().join("app/b.rb")).unwrap();
         assert_eq!(run_at(d.path(), Event::Stop, json!({})), "");
+    }
+
+    #[test]
+    fn stop_bat_allow_them_qua_shell_va_test_bi_xoa() {
+        let d = repo();
+        std::fs::create_dir_all(d.path().join("spec")).unwrap();
+        std::fs::write(
+            d.path().join("spec/a_spec.rb"),
+            "it 'a' do\n  expect(1).to eq 1\nend\n",
+        )
+        .unwrap();
+        git(d.path(), &["add", "."]);
+        git(d.path(), &["commit", "-qm", "spec"]);
+        std::fs::write(
+            d.path().join("app/a.rb"),
+            "def f\n  x = g rescue nil\nend\nbinding.pry # codeguard-allow ruby.debugger -- tạm\n",
+        )
+        .unwrap();
+        std::fs::remove_file(d.path().join("spec/a_spec.rb")).unwrap();
+        let out = run_at(d.path(), Event::Stop, json!({}));
+        assert!(out.contains("universal.bypass.codeguard-allow"), "{out}");
+        assert!(out.contains("universal.test.removed"), "{out}");
+    }
+
+    #[test]
+    fn git_loi_thi_bao_loi_khong_cho_qua() {
+        let d = repo();
+        // Mất object: HEAD vẫn trỏ commit nhưng git không đọc được.
+        std::fs::remove_dir_all(d.path().join(".git/objects")).unwrap();
+        std::fs::create_dir(d.path().join(".git/objects")).unwrap();
+        std::fs::write(d.path().join("app/n.rb"), "x\n").unwrap();
+        let input = json!({"cwd": d.path().to_string_lossy()});
+        assert!(run(Event::Stop, &input).is_err());
     }
 }

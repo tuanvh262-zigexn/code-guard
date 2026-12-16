@@ -6,6 +6,19 @@ services:
       - cargo-registry:/usr/local/cargo/registry
       - target:/app/target
     command: cargo test
+  # Chạy đủ các bước như CI: docker compose run --rm check
+  check:
+    build: .
+    volumes:
+      - .:/app
+      - cargo-registry:/usr/local/cargo/registry
+      - target:/app/target
+    command: >
+      sh -c "cargo fmt --check
+      && cargo clippy --all-targets -- -D warnings
+      && cargo test --locked
+      && cargo build --no-default-features --locked
+      && cargo run --quiet -- rules --test"
 
 volumes:
   cargo-registry:

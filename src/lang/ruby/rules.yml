@@ -144,12 +144,91 @@ rules:
     category: compat
     languages: [ruby]
     requires: {ruby: "<2.5"}
-    pattern: '\.yield_self\b|\.then\s*(\{|do\b)'
-    message: Ruby < 2.5 chưa có yield_self / then.
+    pattern: '\.yield_self\b'
+    message: Ruby < 2.5 chưa có yield_self.
     fix: Gán biến tạm rồi gọi tiếp.
     examples:
-      bad: ['x.yield_self { |v| v + 1 }', 'x.then { |v| v }']
+      bad: ['x.yield_self { |v| v + 1 }']
       good: ['promise.then_call']
+
+  - id: ruby.compat.then
+    category: compat
+    languages: [ruby]
+    requires: {ruby: "<2.6"}
+    pattern: '\.then\s*(\{|do\b)'
+    message: Ruby < 2.6 chưa có `then`.
+    fix: Gán biến tạm rồi gọi tiếp.
+    examples:
+      bad: ['x.then { |v| v }']
+      good: ['promise.then_call']
+
+  - id: ruby.compat.ruby24-methods
+    category: compat
+    languages: [ruby]
+    requires: {ruby: "<2.4"}
+    pattern: '\.(match\?|transform_values!?|clamp|sum)\s*[({]|\.(match\?|transform_values|clamp)\b'
+    message: Ruby < 2.4 chưa có match? / transform_values / clamp / Array#sum.
+    fix: Dùng `=~`, `each_with_object`, `[[x, a].max, b].min`, `inject(:+)`.
+    examples:
+      bad: ['ok = s.match?(/a/)', 'h.transform_values { |v| v + 1 }', 'n = x.clamp(1, 5)']
+      good: ['ok = s =~ /a/']
+
+  - id: ruby.compat.ruby27-syntax
+    category: compat
+    languages: [ruby]
+    requires: {ruby: "<2.7"}
+    pattern: '\.filter_map\b|\{\s*_1\b|\b_1\.\w|\.tally\b'
+    message: Ruby < 2.7 chưa có filter_map / tally / tham số đánh số `_1`.
+    fix: Dùng `map { }.compact`, `group_by` + `count`, đặt tên tham số block.
+    examples:
+      bad: ['a.filter_map { |x| x.id }', 'a.map { _1 * 2 }', 'c = a.tally']
+      good: ['a.map { |x| x.id }.compact']
+
+  - id: ruby.compat.endless-def
+    category: compat
+    languages: [ruby]
+    requires: {ruby: "<3.0"}
+    pattern: '^\s*def\s+[\w.?!]+(\([^)]*\))?\s*=\s*\S'
+    not_pattern: '^\s*def\s+[\w.]+=\s*\('
+    message: Ruby < 3.0 chưa có endless method (`def x = ...`).
+    fix: Viết def ... end.
+    examples:
+      bad: ['  def full_name = "#{first} #{last}"', 'def sq(x) = x * x']
+      good: ['  def full_name', '  def name=(v)']
+
+  - id: ruby.rails.rails4-api
+    category: compat
+    languages: [ruby]
+    requires: {rails: "<4"}
+    pattern: '^\s*(before|after|around|skip_before|skip_after)_action\b|\.permit\s*\(|\.where\.not\b|\.find_by\s*\(|\.find_or_create_by\s*\(|\.take\b!?|\bupdate\s*\(\s*\w+:'
+    not_pattern: '\.update_attributes'
+    message: Rails < 4 chưa có *_action / strong params / where.not / find_by / take.
+    fix: Dùng *_filter, attr_accessible, where("x != ?"), find_by_x / where().first.
+    examples:
+      bad: ['  before_action :auth', 'params.require(:u).permit(:name)', 'User.where.not(id: 1)', 'User.find_by(email: e)']
+      good: ['  before_filter :auth', 'User.find_by_email(e)']
+
+  - id: ruby.rails.removed-in-rails4
+    category: compat
+    languages: [ruby]
+    requires: {rails: ">=4"}
+    pattern: '^\s*attr_accessible\b|\.find\(\s*:(all|first|last)\b|^\s*scope\s+:\w+\s*,\s*(where|order|joins|includes|limit)\b|\.find_all_by_\w+'
+    message: Rails 4 đã bỏ attr_accessible / find(:all) / scope không lambda / find_all_by_*.
+    fix: Dùng strong params, `where(...)`, `scope :x, -> { ... }`.
+    examples:
+      bad: ['  attr_accessible :name', 'User.find(:all, conditions: c)', '  scope :active, where(active: true)', 'User.find_all_by_name(n)']
+      good: ['  scope :active, -> { where(active: true) }']
+
+  - id: ruby.rails.secrets
+    category: compat
+    languages: [ruby]
+    requires: {rails: ">=7.1"}
+    pattern: '\bRails\.application\.secrets\b'
+    message: Rails 7.1 bỏ Rails.application.secrets (đọc ra rỗng).
+    fix: Dùng Rails.application.credentials hoặc biến môi trường.
+    examples:
+      bad: ['key = Rails.application.secrets.api_key']
+      good: ['key = Rails.application.credentials.api_key']
 
   - id: ruby.rails.update-attributes
     category: compat

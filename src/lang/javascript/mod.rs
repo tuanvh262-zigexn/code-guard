@@ -1,12 +1,15 @@
 //! Module JavaScript / TypeScript / Vue.
 
-use super::{Language, Module, clean_version, json_dep, read};
+use super::{Language, Module, clean_version, json_dep, read, read_json};
+use anyhow::Result;
 use std::path::Path;
 
 const TESTS: &[&str] = &["**/*.test.*", "**/*.spec.*", "**/__tests__/**"];
+const SYMBOLS: &str = r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\*?|class|interface|type|enum|const|let)\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)";
 
 pub static MODULE: Module = Module {
     id: "javascript",
+    rule_prefix: "js",
     languages: &[
         Language {
             id: "javascript",
@@ -14,6 +17,7 @@ pub static MODULE: Module = Module {
             filenames: &[],
             line_comments: &["//"],
             test_globs: TESTS,
+            symbols: SYMBOLS,
         },
         Language {
             id: "typescript",
@@ -21,6 +25,7 @@ pub static MODULE: Module = Module {
             filenames: &[],
             line_comments: &["//"],
             test_globs: TESTS,
+            symbols: SYMBOLS,
         },
         Language {
             id: "vue",
@@ -28,30 +33,35 @@ pub static MODULE: Module = Module {
             filenames: &[],
             line_comments: &["//"],
             test_globs: TESTS,
+            symbols: SYMBOLS,
         },
     ],
     rules: include_str!("rules.yml"),
-    analyzers: Vec::new,
     detect_versions,
 };
 
-fn detect_versions(root: &Path) -> Vec<(&'static str, String)> {
+fn detect_versions(root: &Path) -> Result<Vec<(&'static str, String)>> {
     const DEPS: &[&str] = &["dependencies", "devDependencies"];
-    let node = read(root, ".nvmrc")
-        .or_else(|| read(root, ".node-version"))
-        .and_then(|s| clean_version(&s))
-        .or_else(|| {
-            let v: serde_json::Value = serde_json::from_str(&read(root, "package.json")?).ok()?;
-            v.get("engines")?
-                .get("node")?
-                .as_str()
-                .and_then(clean_version)
-        });
-    let mut out: Vec<(&'static str, String)> = node.map(|v| ("node", v)).into_iter().collect();
-    for name in ["typescript", "vue", "react", "next"] {
-        if let Some(v) = json_dep(root, "package.json", DEPS, name) {
-            out.push((name, v));
+    let pkg = read_json(root, "package.json")?;
+    let mut node = None;
+    for f in [".nvmrc", ".node-version"] {
+        if node.is_none() {
+            node = read(root, f)?.and_then(|s| clean_version(&s));
         }
     }
-    out
+    if node.is_none() {
+        node = pkg
+            .as_ref()
+            .and_then(|v| v.get("engines")?.get("node")?.as_str())
+            .and_then(clean_version);
+    }
+    let mut out: Vec<(&'static str, String)> = node.map(|v| ("node", v)).into_iter().collect();
+    if let Some(pkg) = &pkg {
+        for name in ["typescript", "vue", "react", "next"] {
+            if let Some(v) = json_dep(pkg, DEPS, name) {
+                out.push((name, v));
+            }
+        }
+    }
+    Ok(out)
 }

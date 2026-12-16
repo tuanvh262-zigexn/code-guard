@@ -22,7 +22,7 @@ pub enum Stage {
     Ci,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
     /// Bỏ qua dòng comment.
@@ -33,7 +33,7 @@ pub enum Scope {
     Any,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum FileKind {
     #[default]
@@ -239,6 +239,34 @@ mod tests {
                     rule.def.id
                 );
                 assert!(ids.insert(rule.def.id.clone()), "trùng id {}", rule.def.id);
+            }
+        }
+    }
+
+    #[test]
+    fn id_dung_tien_to_va_regex_khong_dung_lop_unicode_co_dem() {
+        // `\w{40}` / `\d{2}` với regex Unicode dựng bảng rất lớn (chậm mỗi lần nạp hook).
+        let counted = Regex::new(r"\\[wdsWDS](\{\d|[*+]?\{)|\[[^\]]*\\[wd][^\]]*\]\{\d").unwrap();
+        let packs = std::iter::once(("universal", "universal", crate::lang::UNIVERSAL_RULES))
+            .chain(
+                crate::lang::modules()
+                    .iter()
+                    .map(|m| (m.id, m.rule_prefix, m.rules)),
+            );
+        for (name, prefix, text) in packs {
+            for rule in parse_file(text, name).unwrap() {
+                assert!(
+                    rule.def.id.starts_with(&format!("{prefix}.")),
+                    "luật {} của {name} phải bắt đầu bằng `{prefix}.`",
+                    rule.def.id
+                );
+                for p in std::iter::once(&rule.def.pattern).chain(&rule.def.not_pattern) {
+                    assert!(
+                        !counted.is_match(p),
+                        "luật {}: dùng lớp ASCII thay \\w/\\d có đếm: {p}",
+                        rule.def.id
+                    );
+                }
             }
         }
     }

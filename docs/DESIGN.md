@@ -5,21 +5,22 @@
 ```
 src/
   main.rs        CLI (clap)
-  engine.rs      nạp config + luật, quét, tính vi phạm mới (so HEAD / baseline)
+  engine.rs      nạp config + luật, quét, tính vi phạm mới (so HEAD / baseline), đường dẫn bảo vệ / bí mật, xoá test
+  workspace.rs   workspace (monorepo): module + version + luật chạy của từng thư mục
   rule.rs        luật YAML: biên dịch regex, lọc theo ngôn ngữ / file / stage / version, ví dụ bad/good
   finding.rs     vi phạm, vân tay, phép trừ multiset
   baseline.rs    baseline đếm số lần, chỉ co lại
   version.rs     so version (`>=6.1`, `<2.3`)
   config.rs      .codeguard.yml
-  git.rs         file đã đổi / đã stage, nội dung ở HEAD / index
+  git.rs         file đã đổi / đã stage (nhận đổi tên), đọc nội dung hàng loạt bằng `cat-file --batch`
   hook.rs        hook Claude Code: PreToolUse / PostToolUse / Stop
   bash.rs        chặn lệnh shell nguy hiểm (phân tích token)
-  mcp.rs         MCP server stdio
+  mcp.rs         MCP server stdio: tool guard + tool đọc tiết kiệm token (outline, read_symbol, search)
   promote.rs     lỗi review -> luật
   init.rs        cắm vào dự án: hỏi ngôn ngữ, tìm version, gộp hook / MCP
   report.rs      định dạng cho người / cho AI
   lang/
-    mod.rs       bảng ngôn ngữ chung, trait Analyzer, danh sách module
+    mod.rs       bảng ngôn ngữ chung, danh sách module (`register!`), hàm đọc version dùng chung
     ruby/        mod.rs (ngôn ngữ, tìm version) + rules.yml
     javascript/  python/  go/  php/
 rules/universal.yml   luật chung mọi ngôn ngữ
@@ -28,9 +29,21 @@ rules/universal.yml   luật chung mọi ngôn ngữ
 ## Core và module ngôn ngữ
 
 - **Core** chạy cho mọi dự án: hook, baseline, chặn lệnh shell, MCP, luật chung (`rules/universal.yml`: bí mật,
-  conflict marker, code bị lược "... existing code ...", tắt lint, tắt test, tắt TLS).
-- **Module ngôn ngữ** (`src/lang/<id>/`) gồm: bảng ngôn ngữ (đuôi file, comment, file test), bộ luật riêng,
-  hàm tìm version, và (sau này) bộ phân tích AST cài trait `Analyzer`.
+  conflict marker, code bị lược "... existing code ...", tắt lint, tắt test, tắt TLS, ký tự bidi, đường dẫn home)
+  và kiểm tra của engine (bảng dưới).
+- **Module ngôn ngữ** (`src/lang/<id>/`) gồm: bảng ngôn ngữ (đuôi file, comment, file test, regex khai báo cho
+  outline), bộ luật riêng (id bắt đầu bằng `rule_prefix` của module, có test kiểm), hàm tìm version.
+
+### Kiểm tra của engine
+
+| Id | Khi nào | Mức |
+|---|---|---|
+| `universal.test.removed` | Bớt test case / assertion, hoặc xoá file test | error khi AI sửa / dừng; warning khi commit / CI |
+| `universal.file.sensitive` | Commit file bí mật (`sensitive_paths`, trừ `sensitive_allow`) | error |
+| `universal.file.large` | Commit file nhị phân hoặc lớn hơn `max_commit_bytes` (5 MB) | warning |
+
+Đổi mức được bằng `severity:` như luật thường. Ngoài ra AI bị chặn ghi file bí mật và file được bảo vệ ngay ở
+PreToolUse (không phải vi phạm, không tắt được bằng allow).
 - Một binary chứa đủ module (cargo feature, mặc định bật hết) để cài một lần dùng cho mọi dự án.
   Dự án chọn module bằng `languages:`; luật của module không chọn sẽ không chạy.
 
@@ -38,8 +51,10 @@ rules/universal.yml   luật chung mọi ngôn ngữ
 
 1. Tạo `src/lang/<id>/mod.rs` khai báo `pub static MODULE: Module` và `src/lang/<id>/rules.yml`.
 2. Thêm feature `<id> = []` vào `Cargo.toml` (và vào `default`).
-3. Thêm một dòng `v.push(&<id>::MODULE)` trong `lang::modules()`.
-4. Mỗi luật phải có ví dụ bad (test `moi_bo_luat_co_san_hop_le_va_vi_du_dung` bắt buộc).
+3. Thêm `<id> = "<id>"` vào `register!(...)` trong `src/lang/mod.rs`.
+
+Test tự kiểm: feature khớp module, id ngôn ngữ không trùng, regex outline hợp lệ, luật có ví dụ bad/good đúng,
+id luật đúng tiền tố, regex không dùng `\w{n}` (bảng Unicode làm chậm mỗi lần chạy hook).
 
 ### Version
 
@@ -63,19 +78,25 @@ Luật cho version mà binary chưa có: thêm vào `.codeguard/rules/` của d�
   không biến nợ cũ thành mới.
 - Phép trừ theo **multiset**: dòng vi phạm cũ xuất hiện 1 lần ở HEAD, nay xuất hiện 2 lần thì lần thứ 2 là mới.
 - Hook / `check` so với `HEAD` (không cần baseline). `check --all` / CI so với baseline.
-- PreToolUse so phần AI định ghi với phần nó thay thế (`new_string` trừ `old_string`), nên sửa cạnh nợ cũ vẫn được.
+- PreToolUse dựng cả file sau khi sửa (áp `old_string` → `new_string`, `replace_all`, MultiEdit lần lượt) rồi trừ
+  vi phạm của file trước khi sửa, nên `codeguard-allow` ở dòng trên vẫn có hiệu lực và sửa cạnh nợ cũ vẫn được.
+- File đổi tên (`git mv`) so với nội dung ở tên cũ, nên nợ cũ không thành mới.
+- Gốc repo của hook lấy theo file đang sửa (git toplevel của thư mục cha gần nhất), không theo `cwd`: Claude chạy
+  ở thư mục cha của nhiều repo vẫn áp đúng cấu hình và bảo vệ đúng file của repo con. Stop ở thư mục cha kiểm mọi
+  repo con có `.codeguard.yml`.
+- Lỗi git (repo hỏng, mất object) là lỗi, không bị coi là "không có thay đổi". PreToolUse lỗi thì chặn (mã 2).
 
 ## Cách xử lý các nhược điểm đã thấy ở repo tham khảo
 
 | # | Nhược điểm | Cách xử lý ở đây | Trạng thái |
 |---|---|---|---|
 | 1 | Không hỗ trợ Ruby | Module `ruby` hạng nhất: luật Ruby/Rails, tìm version Ruby + Rails từ `.ruby-version` / `Gemfile.lock`, luật theo version (Ruby 2.1 cấm `&.`, `dig`; Rails ≥ 6.1 cấm `update_attributes`...). Bước tiếp: `Analyzer` dùng tree-sitter-ruby cho độ phức tạp, đặt tên. Code chết theo kiểu import không áp cho Rails (autoload) nên sẽ dựa vào quy ước Zeitwerk | Luật + version: xong. AST: bước sau |
-| 2 | Repo non, không CI, không binary | CI chạy fmt, clippy `-D warnings`, test, build không module. Workflow release build binary macOS arm64/x86_64 + Linux kèm SHA256, cài không cần Rust. Version theo semver | Xong |
+| 2 | Repo non, không CI, không binary | CI chạy fmt, clippy `-D warnings`, test (cả test CLI trên repo git thật), build không module, `rules --test`; toolchain cố định. Workflow release build binary macOS arm64/x86_64 + Linux x86_64/arm64 kèm SHA256, kiểm tag khớp `Cargo.toml`, chỉ phát hành khi mọi target build xong | CI: xong. Binary: có workflow, chưa phát hành bản nào |
 | 3 | Giới thiệu nói quá | README chỉ ghi điều kiểm chứng được. Mỗi luật có ví dụ bad/good chạy trong test. Số đo thật ghi kèm ngày và repo | Xong |
 | 4 | Vòng lặp Stop hook | Có `stop_hook_active`: lần thứ hai chỉ báo cho người dùng (`systemMessage`), không chặn nữa. Có test | Xong |
-| 5 | Regex dễ bắt nhầm / bỏ sót | Chỉ chặn vi phạm mới; `scope` code/comment theo ký hiệu comment từng ngôn ngữ; `files` source/test; `not_pattern`; mức warning; `codeguard-allow` bắt buộc lý do; `promote` bắt buộc ví dụ và chạy thử trên repo; đo trên repo thật trước khi bật luật mới. Luật cấu trúc sẽ chuyển sang AST | Xong (AST: bước sau) |
+| 5 | Regex dễ bắt nhầm / bỏ sót | Chỉ chặn vi phạm mới; `scope` code/comment theo ký hiệu comment từng ngôn ngữ; `files` source/test; `not_pattern`; mức warning; `codeguard-allow` bắt buộc lý do; `promote` bắt buộc ví dụ và chạy thử trên repo; đo trên repo thật trước khi bật luật mới | Giảm được bắt nhầm; vẫn là regex theo dòng (xem Giới hạn). AST: chưa làm |
 | 6 | Phạm vi quá rộng | Chỉ Claude Code + git (không 5 IDE). Không đọc config của 10 linter. Không tự tìm code chết / trùng lặp ở core. Ngôn ngữ là module độc lập, chỉ thêm khi có dự án cần | Xong |
-| 7 | Rủi ro bảo mật | Không có `--deep`: không chạy lệnh nào lấy từ config (config chỉ chứa regex). File cấu hình guard / hook được bảo vệ khỏi AI (cả Write/Edit lẫn `sed -i`, `>`, `cp`, `rm` qua Bash). `cwd` của hook chỉ dùng để tìm gốc repo; hook chạy với quyền của chính người dùng | Xong |
+| 7 | Rủi ro bảo mật | Không có `--deep`: không chạy lệnh nào lấy từ config (config chỉ chứa regex). `rules_dir` / `baseline` phải nằm trong repo. File cấu hình guard / hook / `.git/config` được bảo vệ khỏi AI qua Write/Edit và các lệnh ghi phổ biến qua Bash (đường dẫn chuẩn hoá `..`, symlink, không phân biệt hoa thường). AI không được tự chạy `codeguard init` / `promote` / `baseline --allow-grow`, không thêm `codeguard-allow` qua shell; MCP promote chỉ thêm luật mới và Claude Code luôn hỏi trước | Phần lớn; còn lỗ ở Giới hạn |
 
 ## Đo trên repo thật
 
@@ -86,6 +107,9 @@ Luật cho version mà binary chưa có: thêm vào `.codeguard/rules/` của d�
 ## Giới hạn hiện tại
 
 - Luật regex so từng dòng; không hiểu comment nhiều dòng (`/* */`, `=begin`) và chuỗi nhiều dòng.
-- Chặn lệnh shell không phân tích `$(...)`, backtick, heredoc; `find -delete`, `rsync --delete` chưa chặn.
-- AI vẫn có thể ghi file bằng một chương trình tự viết (vd `ruby -e 'File.write(...)'`); hook Stop / pre-commit
-  vẫn bắt vi phạm trong nội dung, nhưng chưa bắt được việc sửa file được bảo vệ theo cách đó.
+- Chặn lệnh shell là phân tích tĩnh: biến (`$X`) không được thay giá trị (nên `rm -r $X` bị chặn hẳn), alias / hàm
+  shell không được mở. `rsync --delete` chưa chặn.
+- Code chạy bằng trình thông dịch (`python -c`, `ruby -e`, heredoc) chỉ được dò theo chữ (rmtree, rm_rf, tên file
+  được bảo vệ); script tự viết rồi chạy (`python x.py`) không được đọc. Stop / pre-commit vẫn bắt vi phạm trong
+  nội dung file, và file cấu hình guard đổi sẽ hiện trong `git diff` cho người review.
+- Outline / read_symbol dựa vào regex khai báo và thụt lề, không phải parser: code thụt lề lệch có thể cắt sai đoạn.

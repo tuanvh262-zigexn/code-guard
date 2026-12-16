@@ -1,30 +1,21 @@
 //! Lớp ngôn ngữ.
 //!
-//! - Core chỉ biết nhận diện file (đuôi, comment dòng, file test) để chạy luật chung.
+//! - Core chỉ biết nhận diện file (đuôi, comment dòng, file test, dòng khai báo) để chạy luật chung.
 //! - Mỗi ngôn ngữ chi tiết là một module trong `src/lang/<id>/`: bảng ngôn ngữ, bộ luật riêng
-//!   (`rules.yml`) và (tuỳ chọn) bộ phân tích AST cài `Analyzer`.
+//!   (`rules.yml`) và cách đọc version của dự án.
 //! - Module được bật khi build bằng cargo feature cùng tên, và dự án chọn module bằng
 //!   `languages:` trong `.codeguard.yml`.
 //!
 //! Thêm ngôn ngữ: tạo `src/lang/<id>/mod.rs` khai báo `pub static MODULE`, thêm feature trong
-//! Cargo.toml và một dòng trong `modules()`. Không phải sửa engine.
+//! Cargo.toml (cả `default`) và một dòng trong `register!` bên dưới. Test `feature_khop_module`
+//! báo lỗi nếu quên một chỗ.
 
-use crate::finding::Finding;
+use anyhow::{Context, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
+use regex::Regex;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
-
-#[cfg(feature = "go")]
-mod go;
-#[cfg(feature = "javascript")]
-mod javascript;
-#[cfg(feature = "php")]
-mod php;
-#[cfg(feature = "python")]
-mod python;
-#[cfg(feature = "ruby")]
-mod ruby;
 
 pub struct Language {
     pub id: &'static str,
@@ -33,35 +24,91 @@ pub struct Language {
     pub filenames: &'static [&'static str],
     pub line_comments: &'static [&'static str],
     pub test_globs: &'static [&'static str],
+    /// Regex dòng khai báo (class / hàm...) có nhóm `name`, dùng cho outline / đọc theo symbol.
+    /// Rỗng = ngôn ngữ không hỗ trợ outline.
+    pub symbols: &'static str,
 }
 
 /// Module ngôn ngữ: cắm vào core mà không sửa engine.
+/// Đọc version từ thư mục dự án: danh sách (tên thành phần, version).
+pub type DetectVersions = fn(&Path) -> Result<Vec<(&'static str, String)>>;
+
 pub struct Module {
     pub id: &'static str,
+    /// Tiền tố id của mọi luật trong module (`ruby.`, `js.`...).
+    pub rule_prefix: &'static str,
     pub languages: &'static [Language],
     /// YAML luật riêng của ngôn ngữ (nhúng vào binary).
     pub rules: &'static str,
-    pub analyzers: fn() -> Vec<Box<dyn Analyzer>>,
-    /// Đọc version runtime / framework từ file của dự án: (tên, version).
-    pub detect_versions: fn(&Path) -> Vec<(&'static str, String)>,
+    /// Đọc version runtime / framework từ file của dự án: (tên, version). File khai báo hỏng là lỗi.
+    pub detect_versions: DetectVersions,
 }
 
-/// Đọc file trong repo; không có thì `None`.
-#[allow(dead_code)] // dùng bởi các module ngôn ngữ (không dùng khi build không có module nào)
-pub fn read(root: &Path, rel: &str) -> Option<String> {
-    std::fs::read_to_string(root.join(rel)).ok()
+/// Thêm ngôn ngữ: tạo `src/lang/<id>/`, thêm feature trong Cargo.toml, thêm một dòng ở đây.
+macro_rules! register {
+    ($($m:ident = $f:literal),* $(,)?) => {
+        $( #[cfg(feature = $f)] mod $m; )*
+        /// Các module đã build vào binary.
+        pub fn modules() -> &'static [&'static Module] {
+            static M: OnceLock<Vec<&'static Module>> = OnceLock::new();
+            M.get_or_init(|| vec![$( #[cfg(feature = $f)] &$m::MODULE, )*])
+        }
+    };
+}
+register!(
+    ruby = "ruby",
+    javascript = "javascript",
+    python = "python",
+    go = "go",
+    php = "php",
+);
+
+/// Đọc file trong `dir`; không có file thì `Ok(None)`, lỗi đọc khác là lỗi.
+#[cfg_attr(
+    not(any(
+        feature = "ruby",
+        feature = "javascript",
+        feature = "python",
+        feature = "go",
+        feature = "php"
+    )),
+    allow(dead_code)
+)] // chỉ module ngôn ngữ dùng
+pub fn read(dir: &Path, rel: &str) -> Result<Option<String>> {
+    match std::fs::read_to_string(dir.join(rel)) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("đọc {}", dir.join(rel).display())),
+    }
 }
 
 /// Nhóm 1 của regex đầu tiên khớp trong file.
-#[allow(dead_code)] // dùng bởi các module ngôn ngữ (không dùng khi build không có module nào)
-pub fn capture(root: &Path, rel: &str, re: &str) -> Option<String> {
-    let text = read(root, rel)?;
-    let re = regex::Regex::new(re).expect("regex hằng trong module ngôn ngữ");
-    re.captures(&text).map(|c| c[1].trim().to_string())
+#[cfg_attr(
+    not(any(
+        feature = "ruby",
+        feature = "javascript",
+        feature = "python",
+        feature = "go",
+        feature = "php"
+    )),
+    allow(dead_code)
+)] // chỉ module ngôn ngữ dùng
+pub fn capture(dir: &Path, rel: &str, re: &str) -> Result<Option<String>> {
+    let re = Regex::new(re).context("regex trong module ngôn ngữ")?;
+    Ok(read(dir, rel)?.and_then(|t| re.captures(&t).map(|c| c[1].trim().to_string())))
 }
 
 /// Chuỗi version đầu tiên (bỏ ký tự điều kiện như `>=`, `^`, `~>`), phải đọc được.
-#[allow(dead_code)] // dùng bởi các module ngôn ngữ (không dùng khi build không có module nào)
+#[cfg_attr(
+    not(any(
+        feature = "ruby",
+        feature = "javascript",
+        feature = "python",
+        feature = "go",
+        feature = "php"
+    )),
+    allow(dead_code)
+)] // chỉ module ngôn ngữ dùng
 pub fn clean_version(raw: &str) -> Option<String> {
     let start = raw.find(|c: char| c.is_ascii_digit())?;
     let v: String = raw[start..]
@@ -71,29 +118,41 @@ pub fn clean_version(raw: &str) -> Option<String> {
     crate::version::parse(&v).map(|_| v.trim_end_matches('.').to_string())
 }
 
+/// Đọc file JSON khai báo dự án; JSON hỏng là lỗi (không coi như "chưa có version").
+#[cfg_attr(
+    not(any(
+        feature = "ruby",
+        feature = "javascript",
+        feature = "python",
+        feature = "go",
+        feature = "php"
+    )),
+    allow(dead_code)
+)] // chỉ module ngôn ngữ dùng
+pub fn read_json(dir: &Path, rel: &str) -> Result<Option<serde_json::Value>> {
+    read(dir, rel)?
+        .map(|t| {
+            serde_json::from_str(&t)
+                .with_context(|| format!("{} không phải JSON hợp lệ", dir.join(rel).display()))
+        })
+        .transpose()
+}
+
 /// Version gói trong package.json / composer.json (`dependencies` + `devDependencies` / `require`).
-#[allow(dead_code)] // dùng bởi các module ngôn ngữ (không dùng khi build không có module nào)
-pub fn json_dep(root: &Path, rel: &str, sections: &[&str], name: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(&read(root, rel)?).ok()?;
+#[cfg_attr(
+    not(any(
+        feature = "ruby",
+        feature = "javascript",
+        feature = "python",
+        feature = "go",
+        feature = "php"
+    )),
+    allow(dead_code)
+)] // chỉ module ngôn ngữ dùng
+pub fn json_dep(v: &serde_json::Value, sections: &[&str], name: &str) -> Option<String> {
     sections
         .iter()
         .find_map(|s| v.get(s)?.get(name)?.as_str().and_then(clean_version))
-}
-
-/// File đang được phân tích, dùng chung cho luật regex và module AST.
-#[allow(dead_code)] // các trường dành cho Analyzer; chưa module nào cài AST
-pub struct SourceFile<'a> {
-    pub rel_path: &'a str,
-    pub text: &'a str,
-    pub lang: &'static Language,
-    pub is_test: bool,
-}
-
-/// Bộ phân tích sâu (AST) của một module: độ phức tạp, đặt tên, code chết...
-pub trait Analyzer: Send + Sync {
-    /// Id ngôn ngữ (trong `Module::languages`) mà bộ phân tích xử lý.
-    fn language(&self) -> &'static str;
-    fn analyze(&self, file: &SourceFile) -> Vec<Finding>;
 }
 
 pub const UNIVERSAL_RULES: &str = include_str!("../../rules/universal.yml");
@@ -106,6 +165,7 @@ static GENERIC: &[Language] = &[
         filenames: &[],
         line_comments: &["//"],
         test_globs: &["tests/**/*.rs", "**/tests/**/*.rs"],
+        symbols: r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|const\s+|unsafe\s+)*(?:fn|struct|enum|trait|impl|mod|type)\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)",
     },
     Language {
         id: "csharp",
@@ -113,6 +173,7 @@ static GENERIC: &[Language] = &[
         filenames: &[],
         line_comments: &["//"],
         test_globs: &["**/*Tests.cs", "**/*Test.cs"],
+        symbols: r"^\s*(?:(?:public|private|protected|internal|static|abstract|sealed|partial|async|override|virtual)\s+)*(?:class|interface|struct|record|enum)\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)",
     },
     Language {
         id: "java",
@@ -120,6 +181,7 @@ static GENERIC: &[Language] = &[
         filenames: &[],
         line_comments: &["//"],
         test_globs: &["**/src/test/**"],
+        symbols: r"^\s*(?:(?:public|private|protected|internal|static|abstract|final|open|data|sealed)\s+)*(?:class|interface|enum|object|fun)\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)",
     },
     Language {
         id: "shell",
@@ -127,6 +189,7 @@ static GENERIC: &[Language] = &[
         filenames: &[],
         line_comments: &["#"],
         test_globs: &[],
+        symbols: r"^\s*(?:function\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_-]*)\s*\(\)",
     },
     Language {
         id: "sql",
@@ -134,6 +197,7 @@ static GENERIC: &[Language] = &[
         filenames: &[],
         line_comments: &["--"],
         test_globs: &[],
+        symbols: "",
     },
     // File cấu hình: chỉ cho luật bí mật và luật áp mọi ngôn ngữ.
     Language {
@@ -153,32 +217,27 @@ static GENERIC: &[Language] = &[
         filenames: &[".env", "Dockerfile"],
         line_comments: &["#"],
         test_globs: &[],
+        symbols: "",
     },
 ];
 
-/// Các module đã build vào binary.
-#[allow(clippy::vec_init_then_push)] // mỗi push gắn một cargo feature
-pub fn modules() -> &'static [&'static Module] {
-    static M: OnceLock<Vec<&'static Module>> = OnceLock::new();
-    M.get_or_init(|| {
-        #[allow(unused_mut)]
-        let mut v: Vec<&'static Module> = Vec::new();
-        #[cfg(feature = "ruby")]
-        v.push(&ruby::MODULE);
-        #[cfg(feature = "javascript")]
-        v.push(&javascript::MODULE);
-        #[cfg(feature = "python")]
-        v.push(&python::MODULE);
-        #[cfg(feature = "go")]
-        v.push(&go::MODULE);
-        #[cfg(feature = "php")]
-        v.push(&php::MODULE);
-        v
-    })
-}
-
 pub fn module(id: &str) -> Option<&'static Module> {
     modules().iter().copied().find(|m| m.id == id)
+}
+
+/// Id các module có trong bản build.
+pub fn ids() -> Vec<&'static str> {
+    modules().iter().map(|m| m.id).collect()
+}
+
+/// Như `module` nhưng báo lỗi kèm danh sách module có.
+pub fn module_or_err(id: &str) -> Result<&'static Module> {
+    module(id).with_context(|| {
+        format!(
+            "không có module ngôn ngữ `{id}` trong bản build (có: {})",
+            ids().join(", ")
+        )
+    })
 }
 
 /// Module chứa ngôn ngữ `lang_id`.
@@ -239,6 +298,23 @@ impl Language {
         let t = line.trim_start();
         self.line_comments.iter().any(|p| t.starts_with(p))
     }
+
+    /// Regex khai báo đã biên dịch; `None` nếu ngôn ngữ không hỗ trợ outline.
+    pub fn symbol_re(&self) -> Option<&'static Regex> {
+        static SETS: OnceLock<HashMap<&'static str, Regex>> = OnceLock::new();
+        SETS.get_or_init(|| {
+            all_languages()
+                .filter(|l| !l.symbols.is_empty())
+                .map(|l| {
+                    (
+                        l.id,
+                        Regex::new(l.symbols).expect("regex symbols trong bảng ngôn ngữ"),
+                    )
+                })
+                .collect()
+        })
+        .get(self.id)
+    }
 }
 
 #[cfg(test)]
@@ -273,19 +349,25 @@ mod tests {
             "GEM\n  specs:\n    rails (7.1.3.4)\n      actioncable (= 7.1.3.4)\n\nRUBY VERSION\n   ruby 3.3.3p89\n",
         )
         .unwrap();
-        let v = (module("ruby").unwrap().detect_versions)(d.path());
+        let detect = module("ruby").unwrap().detect_versions;
         assert_eq!(
-            v,
+            detect(d.path()).unwrap(),
             vec![
                 ("ruby", "3.3.3".to_string()),
                 ("rails", "7.1.3.4".to_string())
             ]
         );
         std::fs::write(d.path().join(".ruby-version"), "ruby-2.1.10\n").unwrap();
-        assert_eq!(
-            (module("ruby").unwrap().detect_versions)(d.path())[0].1,
-            "2.1.10"
-        );
+        assert_eq!(detect(d.path()).unwrap()[0].1, "2.1.10");
+    }
+
+    #[cfg(feature = "javascript")]
+    #[test]
+    fn package_json_hong_la_loi() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("package.json"), "{ hỏng").unwrap();
+        let err = (module("javascript").unwrap().detect_versions)(d.path()).unwrap_err();
+        assert!(format!("{err:#}").contains("package.json"));
     }
 
     #[test]
@@ -297,10 +379,42 @@ mod tests {
     }
 
     #[test]
-    fn id_ngon_ngu_khong_trung() {
+    fn id_ngon_ngu_khong_trung_va_symbols_hop_le() {
         let mut seen = std::collections::HashSet::new();
         for l in all_languages() {
             assert!(seen.insert(l.id), "trùng id ngôn ngữ {}", l.id);
+            if !l.symbols.is_empty() {
+                let re = l.symbol_re().unwrap();
+                assert!(
+                    re.capture_names().any(|n| n == Some("name")),
+                    "{} thiếu nhóm name",
+                    l.id
+                );
+            }
         }
+    }
+
+    /// Mọi feature trong `default` của Cargo.toml phải có module tương ứng (và ngược lại).
+    #[cfg(all(
+        feature = "ruby",
+        feature = "javascript",
+        feature = "python",
+        feature = "go",
+        feature = "php"
+    ))]
+    #[test]
+    fn feature_khop_module() {
+        let cargo = include_str!("../../Cargo.toml");
+        let line = cargo.lines().find(|l| l.starts_with("default = ")).unwrap();
+        let mut features: Vec<&str> = line
+            .split('"')
+            .enumerate()
+            .filter(|(i, _)| i % 2 == 1)
+            .map(|(_, s)| s)
+            .collect();
+        features.sort();
+        let mut have = ids();
+        have.sort();
+        assert_eq!(features, have);
     }
 }

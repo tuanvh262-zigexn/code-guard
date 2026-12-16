@@ -1,6 +1,6 @@
 //! `.codeguard.yml` ở gốc repo. Không có file thì dùng mặc định; file sai là lỗi.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -27,8 +27,12 @@ pub struct Config {
     pub baseline: String,
     /// Glob bỏ qua khi quét (ngoài .gitignore).
     pub ignore: Vec<String>,
-    /// File AI không được sửa (chỉ người sửa tay).
+    /// File AI không được sửa (chỉ người sửa tay). So với cả đường dẫn tuyệt đối, không phân biệt hoa/thường.
     pub protected_paths: Vec<String>,
+    /// File chứa bí mật: AI không được ghi, không được `git add`, pre-commit chặn commit.
+    pub sensitive_paths: Vec<String>,
+    /// Ngoại lệ của `sensitive_paths` (file mẫu, khoá công khai).
+    pub sensitive_allow: Vec<String>,
     /// Đổi mức luật: `id` hoặc tiền tố `id.*` -> off | warning | error.
     pub severity: BTreeMap<String, Level>,
     /// Version runtime / framework của dự án (`init` tự điền): ruby, rails, node, python...
@@ -36,7 +40,10 @@ pub struct Config {
     /// Thư mục con có ngôn ngữ / version riêng (monorepo). File thuộc workspace sâu nhất chứa nó;
     /// file ngoài mọi workspace dùng `languages` / `versions` ở trên.
     pub workspaces: Vec<WorkspaceConfig>,
+    /// File lớn hơn mức này không được quét (báo rõ là bỏ qua).
     pub max_file_bytes: u64,
+    /// Pre-commit cảnh báo file lớn hơn mức này hoặc file nhị phân.
+    pub max_commit_bytes: u64,
     pub bash_guard: BashGuard,
 }
 
@@ -91,13 +98,42 @@ impl Default for Config {
             .map(String::from)
             .to_vec(),
             protected_paths: [
-                CONFIG_FILE,
-                ".codeguard/**",
-                ".claude/settings.json",
-                ".claude/settings.local.json",
-                ".mcp.json",
-                ".git/hooks/**",
-                ".githooks/**",
+                "**/.codeguard.yml",
+                "**/.codeguard/**",
+                "**/.claude/settings.json",
+                "**/.claude/settings.local.json",
+                "**/.mcp.json",
+                "**/.git/hooks/**",
+                "**/.git/config",
+                "**/.githooks/**",
+            ]
+            .map(String::from)
+            .to_vec(),
+            sensitive_paths: [
+                "**/.env",
+                "**/.env.*",
+                "**/*.pem",
+                "**/*.key",
+                "**/*.p12",
+                "**/*.pfx",
+                "**/*.jks",
+                "**/*.keystore",
+                "**/id_rsa*",
+                "**/id_ecdsa*",
+                "**/id_ed25519*",
+                "**/credentials.json",
+                "**/*service-account*.json",
+                "**/.netrc",
+                "**/.pgpass",
+            ]
+            .map(String::from)
+            .to_vec(),
+            sensitive_allow: [
+                "**/*.example",
+                "**/*.sample",
+                "**/*.template",
+                "**/*.dist",
+                "**/*.pub",
             ]
             .map(String::from)
             .to_vec(),
@@ -105,6 +141,7 @@ impl Default for Config {
             versions: BTreeMap::new(),
             workspaces: Vec::new(),
             max_file_bytes: 1_000_000,
+            max_commit_bytes: 5_000_000,
             bash_guard: BashGuard::default(),
         }
     }
@@ -127,7 +164,11 @@ impl Config {
             return Ok(Self::default());
         }
         let text = std::fs::read_to_string(&path)?;
-        serde_yaml::from_str(&text).with_context(|| format!("{} sai cấu trúc", path.display()))
+        let cfg: Self = serde_yaml::from_str(&text)
+            .with_context(|| format!("{} sai cấu trúc", path.display()))?;
+        inside_repo(&cfg.rules_dir, "rules_dir")?;
+        inside_repo(&cfg.baseline, "baseline")?;
+        Ok(cfg)
     }
 
     /// Mức hiệu lực của luật: khớp đúng id trước, rồi tiền tố dài nhất (`ruby.*`).
@@ -147,6 +188,26 @@ impl Config {
     }
 }
 
+/// Đường dẫn tương đối nằm trong repo (không `..`, không tuyệt đối); trả về dạng chuẩn `a/b`.
+pub fn inside_repo(raw: &str, what: &str) -> Result<String> {
+    let p = raw
+        .trim()
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string();
+    if p.is_empty()
+        || p.starts_with('/')
+        || p.contains('\\')
+        || p.split('/')
+            .any(|seg| seg == ".." || seg == "." || seg.is_empty())
+    {
+        bail!(
+            "{what}: đường dẫn `{raw}` không hợp lệ (cần đường dẫn tương đối trong repo, ví dụ `backend`)"
+        );
+    }
+    Ok(p)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,5 +222,16 @@ mod tests {
         assert_eq!(c.level_for("ruby.rails.html-safe"), Some(Level::Off));
         assert_eq!(c.level_for("ruby.rails.raw-sql"), Some(Level::Error));
         assert_eq!(c.level_for("universal.x"), None);
+    }
+
+    #[test]
+    fn duong_dan_phai_trong_repo() {
+        assert_eq!(inside_repo("./apps/web/", "x").unwrap(), "apps/web");
+        for bad in ["../x", "/etc", "a/../b", "", ".", "a//b"] {
+            assert!(inside_repo(bad, "x").is_err(), "{bad}");
+        }
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(CONFIG_FILE), "baseline: ../pwn.json\n").unwrap();
+        assert!(Config::load(d.path()).is_err());
     }
 }

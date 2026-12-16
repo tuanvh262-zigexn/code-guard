@@ -4,7 +4,12 @@ Guardrail cho code do AI viết. Một binary Rust, cắm vào **Claude Code** (
 
 - **Chặn trước khi AI ghi file** (PreToolUse): đoạn code AI định ghi có vi phạm mới thì bị từ chối kèm cách sửa.
 - **Nhắc sau khi AI sửa** (PostToolUse) và **trước khi AI báo xong** (Stop), không gây vòng lặp.
-- **Chặn lệnh shell nguy hiểm**: `rm -rf` ngoài dự án, `git reset --hard`, force push, `--no-verify`, `rails db:drop`, xoá tài nguyên GCP/AWS...
+- **Chặn lệnh shell nguy hiểm**: `rm -rf` ngoài dự án hoặc `.git`, `git reset --hard`, force push, `--no-verify`,
+  đổi `core.hooksPath`, tải script rồi chạy thẳng, gửi file lên mạng bằng curl, publish gói, merge PR, `rails db:drop`,
+  xoá tài nguyên GCP/AWS... Hiểu cả `$(...)`, backtick, heredoc, `bash -c`, `eval`, `find -exec`, `xargs`, `python -c`.
+- **Bảo vệ bí mật**: AI không được ghi `.env` / khoá / credentials; commit các file đó bị chặn; bí mật không bao giờ
+  được khoá vào baseline.
+- **Chống gian lận test**: bớt test case / assertion hoặc xoá file test bị chặn khi AI sửa, cảnh báo khi commit.
 - **Chỉ chặn vi phạm mới**: so với `HEAD` của git (không cần cấu hình), hoặc với baseline cho CI. Nợ cũ không làm phiền.
 - **Module theo ngôn ngữ + luật theo version**: dự án Ruby 2.1 bị chặn `&.`, dự án Rails 6.1+ bị chặn `update_attributes`.
 
@@ -13,7 +18,7 @@ Guardrail cho code do AI viết. Một binary Rust, cắm vào **Claude Code** (
 ```bash
 # Có Rust:
 cargo install --git https://github.com/tuanvh262-zigexn/code-guard --locked
-# Không có Rust: tải binary build sẵn ở trang Releases (macOS arm64/x86_64, Linux x86_64)
+# Từ bản có tag (v*): workflow release build sẵn binary macOS arm64/x86_64, Linux x86_64/arm64 kèm SHA256
 ```
 
 ## Cắm vào một dự án
@@ -32,8 +37,10 @@ codeguard baseline            # khoá nợ cũ (cho `check --all` / CI)
 | `.codeguard.yml` | `languages:` (bạn xác nhận), `versions:` (tự đọc từ `.ruby-version`, `Gemfile.lock`, `package.json`, `go.mod`, `pyproject.toml`, `composer.json`) |
 | `.codeguard/rules/project.yml` | Luật riêng của dự án |
 | `.mcp.json` | MCP server `codeguard serve` |
-| `.claude/settings.json` | Hook `PreToolUse`, `PostToolUse`, `Stop` (gộp, không ghi đè hook đang có) |
-| `.git/hooks/pre-commit` | `codeguard check --staged` (khi có `--git-hook`) |
+| `.claude/settings.json` | Hook `PreToolUse`, `PostToolUse`, `Stop` + `permissions.ask` cho `codeguard_promote_rule` (gộp, không ghi đè cấu hình đang có) |
+| `.git/hooks/pre-commit` | `codeguard check --staged`; không thấy lệnh `codeguard` thì chặn commit (khi có `--git-hook`) |
+
+`init` in lý do nhận diện từng ngôn ngữ (số file, file khai báo) để bạn soát lại.
 
 Không chạy trong terminal (CI, AI chạy hộ): `codeguard init --languages ruby,javascript` hoặc `--yes`.
 
@@ -67,9 +74,9 @@ workspaces:
 | `codeguard check --staged` | Như trên cho file đã stage (pre-commit) |
 | `codeguard check --all` | Toàn repo trừ baseline (CI) |
 | `codeguard audit` | Toàn bộ vi phạm kể cả nợ cũ, tóm tắt theo luật |
-| `codeguard baseline` | Ghi baseline. Chỉ cho co lại; thêm nợ phải có `--allow-grow` |
+| `codeguard baseline` | Ghi baseline. Chỉ cho co lại; thêm nợ phải có `--allow-grow`. Bí mật không vào baseline |
 | `codeguard rules [--test]` | Liệt kê luật (và luật không chạy vì version); `--test` kiểm ví dụ bad/good |
-| `codeguard promote ...` | Biến lỗi bắt được khi review thành luật (`.codeguard/rules/promoted.yml`) |
+| `codeguard promote --id .. --pattern .. --message .. --bad ..` | Biến lỗi review thành luật (`.codeguard/rules/promoted.yml`); có `--requires 'rails=>=6.1'`, `--paths`, `--exclude`, `--files`, `--scope`, `--dry-run` |
 | `codeguard hook <pre-tool-use\|post-tool-use\|stop>` | Hook cho Claude Code |
 | `codeguard serve` | MCP server (stdio) |
 
@@ -80,7 +87,12 @@ workspaces:
 | `codeguard_rules` | Luật áp cho một file/ngôn ngữ: AI đọc trước khi viết |
 | `codeguard_check_file` | Vi phạm mới của một file so với HEAD |
 | `codeguard_check_changes` | Vi phạm mới của mọi file đã đổi |
-| `codeguard_promote_rule` | Thêm luật từ lỗi review (bắt buộc ví dụ bad, chạy thử trên repo trước) |
+| `codeguard_outline` | Mục lục file / thư mục (class, hàm kèm số dòng): thay cho đọc cả file |
+| `codeguard_read_symbol` | Đọc đúng thân một hàm / class theo tên |
+| `codeguard_search` | Tìm chuỗi / regex trong repo, có giới hạn số kết quả: tìm hàm có sẵn, chỗ gọi |
+| `codeguard_promote_rule` | Thêm luật MỚI từ lỗi review (bắt buộc ví dụ bad, chạy thử trên repo trước; không sửa được luật đã có) |
+
+Ba tool đọc giúp AI tốn ít token hơn: xem outline rồi đọc đúng hàm cần sửa thay vì đọc cả file lớn.
 
 ## Viết luật
 
@@ -105,7 +117,8 @@ rules:
       good: ['apiClient.get(url)']
 ```
 
-Ngoại lệ có chủ đích (người review thêm, **bắt buộc có lý do**; AI không được tự thêm):
+Ngoại lệ có chủ đích (người review thêm, **bắt buộc có lý do**; AI không được tự thêm, kể cả qua shell). Ghi đúng id
+luật hoặc nhóm `ruby.*`; không có dạng tắt hết:
 
 ```ruby
 # codeguard-allow ruby.rescue-nil -- API cũ trả chuỗi rỗng, đã có ticket #123
@@ -125,10 +138,11 @@ severity:
 Mọi lệnh chạy trong Docker, máy không cần cài Rust:
 
 ```bash
-docker compose run --rm dev cargo test
-docker compose run --rm dev cargo clippy --all-targets -- -D warnings
+docker compose run --rm check     # đủ các bước như CI: fmt, clippy, test, build không module, rules --test
 docker compose run --rm dev cargo build --release
 ```
+
+Toolchain cố định ở `rust-toolchain.toml` (dùng chung cho Docker và CI).
 
 Thiết kế, cách thêm ngôn ngữ và cách xử lý các rủi ro: [docs/DESIGN.md](docs/DESIGN.md).
 

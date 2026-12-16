@@ -1,19 +1,20 @@
 //! Nạp cấu hình + luật, quét nội dung, và tính vi phạm mới so với git / baseline.
 
-use crate::config::{Config, Level};
+use crate::config::{Config, Level, inside_repo};
 use crate::finding::{Finding, Severity, fingerprint, subtract};
-use crate::lang::{self, Analyzer, SourceFile};
 use crate::rule::{self, Rule, Stage};
-use crate::{baseline::Baseline, git};
+use crate::workspace::{self, Workspace};
+use crate::{baseline::Baseline, git, lang};
 use anyhow::{Context, Result, bail};
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::Regex;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 pub struct Engine {
     pub root: PathBuf,
+    /// `root` đã giải symlink, để so đường dẫn thật.
+    canon_root: PathBuf,
     pub cfg: Config,
     /// Mọi luật đã nạp (chung + module của mọi workspace + luật dự án).
     pub rules: Vec<Rule>,
@@ -21,96 +22,182 @@ pub struct Engine {
     pub workspaces: Vec<Workspace>,
     ignore: GlobSet,
     protected: GlobSet,
-    analyzers: Vec<(&'static str, Box<dyn Analyzer>)>,
+    sensitive: GlobSet,
+    sensitive_allow: GlobSet,
+    pub bash_allow: Vec<Regex>,
+    pub bash_deny: Vec<(Regex, String)>,
 }
 
-/// Phạm vi luật của một thư mục: module ngôn ngữ, version và các luật đang chạy.
-pub struct Workspace {
-    /// Rỗng = gốc repo.
-    pub path: String,
-    pub modules: Vec<&'static str>,
-    pub versions: BTreeMap<String, String>,
-    /// Chỉ số trong `Engine::rules` của các luật chạy ở workspace này.
-    active: Vec<usize>,
-    /// Luật không chạy vì version không khớp / chưa biết: (id, lý do).
-    pub skipped: Vec<(String, String)>,
+/// Nội dung file trên đĩa.
+pub enum Source {
+    Text(String),
+    /// Không nhận diện được ngôn ngữ, hoặc bị `ignore`.
+    Unsupported,
+    /// Lớn hơn `max_file_bytes`: không quét, người dùng được báo.
+    TooLarge,
+    Missing,
 }
 
-impl Workspace {
-    pub fn label(&self) -> &str {
-        if self.path.is_empty() {
-            "(gốc)"
-        } else {
-            &self.path
-        }
-    }
-
-    fn contains(&self, rel: &str) -> bool {
-        self.path.is_empty()
-            || rel == self.path
-            || rel
-                .strip_prefix(&self.path)
-                .is_some_and(|r| r.starts_with('/'))
-    }
-}
-
-fn resolve_modules(ids: Option<&Vec<String>>) -> Result<Vec<&'static lang::Module>> {
-    match ids {
-        None => Ok(lang::modules().to_vec()),
-        Some(ids) => ids
-            .iter()
-            .map(|id| {
-                lang::module(id).with_context(|| {
-                    let have: Vec<_> = lang::modules().iter().map(|m| m.id).collect();
-                    format!(
-                        "module ngôn ngữ `{id}` không có trong bản build (có: {})",
-                        have.join(", ")
-                    )
-                })
-            })
-            .collect(),
-    }
-}
-
-fn normalize_ws_path(raw: &str) -> Result<String> {
-    let p = raw
-        .trim()
-        .trim_start_matches("./")
-        .trim_matches('/')
-        .to_string();
-    if p.is_empty()
-        || p.starts_with('/')
-        || p.split('/')
-            .any(|seg| seg == ".." || seg == "." || seg.is_empty())
-    {
-        bail!(
-            "workspaces: path không hợp lệ `{raw}` (cần đường dẫn tương đối trong repo, ví dụ `backend`)"
-        );
-    }
-    Ok(p)
+/// Kết quả quét toàn repo.
+pub struct Scan {
+    pub findings: Vec<Finding>,
+    /// File bỏ qua vì quá `max_file_bytes`.
+    pub too_large: Vec<String>,
 }
 
 fn build_globs(patterns: &[String], what: &str) -> Result<GlobSet> {
     let mut b = GlobSetBuilder::new();
     for p in patterns {
-        b.add(Glob::new(p).with_context(|| format!("{what}: glob sai `{p}`"))?);
+        b.add(
+            GlobBuilder::new(p)
+                .case_insensitive(true)
+                .literal_separator(false)
+                .build()
+                .with_context(|| format!("{what}: glob sai `{p}`"))?,
+        );
     }
     Ok(b.build()?)
+}
+
+/// Bỏ `.` và gộp `..` theo từ vựng (không chạm đĩa).
+pub fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Đường dẫn thật: chuẩn hoá rồi giải symlink của phần đã tồn tại (file chưa tạo vẫn được).
+pub fn resolve(p: &Path) -> PathBuf {
+    let p = normalize(p);
+    let mut rest = Vec::new();
+    let mut cur = p.as_path();
+    loop {
+        if let Ok(c) = cur.canonicalize() {
+            let mut out = c;
+            for seg in rest.iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return p,
+        }
+    }
+}
+
+/// `~/x`, `$HOME/x`, `${HOME}/x` -> đường dẫn tuyệt đối.
+pub fn expand_home(raw: &str) -> String {
+    let Ok(home) = std::env::var("HOME") else {
+        return raw.to_string();
+    };
+    for prefix in ["~", "$HOME", "${HOME}"] {
+        if raw == prefix {
+            return home;
+        }
+        if let Some(rest) = raw.strip_prefix(&format!("{prefix}/")) {
+            return format!("{home}/{rest}");
+        }
+    }
+    raw.to_string()
 }
 
 /// `codeguard-allow <rule-id> -- <lý do>`: bắt buộc có lý do, nếu không thì không có hiệu lực.
 fn allow_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"codeguard-allow\s+([\w.*-]+)\s+--\s+\S.{2,}").expect("regex hằng")
+        Regex::new(r"codeguard-allow\s+([A-Za-z0-9_.*-]+)\s+--\s+\S.{2,}").expect("regex hằng")
     })
 }
 
+/// Kiểm tra do engine tự làm (không phải luật regex trong file YAML).
+pub struct EngineCheck {
+    pub id: &'static str,
+    category: &'static str,
+    pub message: &'static str,
+    fix: &'static str,
+}
+
+const TEST_FIX: &str =
+    "Không xoá test để cho qua. Nếu test thật sự thừa, báo người dùng để họ quyết định.";
+const TEST_SHRUNK: EngineCheck = EngineCheck {
+    id: "universal.test.removed",
+    category: "test-gaming",
+    message: "Bớt test case / assertion trong file test.",
+    fix: TEST_FIX,
+};
+const TEST_DELETED: EngineCheck = EngineCheck {
+    message: "Xoá cả file test.",
+    ..TEST_SHRUNK
+};
+const FILE_SENSITIVE: EngineCheck = EngineCheck {
+    id: "universal.file.sensitive",
+    category: "security",
+    message: "Commit file chứa bí mật (.env / khoá / credentials).",
+    fix: "Bỏ khỏi index (`git rm --cached <file>`), thêm vào .gitignore; key đã lộ thì xoay ngay.",
+};
+const FILE_LARGE: EngineCheck = EngineCheck {
+    id: "universal.file.large",
+    category: "size",
+    message: "Commit file nhị phân hoặc lớn hơn max_commit_bytes.",
+    fix: "Đưa file lớn ra ngoài repo (GCS / Git LFS) hoặc thêm vào .gitignore.",
+};
+/// Để `codeguard rules` liệt kê đủ.
+pub const ENGINE_CHECKS: &[&EngineCheck] = &[&TEST_SHRUNK, &FILE_SENSITIVE, &FILE_LARGE];
+
+/// Luật không tắt được bằng codeguard-allow.
+const UNSUPPRESSIBLE: &[&str] = &["universal.bypass.codeguard-allow"];
+
 fn suppressed(rule_id: &str, line: &str) -> bool {
+    if UNSUPPRESSIBLE.contains(&rule_id) {
+        return false;
+    }
     allow_re().captures_iter(line).any(|c| {
         let id = &c[1];
-        id == rule_id || id.strip_suffix('*').is_some_and(|p| rule_id.starts_with(p))
+        // Chỉ nhận id đầy đủ hoặc tiền tố nhóm `ruby.rails.*`; `*` trơn không có hiệu lực.
+        id == rule_id
+            || id
+                .strip_suffix(".*")
+                .is_some_and(|p| !p.is_empty() && rule_id.starts_with(&format!("{p}.")))
     })
+}
+
+/// Dòng khai báo test case và dòng assertion (đếm để phát hiện test bị xoá).
+fn test_counts(text: &str) -> (usize, usize) {
+    static CASE: OnceLock<Regex> = OnceLock::new();
+    static ASSERT: OnceLock<Regex> = OnceLock::new();
+    let case = CASE.get_or_init(|| {
+        Regex::new(r#"^\s*(?:(?:it|specify|scenario|example|test)\s*(?:\(|['"])|def\s+test_|func\s+Test[A-Z_]|(?:public\s+)?function\s+test|#\[test\]|@Test\b|\[(?:Fact|Test|TestMethod)\b)"#)
+            .expect("regex hằng")
+    });
+    let assert = ASSERT.get_or_init(|| {
+        Regex::new(r"\b(?:expect|assert[A-Za-z_]*|refute[A-Za-z_]*|should)\b|\bt\.(?:Error|Fatal)")
+            .expect("regex hằng")
+    });
+    text.lines().fold((0, 0), |(c, a), l| {
+        (
+            c + case.is_match(l) as usize,
+            a + assert.is_match(l) as usize,
+        )
+    })
+}
+
+/// Giải mã nội dung file. File không phải UTF-8 (Shift_JIS, EUC-JP...) vẫn được quét phần ASCII.
+pub fn decode(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 impl Engine {
@@ -119,27 +206,10 @@ impl Engine {
     }
 
     pub fn load_with(root: &Path, cfg: Config) -> Result<Self> {
-        // (path, module, version) của từng workspace; gốc luôn có.
-        let mut specs = vec![(
-            String::new(),
-            resolve_modules(cfg.languages.as_ref())?,
-            cfg.versions.clone(),
-        )];
-        for w in &cfg.workspaces {
-            let path = normalize_ws_path(&w.path)?;
-            if specs.iter().any(|(p, _, _)| *p == path) {
-                bail!("workspaces: trùng path `{path}`");
-            }
-            let modules = resolve_modules(w.languages.as_ref().or(cfg.languages.as_ref()))
-                .with_context(|| format!("workspace `{path}`"))?;
-            let mut versions = cfg.versions.clone();
-            versions.extend(w.versions.clone());
-            specs.push((path, modules, versions));
-        }
-
+        let specs = workspace::specs(&cfg)?;
         let mut used: Vec<&'static lang::Module> = Vec::new();
-        for (_, ms, _) in &specs {
-            for m in ms {
+        for s in &specs {
+            for m in &s.modules {
                 if !used.iter().any(|u| u.id == m.id) {
                     used.push(m);
                 }
@@ -149,19 +219,20 @@ impl Engine {
         for m in &used {
             rules.extend(rule::parse_file(m.rules, m.id)?);
         }
-        let dir = root.join(&cfg.rules_dir);
+        let rules_dir = inside_repo(&cfg.rules_dir, "rules_dir")?;
+        let dir = root.join(&rules_dir);
         if dir.is_dir() {
-            let mut files: Vec<_> = std::fs::read_dir(&dir)?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().is_some_and(|e| e == "yml" || e == "yaml"))
-                .collect();
+            let mut files = Vec::new();
+            for e in std::fs::read_dir(&dir).with_context(|| format!("đọc {}", dir.display()))? {
+                let p = e?.path();
+                if p.extension().is_some_and(|e| e == "yml" || e == "yaml") {
+                    files.push(p);
+                }
+            }
             files.sort();
             for f in files {
-                let origin = f
-                    .strip_prefix(root)
-                    .unwrap_or(&f)
-                    .to_string_lossy()
-                    .into_owned();
+                let name = f.file_name().map(|n| n.to_string_lossy().into_owned());
+                let origin = format!("{rules_dir}/{}", name.unwrap_or_default());
                 rules.extend(rule::parse_file(&std::fs::read_to_string(&f)?, &origin)?);
             }
         }
@@ -180,47 +251,36 @@ impl Engine {
                 _ => {}
             }
         }
+        let workspaces = workspace::build(specs, &rules)?;
 
-        let mut workspaces = Vec::new();
-        for (path, modules, versions) in specs {
-            let ids: Vec<&'static str> = modules.iter().map(|m| m.id).collect();
-            let (mut active, mut skipped) = (Vec::new(), Vec::new());
-            for (i, r) in rules.iter().enumerate() {
-                // Luật của module chỉ chạy ở workspace bật module đó.
-                if lang::module(&r.origin).is_some() && !ids.contains(&r.origin.as_str()) {
-                    continue;
-                }
-                match r
-                    .version_gap(&versions)
-                    .with_context(|| format!("workspace `{path}`"))?
-                {
-                    None => active.push(i),
-                    Some(why) => skipped.push((r.def.id.clone(), why)),
-                }
-            }
-            workspaces.push(Workspace {
-                path,
-                modules: ids,
-                versions,
-                active,
-                skipped,
-            });
+        // Thư mục luật và baseline luôn được bảo vệ, kể cả khi đổi chỗ trong cấu hình.
+        let mut protected = cfg.protected_paths.clone();
+        protected.push(format!("{rules_dir}/**"));
+        protected.push(inside_repo(&cfg.baseline, "baseline")?);
+        let mut bash_allow = Vec::new();
+        for a in &cfg.bash_guard.allow {
+            bash_allow.push(Regex::new(a).with_context(|| format!("bash_guard.allow sai: {a}"))?);
         }
-        workspaces.sort_by_key(|w| std::cmp::Reverse(w.path.len()));
-
-        let ignore = build_globs(&cfg.ignore, "ignore")?;
-        let protected = build_globs(&cfg.protected_paths, "protected_paths")?;
+        let mut bash_deny = Vec::new();
+        for d in &cfg.bash_guard.deny {
+            bash_deny.push((
+                Regex::new(&d.pattern)
+                    .with_context(|| format!("bash_guard.deny sai: {}", d.pattern))?,
+                d.message.clone(),
+            ));
+        }
         Ok(Self {
             root: root.to_path_buf(),
+            canon_root: resolve(root),
+            ignore: build_globs(&cfg.ignore, "ignore")?,
+            protected: build_globs(&protected, "protected_paths")?,
+            sensitive: build_globs(&cfg.sensitive_paths, "sensitive_paths")?,
+            sensitive_allow: build_globs(&cfg.sensitive_allow, "sensitive_allow")?,
+            bash_allow,
+            bash_deny,
             cfg,
             rules,
             workspaces,
-            ignore,
-            protected,
-            analyzers: used
-                .iter()
-                .flat_map(|m| (m.analyzers)().into_iter().map(move |a| (m.id, a)))
-                .collect(),
         })
     }
 
@@ -245,52 +305,60 @@ impl Engine {
         self.ignore.is_match(rel)
     }
 
-    pub fn is_protected(&self, rel: &str) -> bool {
-        self.protected.is_match(rel)
+    pub fn canon_root(&self) -> &Path {
+        &self.canon_root
     }
 
-    /// Đường dẫn tương đối trong repo; `None` nếu nằm ngoài repo.
-    pub fn relative(&self, path: &str) -> Option<String> {
-        let p = Path::new(path);
-        let rel = if p.is_absolute() {
-            let canon_root = self
-                .root
-                .canonicalize()
-                .unwrap_or_else(|_| self.root.clone());
-            match p.strip_prefix(&self.root) {
-                Ok(r) => r.to_path_buf(),
-                Err(_) => p.strip_prefix(&canon_root).ok()?.to_path_buf(),
-            }
-        } else {
+    /// Nội dung file ở HEAD; `None` nếu file mới hoặc repo chưa có commit.
+    pub fn head_content(&self, rel: &str) -> Result<Option<String>> {
+        Ok(self.head_blobs(&[Some(rel.to_string())])?.pop().flatten())
+    }
+
+    /// Đường dẫn thật của `raw` (tương đối thì tính từ `base`).
+    pub fn absolute(&self, raw: &str, base: &Path) -> PathBuf {
+        let raw = expand_home(raw);
+        let p = Path::new(&raw);
+        resolve(&if p.is_absolute() {
             p.to_path_buf()
-        };
-        let s = rel.to_string_lossy().replace('\\', "/");
-        let s = s.trim_start_matches("./").to_string();
-        (!s.starts_with("../")).then_some(s)
+        } else {
+            base.join(p)
+        })
+    }
+
+    fn rel_of(&self, abs: &Path) -> Option<String> {
+        let r = abs.strip_prefix(&self.canon_root).ok()?;
+        Some(r.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// Đường dẫn tương đối trong repo; `None` nếu nằm ngoài repo. Tương đối thì tính từ gốc repo.
+    pub fn relative(&self, raw: &str) -> Option<String> {
+        self.rel_of(&self.absolute(raw, &self.root))
+    }
+
+    fn matches(&self, set: &GlobSet, raw: &str, base: &Path) -> bool {
+        let abs = self.absolute(raw, base);
+        set.is_match(&abs)
+            || self.rel_of(&abs).is_some_and(|r| {
+                set.is_match(&r) || set.is_match(format!("{}/x", r.trim_end_matches('/')))
+            })
+    }
+
+    /// File guard / hook mà AI không được sửa (`raw` tương đối thì tính từ `base`).
+    pub fn is_protected_at(&self, raw: &str, base: &Path) -> bool {
+        self.matches(&self.protected, raw, base)
+    }
+
+    /// File chứa bí mật (.env, khoá...) mà AI không được ghi / commit.
+    pub fn is_sensitive_at(&self, raw: &str, base: &Path) -> bool {
+        self.matches(&self.sensitive, raw, base) && !self.matches(&self.sensitive_allow, raw, base)
     }
 
     /// Quét một nội dung theo đường dẫn (file có thể chưa tồn tại trên đĩa).
     pub fn scan_text(&self, rel: &str, text: &str, stage: Stage) -> Vec<Finding> {
-        let mut out = self.scan_with(&self.active_rules(rel), rel, text, stage);
-        let (Some(language), false) = (lang::detect(rel), self.is_ignored(rel)) else {
-            return out;
-        };
-        let ws = self.workspace_of(rel);
-        let file = SourceFile {
-            rel_path: rel,
-            text,
-            lang: language,
-            is_test: language.is_test_file(rel),
-        };
-        for (module, a) in &self.analyzers {
-            if ws.modules.contains(module) && a.language() == language.id {
-                out.extend(a.analyze(&file));
-            }
-        }
-        out
+        self.scan_with(&self.active_rules(rel), rel, text, stage)
     }
 
-    /// Quét bằng một tập luật cho trước (chỉ luật regex).
+    /// Quét bằng một tập luật cho trước.
     pub fn scan_with(&self, rules: &[&Rule], rel: &str, text: &str, stage: Stage) -> Vec<Finding> {
         let Some(language) = lang::detect(rel) else {
             return Vec::new();
@@ -316,7 +384,6 @@ impl Engine {
                 if suppressed(&r.def.id, line) || suppressed(&r.def.id, prev) {
                     continue;
                 }
-                let snippet: String = line.trim().chars().take(160).collect();
                 out.push(Finding {
                     rule_id: r.def.id.clone(),
                     severity: r.def.severity,
@@ -324,7 +391,7 @@ impl Engine {
                     file: rel.to_string(),
                     line: i + 1,
                     fingerprint: fingerprint(&r.def.id, rel, line),
-                    snippet,
+                    snippet: line.trim().chars().take(160).collect(),
                     message: r.def.message.clone(),
                     fix: r.def.fix.clone(),
                 });
@@ -333,59 +400,148 @@ impl Engine {
         out
     }
 
-    /// Đọc file trên đĩa; `None` nếu không phải file văn bản cần quét (nhị phân, quá lớn, không có).
-    pub fn read_source(&self, rel: &str) -> Option<String> {
-        let path = self.root.join(rel);
-        let meta = std::fs::metadata(&path).ok()?;
-        if !meta.is_file() || meta.len() > self.cfg.max_file_bytes || lang::detect(rel).is_none() {
+    /// Vi phạm do engine tự tính (không phải luật regex); áp mức trong `severity:` của cấu hình.
+    fn engine_finding(
+        &self,
+        check: &EngineCheck,
+        default: Severity,
+        file: &str,
+        snippet: String,
+    ) -> Option<Finding> {
+        let severity = match self.cfg.level_for(check.id) {
+            Some(Level::Off) => return None,
+            Some(Level::Warning) => Severity::Warning,
+            Some(Level::Error) => Severity::Error,
+            None => default,
+        };
+        Some(Finding {
+            rule_id: check.id.into(),
+            severity,
+            category: check.category.into(),
+            file: file.into(),
+            line: 0,
+            fingerprint: fingerprint(check.id, file, &snippet),
+            snippet,
+            message: check.message.into(),
+            fix: Some(check.fix.into()),
+        })
+    }
+
+    /// Mức của cảnh báo xoá test: chặn AI (edit / session), chỉ nhắc người (commit / CI).
+    fn test_removed_severity(stage: Stage) -> Severity {
+        match stage {
+            Stage::Edit | Stage::Session => Severity::Error,
+            Stage::Commit | Stage::Ci => Severity::Warning,
+        }
+    }
+
+    /// File test bị bớt test case / assertion so với bản trước.
+    pub fn test_shrink(&self, rel: &str, now: &str, prev: &str, stage: Stage) -> Option<Finding> {
+        let lang = lang::detect(rel)?;
+        if !lang.is_test_file(rel) || self.is_ignored(rel) {
             return None;
         }
-        std::fs::read_to_string(path).ok()
+        let (c0, a0) = test_counts(prev);
+        let (c1, a1) = test_counts(now);
+        if c1 >= c0 && a1 >= a0 {
+            return None;
+        }
+        self.engine_finding(
+            &TEST_SHRUNK,
+            Self::test_removed_severity(stage),
+            rel,
+            format!("test case {c0} -> {c1}, assertion {a0} -> {a1}"),
+        )
+    }
+
+    fn test_deleted(&self, rel: &str, stage: Stage) -> Option<Finding> {
+        let lang = lang::detect(rel)?;
+        if !lang.is_test_file(rel) || self.is_ignored(rel) {
+            return None;
+        }
+        self.engine_finding(
+            &TEST_DELETED,
+            Self::test_removed_severity(stage),
+            rel,
+            "file test bị xoá".into(),
+        )
+    }
+
+    /// Vi phạm mới khi sửa từ `before` thành `after` (dùng cho PreToolUse).
+    pub fn edit_findings(&self, rel: &str, before: &str, after: &str) -> Vec<Finding> {
+        let mut out = self.delta(rel, after, Some(before), Stage::Edit);
+        out.extend(self.test_shrink(rel, after, before, Stage::Edit));
+        out
+    }
+
+    /// Đọc file trên đĩa để quét. Lỗi đọc (quyền...) là lỗi, không bị coi như "không có file".
+    pub fn read_source(&self, rel: &str) -> Result<Source> {
+        if lang::detect(rel).is_none() || self.is_ignored(rel) {
+            return Ok(Source::Unsupported);
+        }
+        let path = self.root.join(rel);
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Source::Missing),
+            Err(e) => return Err(e).with_context(|| format!("đọc {}", path.display())),
+        };
+        if !meta.is_file() {
+            return Ok(Source::Unsupported);
+        }
+        if meta.len() > self.cfg.max_file_bytes {
+            return Ok(Source::TooLarge);
+        }
+        let bytes = std::fs::read(&path).with_context(|| format!("đọc {}", path.display()))?;
+        Ok(Source::Text(decode(bytes)))
     }
 
     /// Mọi file trong repo không bị bỏ qua (tôn trọng .gitignore và `ignore`).
-    pub fn all_files(&self) -> Vec<String> {
-        let mut files: Vec<String> = ignore::WalkBuilder::new(&self.root)
+    pub fn all_files(&self) -> Result<Vec<String>> {
+        let mut files = Vec::new();
+        for e in ignore::WalkBuilder::new(&self.root)
             .hidden(false)
             .filter_entry(|e| e.file_name() != ".git")
             .build()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-            .filter_map(|e| self.relative(&e.path().to_string_lossy()))
-            .filter(|rel| !self.is_ignored(rel))
-            .collect();
+        {
+            let e = e.context("duyệt thư mục repo")?;
+            if !e.file_type().is_some_and(|t| t.is_file()) {
+                continue;
+            }
+            let rel = e
+                .path()
+                .strip_prefix(&self.root)
+                .with_context(|| format!("{} nằm ngoài repo", e.path().display()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if !self.is_ignored(&rel) {
+                files.push(rel);
+            }
+        }
         files.sort();
-        files
+        Ok(files)
     }
 
-    /// File nguồn (ngôn ngữ nhận diện được).
-    pub fn source_files(&self) -> Vec<String> {
-        self.all_files()
-            .into_iter()
-            .filter(|rel| lang::detect(rel).is_some())
-            .collect()
+    pub fn scan_all(&self, stage: Stage) -> Result<Scan> {
+        self.scan_all_with(None, stage)
     }
 
-    pub fn scan_all(&self, stage: Stage) -> Vec<Finding> {
-        self.source_files()
-            .iter()
-            .filter_map(|rel| {
-                self.read_source(rel)
-                    .map(|t| self.scan_text(rel, &t, stage))
-            })
-            .flatten()
-            .collect()
-    }
-
-    pub fn scan_all_with(&self, rules: &[&Rule], stage: Stage) -> Vec<Finding> {
-        self.source_files()
-            .iter()
-            .filter_map(|rel| {
-                self.read_source(rel)
-                    .map(|t| self.scan_with(rules, rel, &t, stage))
-            })
-            .flatten()
-            .collect()
+    /// Quét toàn repo; `rules` = `None` thì dùng luật của từng workspace.
+    pub fn scan_all_with(&self, rules: Option<&[&Rule]>, stage: Stage) -> Result<Scan> {
+        let mut scan = Scan {
+            findings: Vec::new(),
+            too_large: Vec::new(),
+        };
+        for rel in self.all_files()? {
+            match self.read_source(&rel)? {
+                Source::Text(t) => scan.findings.extend(match rules {
+                    Some(r) => self.scan_with(r, &rel, &t, stage),
+                    None => self.scan_text(&rel, &t, stage),
+                }),
+                Source::TooLarge => scan.too_large.push(rel),
+                Source::Unsupported | Source::Missing => {}
+            }
+        }
+        Ok(scan)
     }
 
     /// Vi phạm mới trong một file: bản hiện tại trừ bản trước (multiset theo vân tay).
@@ -403,38 +559,119 @@ impl Engine {
         }
     }
 
+    /// Nội dung ở HEAD của nhiều file trong một lần gọi git.
+    fn head_blobs(&self, bases: &[Option<String>]) -> Result<Vec<Option<String>>> {
+        let specs: Vec<String> = bases
+            .iter()
+            .flatten()
+            .map(|b| format!("HEAD:{b}"))
+            .collect();
+        let mut got = git::blobs(&self.root, &specs)?.into_iter();
+        bases
+            .iter()
+            .map(|b| match b {
+                None => Ok(None),
+                Some(_) => Ok(got
+                    .next()
+                    .context("git cat-file thiếu kết quả")?
+                    .map(decode)),
+            })
+            .collect()
+    }
+
     /// Vi phạm mới trong các file đã đổi so với HEAD (working tree).
     pub fn check_changed(&self, stage: Stage) -> Result<Vec<Finding>> {
         let mut out = Vec::new();
-        for rel in git::changed_files(&self.root)? {
-            if let Some(text) = self.read_source(&rel) {
-                out.extend(self.delta(
-                    &rel,
-                    &text,
-                    git::head_content(&self.root, &rel).as_deref(),
-                    stage,
-                ));
+        let mut files = Vec::new();
+        for c in git::changed_files(&self.root)? {
+            if c.deleted {
+                out.extend(self.test_deleted(&c.path, stage));
+                continue;
+            }
+            if let Source::Text(text) = self.read_source(&c.path)? {
+                files.push((c, text));
+            }
+        }
+        let bases: Vec<Option<String>> = files.iter().map(|(c, _)| c.base.clone()).collect();
+        for ((c, text), prev) in files.iter().zip(self.head_blobs(&bases)?) {
+            out.extend(self.delta(&c.path, text, prev.as_deref(), stage));
+            if let Some(prev) = &prev {
+                out.extend(self.test_shrink(&c.path, text, prev, stage));
             }
         }
         Ok(out)
     }
 
-    /// Vi phạm mới trong các file đã stage so với HEAD.
+    /// Vi phạm mới trong các file đã stage so với HEAD, cộng kiểm tra file bí mật / file lớn.
     pub fn check_staged(&self) -> Result<Vec<Finding>> {
+        let stage = Stage::Commit;
         let mut out = Vec::new();
-        for rel in git::staged_files(&self.root)? {
-            if lang::detect(&rel).is_none() {
+        let mut files = Vec::new();
+        for c in git::staged_files(&self.root)? {
+            if c.deleted {
+                out.extend(self.test_deleted(&c.path, stage));
                 continue;
             }
-            let Some(text) = git::staged_content(&self.root, &rel) else {
-                continue;
+            if self.is_sensitive_at(&c.path, &self.root) {
+                out.extend(self.engine_finding(
+                    &FILE_SENSITIVE,
+                    Severity::Error,
+                    &c.path,
+                    c.path.clone(),
+                ));
+            }
+            files.push(c);
+        }
+        let sizes = git::blob_sizes(
+            &self.root,
+            &files
+                .iter()
+                .map(|c| format!(":{}", c.path))
+                .collect::<Vec<_>>(),
+        )?;
+        let binaries = git::staged_binaries(&self.root)?;
+        let mut scan = Vec::new();
+        for (c, size) in files.into_iter().zip(sizes) {
+            if size > self.cfg.max_commit_bytes || binaries.contains(&c.path) {
+                out.extend(self.engine_finding(
+                    &FILE_LARGE,
+                    Severity::Warning,
+                    &c.path,
+                    format!("{} ({size} byte)", c.path),
+                ));
+            }
+            if lang::detect(&c.path).is_some()
+                && !self.is_ignored(&c.path)
+                && size <= self.cfg.max_file_bytes
+            {
+                scan.push(c);
+            }
+        }
+        let mut specs = Vec::new();
+        for c in &scan {
+            specs.push(format!(":{}", c.path));
+            if let Some(b) = &c.base {
+                specs.push(format!("HEAD:{b}"));
+            }
+        }
+        let mut blobs = git::blobs(&self.root, &specs)?.into_iter();
+        for c in &scan {
+            let text = blobs
+                .next()
+                .flatten()
+                .map(decode)
+                .with_context(|| format!("không đọc được `{}` trong index", c.path))?;
+            let prev = match &c.base {
+                Some(_) => blobs
+                    .next()
+                    .context("git cat-file thiếu kết quả")?
+                    .map(decode),
+                None => None,
             };
-            out.extend(self.delta(
-                &rel,
-                &text,
-                git::head_content(&self.root, &rel).as_deref(),
-                Stage::Commit,
-            ));
+            out.extend(self.delta(&c.path, &text, prev.as_deref(), stage));
+            if let Some(prev) = &prev {
+                out.extend(self.test_shrink(&c.path, &text, prev, stage));
+            }
         }
         Ok(out)
     }
@@ -444,12 +681,12 @@ impl Engine {
     }
 
     /// Toàn repo trừ baseline (nếu có).
-    pub fn check_all(&self) -> Result<Vec<Finding>> {
-        let all = self.scan_all(Stage::Ci);
-        Ok(match Baseline::load(&self.baseline_path())? {
-            Some(b) => b.new_findings(all),
-            None => all,
-        })
+    pub fn check_all(&self) -> Result<Scan> {
+        let mut scan = self.scan_all(Stage::Ci)?;
+        if let Some(b) = Baseline::load(&self.baseline_path())? {
+            scan.findings = b.new_findings(scan.findings);
+        }
+        Ok(scan)
     }
 }
 
@@ -477,33 +714,54 @@ mod tests {
     }
 
     #[test]
-    fn allow_can_ly_do() {
+    fn allow_can_ly_do_va_khong_nhan_sao_tron() {
         let (_d, e) = engine();
+        let has = |text: &str, stage: Stage, id: &str| {
+            e.scan_text("a.rb", text, stage)
+                .iter()
+                .any(|f| f.rule_id == id)
+        };
         let ok =
             "# codeguard-allow ruby.rescue-nil -- giá trị tuỳ chọn từ API cũ\nx = foo rescue nil\n";
-        assert!(
-            e.scan_text("a.rb", ok, Stage::Ci)
-                .iter()
-                .all(|f| f.rule_id != "ruby.rescue-nil")
-        );
-        let no_reason = "x = foo rescue nil # codeguard-allow ruby.rescue-nil\n";
-        assert!(
-            e.scan_text("a.rb", no_reason, Stage::Ci)
-                .iter()
-                .any(|f| f.rule_id == "ruby.rescue-nil")
-        );
+        assert!(!has(ok, Stage::Ci, "ruby.rescue-nil"));
+        let group = "x = foo rescue nil # codeguard-allow ruby.* -- nhóm ruby\n";
+        assert!(!has(group, Stage::Ci, "ruby.rescue-nil"));
+        for bad in [
+            "x = foo rescue nil # codeguard-allow ruby.rescue-nil\n",
+            "x = foo rescue nil # codeguard-allow * -- tắt hết\n",
+            "x = foo rescue nil # codeguard-allow r* -- tiền tố lạ\n",
+        ] {
+            assert!(has(bad, Stage::Ci, "ruby.rescue-nil"), "{bad}");
+        }
+        // Dòng allow luôn bị bắt ở edit / session, kể cả khi tự allow chính nó.
+        let selfallow = "# codeguard-allow universal.bypass.codeguard-allow -- x y z\n";
+        assert!(has(
+            selfallow,
+            Stage::Edit,
+            "universal.bypass.codeguard-allow"
+        ));
+        assert!(has(
+            selfallow,
+            Stage::Session,
+            "universal.bypass.codeguard-allow"
+        ));
     }
 
     #[test]
     fn luat_chi_chay_dung_stage_va_loai_file() {
         let (_d, e) = engine();
         let allow = "# codeguard-allow x -- lý do dài\n";
-        assert!(
-            e.scan_text("a.rb", allow, Stage::Edit)
-                .iter()
-                .any(|f| f.rule_id == "universal.bypass.codeguard-allow")
+        let ids = |stage| -> Vec<String> {
+            e.scan_text("a.rb", allow, stage)
+                .into_iter()
+                .map(|f| f.rule_id)
+                .collect()
+        };
+        assert_eq!(ids(Stage::Edit), vec!["universal.bypass.codeguard-allow"]);
+        assert_eq!(
+            ids(Stage::Commit),
+            vec!["universal.bypass.codeguard-allow-commit"]
         );
-        assert!(e.scan_text("a.rb", allow, Stage::Commit).is_empty());
         assert!(
             e.scan_text("app/a.rb", "  xit 'x' do\n", Stage::Ci)
                 .is_empty()
@@ -522,6 +780,29 @@ mod tests {
         let d = e.delta("a.rb", new, Some(old), Stage::Session);
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].line, 3);
+    }
+
+    #[test]
+    fn phat_hien_bot_test() {
+        let (_d, e) = engine();
+        let old = "describe X do\n  it 'a' do\n    expect(1).to eq 1\n  end\n  it 'b' do\n    expect(2).to eq 2\n  end\nend\n";
+        let new = "describe X do\n  it 'a' do\n    expect(1).to eq 1\n  end\nend\n";
+        let f = e
+            .test_shrink("spec/x_spec.rb", new, old, Stage::Edit)
+            .unwrap();
+        assert_eq!(
+            (f.rule_id.as_str(), f.severity),
+            ("universal.test.removed", Severity::Error)
+        );
+        let f = e
+            .test_shrink("spec/x_spec.rb", new, old, Stage::Commit)
+            .unwrap();
+        assert_eq!(f.severity, Severity::Warning);
+        assert!(
+            e.test_shrink("spec/x_spec.rb", old, new, Stage::Edit)
+                .is_none()
+        );
+        assert!(e.test_shrink("app/x.rb", new, old, Stage::Edit).is_none());
     }
 
     #[test]
@@ -568,6 +849,7 @@ mod tests {
             "workspaces: [{path: ../x}]",
             "workspaces: [{path: a}, {path: a/}]",
             "workspaces: [{path: a, languages: [cobol]}]",
+            "versions: {rails: \"bảy\"}",
         ] {
             let d = tempfile::tempdir().unwrap();
             std::fs::write(d.path().join(".codeguard.yml"), bad).unwrap();
@@ -576,17 +858,64 @@ mod tests {
     }
 
     #[test]
-    fn duong_dan_ngoai_repo() {
+    fn duong_dan_bao_ve_khong_lach_duoc() {
         let (d, e) = engine();
+        let root = d.path();
+        std::fs::create_dir_all(root.join("app")).unwrap();
         assert_eq!(
-            e.relative(&d.path().join("a/b.rb").to_string_lossy())
+            e.relative(&root.join("a/b.rb").to_string_lossy())
                 .as_deref(),
             Some("a/b.rb")
         );
         assert_eq!(e.relative("/etc/passwd"), None);
-        assert!(e.is_protected(".codeguard.yml"));
-        assert!(e.is_protected(".codeguard/rules/x.yml"));
+        for raw in [
+            ".codeguard.yml",
+            "./.codeguard.yml",
+            "app/../.codeguard.yml",
+            ".CodeGuard.yml",
+            ".codeguard/rules/x.yml",
+            ".codeguard/baseline.json",
+            "sub/repo/.codeguard.yml",
+            ".git/config",
+            ".git/hooks/pre-commit",
+        ] {
+            assert!(e.is_protected_at(raw, root), "{raw}");
+        }
+        assert!(e.is_protected_at(&root.join("app/../.mcp.json").to_string_lossy(), root));
+        // Gốc repo đi qua symlink vẫn nhận ra file bảo vệ.
+        #[cfg(unix)]
+        {
+            let link = tempfile::tempdir().unwrap();
+            let l = link.path().join("r");
+            std::os::unix::fs::symlink(root, &l).unwrap();
+            assert!(e.is_protected_at(&l.join(".codeguard.yml").to_string_lossy(), root));
+            assert_eq!(
+                e.relative(&l.join("app/x.rb").to_string_lossy()).as_deref(),
+                Some("app/x.rb")
+            );
+        }
+        assert!(!e.is_protected_at("app/x.rb", root));
+        assert!(e.is_sensitive_at(".env", root));
+        assert!(e.is_sensitive_at("config/master.key", root));
+        assert!(!e.is_sensitive_at(".env.example", root));
+        assert!(!e.is_sensitive_at("id_rsa.pub", root));
         assert!(e.is_ignored("vendor/bundle/x.rb"));
         assert!(e.is_ignored("web/node_modules/x/i.js"));
+    }
+
+    #[test]
+    fn rules_dir_rieng_cung_duoc_bao_ve() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(".codeguard.yml"), "rules_dir: guard-rules\n").unwrap();
+        let e = Engine::load(d.path()).unwrap();
+        assert!(e.is_protected_at("guard-rules/a.yml", d.path()));
+    }
+
+    #[test]
+    fn file_khong_phai_utf8_van_duoc_quet() {
+        let (d, e) = engine();
+        std::fs::write(d.path().join("sj.rb"), b"x = g rescue nil # \x82\xa0\n").unwrap();
+        let scan = e.scan_all(Stage::Ci).unwrap();
+        assert!(scan.findings.iter().any(|f| f.file == "sj.rb"));
     }
 }
