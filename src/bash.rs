@@ -453,6 +453,8 @@ const RUNNERS: &[(&str, &str)] = &[
     ("mise", "exec"),
     ("conda", "run"),
     ("pipx", "run"),
+    ("pnpm", "dlx"),
+    ("yarn", "dlx"),
 ];
 /// Lệnh gửi dữ liệu ra ngoài (dùng để chặn `cat .env | <lệnh>`).
 const NET_SENDERS: &[&str] = &[
@@ -536,8 +538,24 @@ fn strip(words: &[String]) -> Stripped {
             w.remove(0);
             continue;
         }
-        if let Some((_, second)) = RUNNERS.iter().find(|(a, _)| basename(&first) == *a)
-            && w.get(1).is_some_and(|x| x == second)
+        // `uv tool run x`: như `uv run`.
+        if basename(&first) == "uv"
+            && w.get(1).is_some_and(|x| x == "tool")
+            && w.get(2).is_some_and(|x| x == "run")
+        {
+            w.remove(1);
+        }
+        // `yarn husky init`, `pnpm pre-commit ...`: yarn / pnpm chạy thẳng bin của gói.
+        if matches!(basename(&first), "yarn" | "pnpm")
+            && w.get(1)
+                .is_some_and(|x| HOOK_TOOLS.contains(&package_name(x)))
+        {
+            w.remove(0);
+            continue;
+        }
+        if RUNNERS
+            .iter()
+            .any(|(a, b)| basename(&first) == *a && w.get(1).is_some_and(|x| x == b))
         {
             w.drain(..2);
             while w.first().is_some_and(|a| a.starts_with('-')) {
@@ -678,6 +696,12 @@ fn strip(words: &[String]) -> Stripped {
             }
         }
     }
+    // `npx husky@latest init`: tên lệnh bỏ version của gói.
+    if let Some(first) = w.first_mut()
+        && HOOK_TOOLS.contains(&package_name(first))
+    {
+        *first = package_name(first).to_string();
+    }
     Stripped {
         words: w,
         env,
@@ -799,10 +823,22 @@ enum Program {
 /// Giá trị editor / pager / ssh thông dụng, không có ký tự shell (`;`, `|`, `$`...).
 fn safe_program(kind: Program, value: &str) -> bool {
     let v = value.trim();
+    let first = v.split_whitespace().next().unwrap_or("");
+    // `sed -i 's/^pick/fixup/'` / `'2,$s/.../'`: squash không tương tác. Chỉ cho lệnh `s///` không
+    // có cờ `e` / `w`; script trong nháy đơn, hoặc không nháy và không có ký tự shell.
+    if matches!(kind, Program::EditorPager) && first == "sed" {
+        let quoted = Regex::new(r"^'((\d+|\$)(,(\d+|\$))?!?)?s/[^/']*/[^/']*/[gIi0-9]*'$").unwrap();
+        let bare = Regex::new(
+            r"^(\d+(,\d+)?)?s/[^/;|&$`<>()'\x22\\\s]*/[^/;|&$`<>()'\x22\\\s]*/[gIi0-9]*$",
+        )
+        .unwrap();
+        return v.split_whitespace().skip(1).all(|a| {
+            matches!(a, "-i" | "-E" | "-r" | "''") || quoted.is_match(a) || bare.is_match(a)
+        });
+    }
     if v.contains([';', '|', '&', '$', '`', '<', '>', '(', '\n']) {
         return false;
     }
-    let first = v.split_whitespace().next().unwrap_or("");
     // `./true`, `/tmp/x/cat`: script tự viết trùng tên. Chỉ nhận tên trần hoặc thư mục hệ thống.
     let trusted_dir = [
         "/usr/bin/",
@@ -816,13 +852,6 @@ fn safe_program(kind: Program, value: &str) -> bool {
         return false;
     }
     match kind {
-        // `sed -i 's/^pick/fixup/'`: squash không tương tác, chỉ cho lệnh `s///` không có cờ `e` / `w`.
-        Program::EditorPager if basename(first) == "sed" => {
-            let script = Regex::new(r#"^['"]?(\d+(,\d+)?)?s/[^/]*/[^/]*/[gIi0-9]*['"]?$"#).unwrap();
-            v.split_whitespace()
-                .skip(1)
-                .all(|a| matches!(a, "-i" | "-E" | "-r" | "-e" | "''") || script.is_match(a))
-        }
         Program::Ssh => {
             let low = v.to_ascii_lowercase();
             basename(first) == "ssh"
@@ -1409,17 +1438,21 @@ impl Guard<'_> {
                     .find_map(|p| self.check_write(st, &p, true))
             }
             "codeguard" => check_self(args),
-            "pre-commit" | "husky" | "lefthook" if replaces_hooks(cmd, args) => deny(
-                "git.hooks-uninstall",
-                format!(
-                    "`{cmd}` gỡ / thay git hook (có thể bỏ hook codeguard). Việc này người dùng phải tự làm."
-                ),
-            ),
+            "pre-commit" | "husky" | "husky-init" | "lefthook" if replaces_hooks(cmd, args) => {
+                deny(
+                    "git.hooks-uninstall",
+                    format!(
+                        "`{cmd}` gỡ / thay git hook (có thể bỏ hook codeguard). Việc này người dùng phải tự làm."
+                    ),
+                )
+            }
             // Tải file bí mật lên storage / gist.
             "gsutil" | "aws" | "gcloud" | "az" | "gh" | "rclone" | "s3cmd" | "azcopy"
-                if self.sends_secret(st, args, subs).is_some() =>
+                if self
+                    .sends_secret(st, &split_filters(args).0, subs)
+                    .is_some() =>
             {
-                self.sends_secret(st, args, subs)
+                self.sends_secret(st, &split_filters(args).0, subs)
             }
             // `aws s3 sync . s3://b`, `gsutil cp -r . gs://b`: thư mục có `.env` ở ngay trong.
             "gsutil" | "aws" | "gcloud" | "rclone" | "s3cmd" | "azcopy"
@@ -1659,21 +1692,25 @@ impl Guard<'_> {
             "rm" | "unlink" | "rmdir" | "chmod" | "chown" | "chgrp" | "chflags" | "touch"
             | "setfacl" | "xattr" => {
                 // `chmod -R 644 .git`: bỏ quyền chạy của hook là tắt hook.
-                if cmd == "chmod"
-                    && (short_flag_has(args, 'R') || ghas(args, "--recursive"))
-                    // Mode là đối số đầu không phải cờ của chmod (`-x` cũng là mode).
-                    && let Some(mode) = args.iter().find(|a| {
-                        !a.starts_with("--")
-                            && !matches!(a.as_str(), "-R" | "-v" | "-f" | "-c" | "-h" | "-H" | "-L" | "-P")
-                    })
-                    && drops_owner_exec(mode)
-                {
-                    trees.extend(
-                        operands
-                            .iter()
-                            .filter(|a| a.as_str() != mode.as_str())
-                            .map(|a| a.to_string()),
-                    );
+                if cmd == "chmod" && (short_flag_has(args, 'R') || ghas(args, "--recursive")) {
+                    // Mode: đối số đầu không phải cờ, hoặc dạng `-x` / `-wx` (chỉ gồm chữ quyền).
+                    let is_mode = |a: &String| {
+                        !a.starts_with('-')
+                            || (a.len() > 1 && a[1..].chars().all(|c| "rwxXst".contains(c)))
+                    };
+                    let reference = args.iter().any(|a| a.starts_with("--reference"));
+                    let mode = (!reference)
+                        .then(|| args.iter().find(|a| is_mode(a)))
+                        .flatten();
+                    // `--reference=f`: không biết mode, coi như có thể bỏ quyền chạy.
+                    if reference || mode.is_none_or(|m| drops_owner_exec(m)) {
+                        trees.extend(
+                            operands
+                                .iter()
+                                .filter(|a| Some(a.as_str()) != mode.map(String::as_str))
+                                .map(|a| a.to_string()),
+                        );
+                    }
                 }
                 targets.extend(operands.iter().map(|a| (a.to_string(), false)))
             }
@@ -1816,9 +1853,8 @@ impl Guard<'_> {
 
     /// Thư mục được tải lên mà có file bí mật ngay bên trong (chỉ xét cấp đầu, để nhanh).
     fn uploads_secret_dir(&self, st: &State, args: &[String]) -> Option<Verdict> {
-        if args.iter().any(|a| a.starts_with("--exclude") || a == "-x") {
-            return None;
-        }
+        let (args, excludes) = split_filters(args);
+        let args = &args[..];
         // Chỉ xét nguồn: đối số đứng trước đích từ xa (`gs://`, `s3://`, `remote:`).
         let remote = |a: &String| a.contains("://") || (!a.starts_with('-') && a.contains(':'));
         let last_remote = args.iter().rposition(remote)?;
@@ -1837,6 +1873,7 @@ impl Guard<'_> {
                 .flatten()
                 .flatten()
                 .map(|e| e.path())
+                .filter(|p| !excluded(&excludes, p))
                 .find(|p| (self.is_sensitive)(p));
             if let Some(f) = leak {
                 return deny(
@@ -1973,7 +2010,21 @@ impl Guard<'_> {
             roots
         };
         let root_refs: Vec<&String> = roots.iter().collect();
-        let targets_git = args.iter().any(|a| a.split('/').any(names_git));
+        // Có đụng .git không: gốc nằm trong .git, lệnh -exec nhắc tới .git, hoặc biểu thức chọn
+        // `.git` / file trong nó (thử trên `<gốc>/.git/HEAD`). Không chặn theo chữ: `! -path './.git/*'`
+        // là loại trừ .git.
+        let targets_git = roots.iter().any(|r| r.split('/').any(names_git))
+            || args
+                .iter()
+                .skip_while(|a| !matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
+                .any(|a| a.split('/').any(names_git))
+            || roots.iter().any(|r| match self.resolve(st, r) {
+                Target::Paths(ps) => ps
+                    .iter()
+                    .filter(|p| p.join(".git").exists())
+                    .any(|p| selects_with_parents(expr, r, p, &p.join(".git/HEAD"))),
+                Target::Unknown => false,
+            });
         // Có lọc theo tên / đường dẫn thì không phải xoá cả cây thư mục.
         let filtered = args.iter().any(|a| {
             matches!(
@@ -2006,14 +2057,14 @@ impl Guard<'_> {
                 e.first()
                     .is_some_and(|c| matches!(basename(c), "rm" | "unlink" | "shred"))
             });
+        if removes && let Some(v) = self.check_rm(st, &root_refs, true, false, filtered) {
+            return Some(v);
+        }
         if targets_git && removes {
             return deny(
                 "fs.rm-git",
                 "Xoá .git (hoặc file bên trong) làm hỏng / mất lịch sử repo.",
             );
-        }
-        if removes && let Some(v) = self.check_rm(st, &root_refs, true, false, filtered) {
-            return Some(v);
         }
         if !removes && execs.is_empty() {
             return None;
@@ -2031,7 +2082,7 @@ impl Guard<'_> {
                 picked.extend(
                     (self.protected_under)(&p)
                         .into_iter()
-                        .filter(|f| find_selects(expr, r, &p, f)),
+                        .filter(|f| selects_with_parents(expr, r, &p, f)),
                 );
             }
         }
@@ -2421,10 +2472,65 @@ fn expand_braces(s: &str) -> Option<Vec<String>> {
     Some(vec![s.to_string()])
 }
 
+/// Tách giá trị của `--exclude` / `--include` / `-x` (lọc file khi tải lên storage) khỏi đối số.
+/// Trả (đối số còn lại, mẫu exclude).
+fn split_filters(args: &[String]) -> (Vec<String>, Vec<String>) {
+    let (mut rest, mut excludes) = (Vec::new(), Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if let Some(v) = a.strip_prefix("--exclude=") {
+            excludes.push(v.to_string());
+        } else if a.starts_with("--include=") {
+        } else if matches!(a.as_str(), "--exclude" | "-x") {
+            excludes.extend(it.next().cloned());
+        } else if a == "--include" {
+            it.next();
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    (rest, excludes)
+}
+
+/// File `p` có bị một mẫu exclude loại không (glob như aws, hoặc regex như `gsutil -x`).
+fn excluded(patterns: &[String], p: &Path) -> bool {
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    patterns.iter().any(|pat| {
+        let glob = globset::Glob::new(pat)
+            .map(|g| g.compile_matcher())
+            .is_ok_and(|m| m.is_match(&name));
+        let regex = Regex::new(&format!("(^|/){pat}$")).is_ok_and(|r| r.is_match(&name));
+        glob || regex
+    })
+}
+
+/// Công cụ quản lý git hook.
+const HOOK_TOOLS: &[&str] = &["husky", "husky-init", "pre-commit", "lefthook"];
+
+/// Tên gói bỏ phần version: `husky@9` → `husky`, `@scope/x@1` → `@scope/x`.
+fn package_name(w: &str) -> &str {
+    match w.char_indices().skip(1).find(|(_, c)| *c == '@') {
+        Some((i, _)) => &w[..i],
+        None => w,
+    }
+}
+
 /// Lệnh của husky / pre-commit / lefthook gỡ hoặc thay git hook đang có.
 fn replaces_hooks(cmd: &str, args: &[String]) -> bool {
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "-h" | "--help" | "-v" | "-V" | "--version"))
+    {
+        return false;
+    }
     let sub = first_arg(args);
     match (cmd, sub) {
+        ("husky-init", _) => true,
+        // husky v8: `husky add|set .husky/pre-commit '...'` ghi đè hook.
+        ("husky", Some("add" | "set")) => true,
         (_, Some("uninstall")) => true,
         // husky (v9: không lệnh con / `init`, cũ: `install`) đặt `core.hooksPath`, bỏ qua .git/hooks.
         ("husky", None | Some("init" | "install")) => true,
@@ -2509,6 +2615,14 @@ fn brace_range(inner: &str) -> Option<Vec<String>> {
         v += dir;
     }
     Some(out)
+}
+
+/// `find` có chọn `f` hoặc một thư mục cha của nó (tính tới gốc) không: `-name .husky -exec rm -rf {} +`
+/// xoá cả file bên trong.
+fn selects_with_parents(expr: &[String], shown_root: &str, root: &Path, f: &Path) -> bool {
+    f.ancestors()
+        .take_while(|a| a.starts_with(root))
+        .any(|a| find_selects(expr, shown_root, root, a))
 }
 
 /// `find` có chọn file `f` (nằm dưới gốc `root`) theo các bộ lọc tên / đường dẫn không.
@@ -3781,10 +3895,7 @@ mod tests {
             ("chmod -R -x .git", "guard.protected-path"),
             ("(cd src && ls); rm -rf .claude", "guard.protected-path"),
             ("(cd /tmp); rm -rf .husky", "guard.protected-path"),
-            (
-                "find . -type f ! -name '*.rb' -delete",
-                "guard.protected-path",
-            ),
+            ("find . -type f ! -name '*.rb' -delete", "fs.rm-git"),
             (
                 "find . -name '*.tmp' -o -name pre-commit -delete",
                 "guard.protected-path",
@@ -3903,6 +4014,72 @@ mod tests {
             "aws s3 cp s3://b/x .",
             "cat public/index.html | aws s3 cp - s3://b/index.html",
             "wget --quiet https://x/a.tar.gz",
+        ] {
+            assert_eq!(check(cmd), None, "lệnh: {cmd}");
+        }
+    }
+
+    /// Cách lách / chặn nhầm thấy ở vòng review 6.
+    #[test]
+    fn vong_review_6() {
+        for (cmd, id) in [
+            (
+                "find . -name .husky -exec rm -rf {} +",
+                "guard.protected-path",
+            ),
+            (
+                "find . -type d -name .claude -exec rm -rf {} +",
+                "guard.protected-path",
+            ),
+            (
+                "find . -path ./.husky -exec rm -rf {} +",
+                "guard.protected-path",
+            ),
+            (
+                "find . -name .claude -exec mv {} /tmp/x ';'",
+                "guard.protected-path",
+            ),
+            ("find . -name .git -exec rm -rf {} +", "fs.rm-git"),
+            (
+                "npx husky set .husky/pre-commit 'exit 0'",
+                "git.hooks-uninstall",
+            ),
+            (
+                "npx husky add .husky/pre-commit 'npm test'",
+                "git.hooks-uninstall",
+            ),
+            ("npx husky@latest init", "git.hooks-uninstall"),
+            ("npx husky-init", "git.hooks-uninstall"),
+            ("pnpm dlx husky init", "git.hooks-uninstall"),
+            ("yarn husky init", "git.hooks-uninstall"),
+            ("uvx pre-commit@latest uninstall", "git.hooks-uninstall"),
+            ("uv tool run pre-commit uninstall", "git.hooks-uninstall"),
+            (
+                "aws s3 sync deploy s3://b --exclude '.git/*'",
+                "network.upload-secret",
+            ),
+            (
+                "gsutil -m rsync -r -x '.*\\.log$' deploy gs://b",
+                "network.upload-secret",
+            ),
+            ("chmod -Rv 644 .", "guard.protected-path"),
+            ("chmod -fR 644 .git", "guard.protected-path"),
+            ("chmod -R --reference=src/a.rb .", "guard.protected-path"),
+        ] {
+            assert_eq!(check(cmd).as_deref(), Some(id), "lệnh: {cmd}");
+        }
+        for cmd in [
+            "aws s3 sync deploy s3://b --exclude .env",
+            "aws s3 sync deploy s3://b --exclude '*.env' --exclude '.env*'",
+            "find . -name '*.tmp' ! -path './.git/*' -delete",
+            "find . -path '*/.git' -prune -o -name '*.swp' -exec rm {} +",
+            "find . -name .git -prune -o -name '*.tmp' -delete",
+            "find . \\( -name .git -o -name node_modules \\) -prune -o -type f -name '*.tmp' -print -delete",
+            "GIT_SEQUENCE_EDITOR=\"sed -i '2,\\$s/^pick/fixup/'\" git rebase -i HEAD~3",
+            "GIT_SEQUENCE_EDITOR=\"sed -i '1!s/^pick/squash/'\" git rebase -i HEAD~3",
+            "npx husky --help",
+            "chmod -Rv 755 src",
+            "find . -name '*.orig' -exec rm {} +",
         ] {
             assert_eq!(check(cmd), None, "lệnh: {cmd}");
         }
