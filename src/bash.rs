@@ -565,7 +565,7 @@ fn strip(words: &[String]) -> Stripped {
                 }
                 if matches!(
                     a.as_str(),
-                    "-n" | "-p" | "--name" | "--prefix" | "--with" | "--from"
+                    "-n" | "-p" | "--name" | "--prefix" | "--with" | "--from" | "--spec"
                 ) && !w.is_empty()
                 {
                     w.remove(0);
@@ -1847,7 +1847,7 @@ impl Guard<'_> {
 
     /// Thư mục được tải lên mà có file bí mật ngay bên trong (chỉ xét cấp đầu, để nhanh).
     fn uploads_secret_dir(&self, st: &State, args: &[String]) -> Option<Verdict> {
-        let (args, excludes) = split_filters(args);
+        let (args, filters) = split_filters(args);
         let args = &args[..];
         // Chỉ xét nguồn: đối số đứng trước đích từ xa (`gs://`, `s3://`, `remote:`).
         let remote = |a: &String| a.contains("://") || (!a.starts_with('-') && a.contains(':'));
@@ -1867,7 +1867,7 @@ impl Guard<'_> {
                 .flatten()
                 .flatten()
                 .map(|e| e.path())
-                .filter(|p| !excluded(&excludes, p))
+                .filter(|p| !filters.skips(p))
                 .find(|p| (self.is_sensitive)(p));
             if let Some(f) = leak {
                 return deny(
@@ -2196,6 +2196,21 @@ impl Guard<'_> {
                 return Some(v);
             }
         }
+        // `git rebase --exec 'cmd'`: lệnh chạy sau mỗi commit, kiểm như lệnh shell.
+        if sub == "rebase" {
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                let cmd = match a.as_str() {
+                    "--exec" | "-x" => it.next().cloned(),
+                    s => s.strip_prefix("--exec=").map(String::from),
+                };
+                if let Some(c) = cmd
+                    && let Some(v) = self.check_script(&c, 1, &mut st.clone())
+                {
+                    return Some(v);
+                }
+            }
+        }
         if matches!(sub, "apply" | "am")
             && let Some(v) = self
                 .patch_bodies(
@@ -2464,37 +2479,55 @@ fn expand_braces(s: &str) -> Option<Vec<String>> {
 }
 
 /// Tách giá trị của `--exclude` / `--include` / `-x` (lọc file khi tải lên storage) khỏi đối số.
-/// Trả (đối số còn lại, mẫu exclude).
-fn split_filters(args: &[String]) -> (Vec<String>, Vec<String>) {
-    let (mut rest, mut excludes) = (Vec::new(), Vec::new());
+/// Trả (đối số còn lại, bộ lọc).
+fn split_filters(args: &[String]) -> (Vec<String>, Filters) {
+    let mut rest = Vec::new();
+    let mut f = Filters::default();
     // `-x` là exclude chỉ với `gsutil rsync` / `gcloud storage rsync` (rclone: `--one-file-system`).
     let x_excludes = args.iter().any(|a| a == "rsync");
-    let mut included = false;
+    f.rclone = args
+        .first()
+        .is_some_and(|a| a == "copy" || a == "sync" || a == "move")
+        && !args.iter().any(|a| a == "s3" || a == "storage");
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if let Some(v) = a.strip_prefix("--exclude=") {
-            excludes.push(v.to_string());
-        } else if a.starts_with("--include=") {
-            included = true;
+            f.excludes.push(v.to_string());
+        } else if let Some(v) = a.strip_prefix("--include=") {
+            f.includes.push(v.to_string());
         } else if a == "--exclude" || (a == "-x" && x_excludes) {
-            excludes.extend(it.next().cloned());
+            f.excludes.extend(it.next().cloned());
         } else if a == "--include" {
-            included = true;
-            it.next();
+            f.includes.extend(it.next().cloned());
         } else {
             rest.push(a.clone());
         }
     }
-    // `--exclude '*' --include .env`: include đứng sau thắng exclude. Không tự xét thứ tự, coi như
-    // exclude không loại được gì.
-    if included {
-        excludes.clear();
-    }
-    (rest, excludes)
+    (rest, f)
 }
 
-/// File `p` có bị một mẫu exclude loại không (glob như aws, hoặc regex như `gsutil -x`).
-fn excluded(patterns: &[String], p: &Path) -> bool {
+#[derive(Default)]
+struct Filters {
+    excludes: Vec<String>,
+    includes: Vec<String>,
+    /// rclone: có `--include` thì chỉ tải file khớp include.
+    rclone: bool,
+}
+
+impl Filters {
+    /// File `p` chắc chắn không được tải lên: khớp một exclude mà không khớp include nào
+    /// (aws: include đứng sau có thể đưa file trở lại; không xét thứ tự nên coi include luôn thắng).
+    fn skips(&self, p: &Path) -> bool {
+        let included = matches_any(&self.includes, p);
+        if self.rclone && !self.includes.is_empty() && self.excludes.is_empty() {
+            return !included;
+        }
+        matches_any(&self.excludes, p) && !included
+    }
+}
+
+/// File `p` có khớp một mẫu không (glob như aws, hoặc regex như `gsutil -x`).
+fn matches_any(patterns: &[String], p: &Path) -> bool {
     let name = p
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -2550,21 +2583,25 @@ fn safe_sed(v: &str) -> bool {
         words.push(cur);
     }
     let script = Regex::new(r"^((\d+|\$)(,(\d+|\$))?!?)?\s*s/[^/\n]*/[^/\n]*/[gIi0-9]*$").unwrap();
-    let suffix = Regex::new(r"^-i[A-Za-z0-9._]*$").unwrap();
+    let suffix = Regex::new(r"^-[Er]*i?[Er]*$|^-[Er]*i[A-Za-z0-9._]*$").unwrap();
+    // Phần thay thế sinh dòng `exec` / `x` trong todo của rebase là chạy lệnh tuỳ ý.
+    let todo_exec = Regex::new(r"(^|\\n|/)\s*(x|exec)(\s|$)").unwrap();
+    let script_ok =
+        |sc: &str| script.is_match(sc) && !todo_exec.is_match(sc) && !sc.contains("\\n");
     let mut it = words.iter().skip(1).peekable();
     let mut scripts = 0;
     while let Some(a) = it.next() {
         match a.as_str() {
-            "-E" | "-r" | "" => {}
+            "-E" | "-r" | "" | "--" => {}
             "-e" => {
                 let Some(sc) = it.next() else { return false };
-                if !script.is_match(sc) {
+                if !script_ok(sc) {
                     return false;
                 }
                 scripts += 1;
             }
             a if suffix.is_match(a) => {}
-            a if script.is_match(a) => scripts += 1,
+            a if script_ok(a) => scripts += 1,
             _ => return false,
         }
     }
@@ -4208,6 +4245,50 @@ mod tests {
             "GIT_SEQUENCE_EDITOR=\"/usr/bin/sed -i.bak 's/^pick/fixup/'\" git rebase -i HEAD~3",
             "find . -name '*.tmp' -exec rm {} \\; ! -path './.git/*'",
             "lefthook -v",
+        ] {
+            assert_eq!(check(cmd), None, "lệnh: {cmd}");
+        }
+    }
+
+    /// Cách lách / chặn nhầm thấy ở vòng review 8.
+    #[test]
+    fn vong_review_8() {
+        for (cmd, id) in [
+            (
+                "git rebase -i --exec 'rm -rf .husky' HEAD~2",
+                "guard.protected-path",
+            ),
+            (
+                "git rebase --exec 'rm .codeguard.yml' HEAD~2",
+                "guard.protected-path",
+            ),
+            (
+                "GIT_SEQUENCE_EDITOR=\"sed -i 's/^pick .*/exec rm .codeguard.yml/'\" git rebase -i HEAD~2",
+                "git.exec-config",
+            ),
+            (
+                "pipx run --spec pre-commit pre-commit uninstall",
+                "git.hooks-uninstall",
+            ),
+            (
+                "aws s3 sync deploy s3://b --exclude \"*\" --include \".env\"",
+                "network.upload-secret",
+            ),
+            (
+                "rclone copy deploy remote:b --include '.env*'",
+                "network.upload-secret",
+            ),
+        ] {
+            assert_eq!(check(cmd).as_deref(), Some(id), "lệnh: {cmd}");
+        }
+        for cmd in [
+            "aws s3 sync deploy s3://b --exclude '*' --include '*.html' --include '*.css'",
+            "aws s3 cp deploy s3://b --recursive --exclude '*' --include '*.js'",
+            "aws s3 sync deploy s3://b --exclude '.env' --include '*.html'",
+            "rclone copy deploy remote:b --include '*.html'",
+            "git rebase -i --exec 'cargo test' HEAD~2",
+            "GIT_SEQUENCE_EDITOR=\"sed -Ei 's/^pick/fixup/'\" git rebase -i HEAD~3",
+            "GIT_SEQUENCE_EDITOR=\"sed -i -- 's/^pick/fixup/'\" git rebase -i HEAD~3",
         ] {
             assert_eq!(check(cmd), None, "lệnh: {cmd}");
         }
