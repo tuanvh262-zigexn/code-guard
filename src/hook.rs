@@ -92,14 +92,15 @@ fn deny(reason: String) -> Option<Value> {
 
 fn pre_bash(engine: &Engine, input: &Value, cwd: &Path) -> Option<Value> {
     let ti = input.get("tool_input").cloned().unwrap_or(Value::Null);
-    let absolute = |raw: &str| engine.absolute(raw, cwd);
-    let protected = |raw: &str| engine.is_protected_at(raw, cwd);
-    let sensitive = |raw: &str| engine.is_sensitive_at(raw, cwd);
+    let absolute = |raw: &str, base: &Path| engine.absolute(raw, base);
+    let protected = |p: &Path| engine.is_protected_at(&p.to_string_lossy(), cwd);
+    let sensitive = |p: &Path| engine.is_sensitive_at(&p.to_string_lossy(), cwd);
     let guard = Guard {
         enabled: engine.cfg.bash_guard.enabled,
         allow: &engine.bash_allow,
         deny: &engine.bash_deny,
         root: engine.canon_root(),
+        cwd,
         absolute: &absolute,
         is_protected: &protected,
         is_sensitive: &sensitive,
@@ -110,17 +111,23 @@ fn pre_bash(engine: &Engine, input: &Value, cwd: &Path) -> Option<Value> {
 }
 
 /// Áp một lần thay chuỗi như tool Edit; `None` khi không tìm thấy (tool sẽ tự báo lỗi).
+/// File xuống dòng CRLF: Claude Code vẫn khớp `old_string` viết bằng LF, nên thử lại với CRLF.
 fn apply_edit(text: &str, old: &str, new: &str, all: bool) -> Option<String> {
     if old.is_empty() {
         return text.is_empty().then(|| new.to_string());
     }
-    if !text.contains(old) {
-        return None;
-    }
-    Some(if all {
-        text.replace(old, new)
-    } else {
-        text.replacen(old, new, 1)
+    let replace = |old: &str, new: &str| {
+        text.contains(old).then(|| {
+            if all {
+                text.replace(old, new)
+            } else {
+                text.replacen(old, new, 1)
+            }
+        })
+    };
+    replace(old, new).or_else(|| {
+        (text.contains("\r\n") && old.contains('\n') && !old.contains('\r'))
+            .then(|| replace(&old.replace('\n', "\r\n"), &new.replace('\n', "\r\n")))?
     })
 }
 
@@ -184,15 +191,14 @@ fn pre_file(engine: &Engine, input: &Value, tool: &str, abs: &Path) -> Result<Op
         }
         text
     };
-    if let Some(language) = lang::detect(&rel) {
-        if edits
+    if let Some(language) = lang::detect(&rel)
+        && edits
             .iter()
             .any(|(old, new, _)| replaces_code_with_comment(language, old, new))
-        {
-            return Ok(deny(format!(
-                "[codeguard ai.code-replaced-by-comment] Sửa `{rel}` thay code thật bằng comment. Giữ nguyên code không liên quan, chỉ sửa đúng đoạn cần đổi."
-            )));
-        }
+    {
+        return Ok(deny(format!(
+            "[codeguard ai.code-replaced-by-comment] Sửa `{rel}` thay code thật bằng comment. Giữ nguyên code không liên quan, chỉ sửa đúng đoạn cần đổi."
+        )));
     }
     let errors: Vec<Finding> = engine
         .edit_findings(&rel, &before, &after)
@@ -227,8 +233,18 @@ fn post_file(engine: &Engine, abs: &Path) -> Result<Option<Value>> {
     let Some(rel) = engine.relative(&abs.to_string_lossy()) else {
         return Ok(None);
     };
-    let Source::Text(text) = engine.read_source(&rel)? else {
-        return Ok(None);
+    let text = match engine.read_source(&rel)? {
+        Source::Text(t) => t,
+        // Không quét file quá lớn (chậm); báo để AI / người dùng biết file này không được kiểm.
+        Source::TooLarge => {
+            return Ok(Some(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "additionalContext": format!("codeguard: `{rel}` lớn hơn max_file_bytes ({} byte) nên không được kiểm.", engine.cfg.max_file_bytes),
+                }
+            })));
+        }
+        Source::Missing | Source::Unsupported => return Ok(None),
     };
     let prev = engine.head_content(&rel)?;
     let mut new = engine.delta(&rel, &text, prev.as_deref(), Stage::Session);
@@ -293,7 +309,7 @@ fn stop(cwd: &Path, input: &Value) -> Result<Option<Value>> {
     // Đã bị chặn một lần mà vẫn còn lỗi: cho dừng để tránh vòng lặp, báo cho người dùng.
     if input.get("stop_hook_active").and_then(Value::as_bool) == Some(true) {
         return Ok(Some(json!({
-            "systemMessage": format!("codeguard: còn {} vi phạm chưa sửa trong file đã đổi (pre-commit / CI vẫn chặn). Chạy `codeguard check` để xem.", errors.len()),
+            "systemMessage": format!("codeguard: AI kết thúc khi còn {} vi phạm trong file đã đổi; người dùng cần xem lại (`codeguard check`). Pre-commit / CI chặn lỗi thường, còn `codeguard-allow` mới và test bị xoá chỉ hiện cảnh báo khi commit.", errors.len()),
         })));
     }
     Ok(Some(json!({
@@ -381,6 +397,18 @@ mod tests {
             ]}}),
         );
         assert!(out.contains("ruby.debugger"), "{out}");
+    }
+
+    #[test]
+    fn pre_edit_file_crlf() {
+        let d = repo();
+        let path = d.path().join("app/w.rb");
+        std::fs::write(&path, "a = 1\r\nb = 2\r\n").unwrap();
+        let out = edit(
+            d.path(),
+            json!({"tool_name": "Edit", "tool_input": {"file_path": path, "old_string": "a = 1\nb = 2", "new_string": "a = g rescue nil\nb = 2"}}),
+        );
+        assert!(out.contains("ruby.rescue-nil"), "{out}");
     }
 
     #[test]

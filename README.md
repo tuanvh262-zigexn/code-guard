@@ -6,7 +6,9 @@ Guardrail cho code do AI viết. Một binary Rust, cắm vào **Claude Code** (
 - **Nhắc sau khi AI sửa** (PostToolUse) và **trước khi AI báo xong** (Stop), không gây vòng lặp.
 - **Chặn lệnh shell nguy hiểm**: `rm -rf` ngoài dự án hoặc `.git`, `git reset --hard`, force push, `--no-verify`,
   đổi `core.hooksPath`, tải script rồi chạy thẳng, gửi file lên mạng bằng curl, publish gói, merge PR, `rails db:drop`,
-  xoá tài nguyên GCP/AWS... Hiểu cả `$(...)`, backtick, heredoc, `bash -c`, `eval`, `find -exec`, `xargs`, `python -c`.
+  xoá tài nguyên GCP/AWS... Hiểu cả `$(...)`, backtick, heredoc, `bash -c`, `eval`, `find -exec`, `xargs`, `cd`, biến
+  gán trong lệnh, glob. Đích ghi không giải được (biến lạ, lệnh con) thì chặn. Đây là phân tích tĩnh để chặn sai sót
+  và cách lách phổ biến, **không phải sandbox**: chốt cuối là pre-commit và CI (`codeguard check --all`).
 - **Bảo vệ bí mật**: AI không được ghi `.env` / khoá / credentials; commit các file đó bị chặn; bí mật không bao giờ
   được khoá vào baseline.
 - **Chống gian lận test**: bớt test case / assertion hoặc xoá file test bị chặn khi AI sửa, cảnh báo khi commit.

@@ -106,6 +106,9 @@ impl Default for Config {
                 "**/.git/hooks/**",
                 "**/.git/config",
                 "**/.githooks/**",
+                "**/.husky/**",
+                "**/.claude/hooks/**",
+                "**/.pre-commit-config.yaml",
             ]
             .map(String::from)
             .to_vec(),

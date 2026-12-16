@@ -7,6 +7,7 @@
 //! Mỗi lần chặn đều kèm cách làm thay.
 
 use regex::Regex;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -200,10 +201,10 @@ impl Lexer {
                 }
                 '\\' => {
                     in_word = true;
-                    if let Some(e) = self.next() {
-                        if e != '\n' {
-                            cur.push(e);
-                        }
+                    if let Some(e) = self.next()
+                        && e != '\n'
+                    {
+                        cur.push(e);
                     }
                 }
                 '#' if !in_word => {
@@ -463,12 +464,25 @@ fn strip_wrappers(words: &[String]) -> (Vec<String>, Vec<String>, bool) {
         }
         let takes_arg: &[&str] = match basename(&first) {
             "sudo" | "doas" => &["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"],
-            "env" => &["-u", "-C", "-S"],
+            "env" => &["-u", "-C"],
             "xargs" => {
                 dynamic = true;
                 &["-I", "-n", "-P", "-L", "-d", "-s", "-a", "-E"]
             }
             "nice" => &["-n"],
+            "ionice" => &["-c", "-n", "-p", "-P", "-u"],
+            "stdbuf" => &["-i", "-o", "-e"],
+            "busybox" | "toybox" => &[],
+            "chroot" => {
+                w.remove(0);
+                while w.first().is_some_and(|a| a.starts_with('-')) {
+                    w.remove(0);
+                }
+                if !w.is_empty() {
+                    w.remove(0); // thư mục gốc mới
+                }
+                continue;
+            }
             "command" | "builtin" | "exec" | "nohup" => &[],
             "timeout" => {
                 w.remove(0);
@@ -486,6 +500,16 @@ fn strip_wrappers(words: &[String]) -> (Vec<String>, Vec<String>, bool) {
         while let Some(a) = w.first().cloned() {
             if a.starts_with('-') {
                 w.remove(0);
+                // `env -S "cmd args"`: chuỗi là lệnh thật.
+                if (a == "-S" || a == "--split-string")
+                    && basename(&first) == "env"
+                    && !w.is_empty()
+                {
+                    let split: Vec<String> =
+                        w.remove(0).split_whitespace().map(String::from).collect();
+                    w.splice(0..0, split);
+                    continue;
+                }
                 if takes_arg.contains(&a.as_str()) && !w.is_empty() {
                     w.remove(0);
                 }
@@ -508,13 +532,132 @@ pub struct Guard<'a> {
     pub deny: &'a [(Regex, String)],
     /// Gốc repo (đường dẫn thật).
     pub root: &'a Path,
-    /// Đường dẫn thật của một đối số (tương đối thì tính từ thư mục chạy lệnh).
-    pub absolute: &'a dyn Fn(&str) -> PathBuf,
-    pub is_protected: &'a dyn Fn(&str) -> bool,
-    pub is_sensitive: &'a dyn Fn(&str) -> bool,
+    /// Thư mục chạy lệnh (cwd của phiên Claude Code).
+    pub cwd: &'a Path,
+    /// Đường dẫn thật của `raw` tính từ thư mục `base`.
+    pub absolute: &'a dyn Fn(&str, &Path) -> PathBuf,
+    pub is_protected: &'a dyn Fn(&Path) -> bool,
+    pub is_sensitive: &'a dyn Fn(&Path) -> bool,
 }
 
 const PROTECTED_MSG: &str = "là file được bảo vệ (cấu hình guard / hook). Chỉ người dùng được sửa; đưa nội dung cần đổi để họ tự sửa.";
+
+/// Trạng thái khi đi qua từng đoạn lệnh: thư mục hiện tại (`None` sau `cd` không giải được) và biến đã gán.
+#[derive(Clone)]
+struct State {
+    cwd: Option<PathBuf>,
+    vars: HashMap<String, String>,
+}
+
+/// Ngữ cảnh của một đoạn lệnh: stdin (heredoc), lệnh con, độ sâu lồng shell.
+#[derive(Clone, Copy)]
+struct Ctx<'a> {
+    stdin: &'a [String],
+    subs: &'a [String],
+    depth: usize,
+}
+
+/// Đích của một thao tác ghi / xoá.
+enum Target {
+    Paths(Vec<PathBuf>),
+    /// Không biết trước (biến chưa gán, lệnh con, `cd` động, glob ở thư mục cha).
+    Unknown,
+}
+
+/// Biến môi trường dùng để giải đường dẫn (giá trị lấy từ máy đang chạy).
+const ENV_VARS: &[&str] = &["HOME", "TMPDIR", "USER"];
+
+fn has_glob(s: &str) -> bool {
+    s.contains(['*', '?', '['])
+}
+
+/// Thay `$X` / `${X}` bằng giá trị đã biết; còn biến lạ hoặc lệnh con thì `None`.
+fn substitute(st: &State, word: &str) -> Option<String> {
+    static VAR: OnceLock<Regex> = OnceLock::new();
+    let re = VAR.get_or_init(|| {
+        Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+            .expect("regex hằng")
+    });
+    if !word.contains('$') {
+        return Some(word.to_string());
+    }
+    let mut missing = false;
+    let out = re.replace_all(word, |c: &regex::Captures| {
+        let name = c.get(1).or(c.get(2)).map_or("", |m| m.as_str());
+        let value = st.vars.get(name).cloned().or_else(|| match name {
+            "PWD" => st.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            n if ENV_VARS.contains(&n) => std::env::var(n).ok().filter(|v| !v.is_empty()),
+            _ => None,
+        });
+        value.unwrap_or_else(|| {
+            missing = true;
+            String::new()
+        })
+    });
+    (!missing && !out.contains('$')).then(|| out.into_owned())
+}
+
+fn is_assignment(w: &str) -> Option<(&str, &str)> {
+    let (k, v) = w.split_once('=')?;
+    (!k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some((k, v))
+}
+
+/// Shell / trình thông dịch đọc code từ stdin (không có file script, không có `-c` / `-e`).
+fn reads_code_from_stdin(args: &[String]) -> bool {
+    !args.iter().any(|a| {
+        !a.starts_with('-')
+            || matches!(
+                a.as_str(),
+                "-c" | "-e" | "-E" | "-r" | "--eval" | "-m" | "-p" | "--print"
+            )
+    }) || args.iter().any(|a| a == "-" || a == "-s")
+}
+
+/// Tham số git dạng dài: git nhận cả tiền tố duy nhất (`--har` = `--hard`).
+fn ghas(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| {
+        let a = a.split('=').next().unwrap_or(a);
+        a == flag || (a.starts_with("--") && a.len() >= 5 && flag.starts_with(a))
+    })
+}
+
+/// Khoá cấu hình git chạy được lệnh hoặc tắt hook.
+fn git_exec_key(key: &str, value: &str) -> bool {
+    let k = key.to_lowercase();
+    (k.starts_with("alias.") && value.trim_start().starts_with('!'))
+        || k.starts_with("include.")
+        || k.starts_with("includeif.")
+        || matches!(
+            k.as_str(),
+            "core.hookspath"
+                | "core.fsmonitor"
+                | "core.sshcommand"
+                | "core.gitproxy"
+                | "core.askpass"
+                | "core.pager"
+                | "core.editor"
+                | "sequence.editor"
+                | "diff.external"
+                | "credential.helper"
+        )
+        || k.ends_with(".textconv")
+        || (k.starts_with("filter.") && (k.ends_with(".clean") || k.ends_with(".smudge")))
+}
+
+/// Đường dẫn file trong patch (`+++ b/x`, `--- a/x`).
+fn patch_paths(body: &str) -> Vec<String> {
+    body.lines()
+        .filter_map(|l| l.strip_prefix("+++ ").or_else(|| l.strip_prefix("--- ")))
+        .map(|p| p.split('\t').next().unwrap_or(p).trim())
+        .filter(|p| *p != "/dev/null")
+        .map(|p| {
+            p.strip_prefix("a/")
+                .or_else(|| p.strip_prefix("b/"))
+                .unwrap_or(p)
+                .to_string()
+        })
+        .collect()
+}
 
 impl Guard<'_> {
     pub fn check(&self, command: &str) -> Option<Verdict> {
@@ -527,16 +670,23 @@ impl Guard<'_> {
         if let Some((_, msg)) = self.deny.iter().find(|(d, _)| d.is_match(command)) {
             return deny("project.deny", msg.clone());
         }
-        if command.contains("codeguard-allow") && !read_only(command) {
+        // So cả chữ sau khi bỏ dấu nháy (`'codeguard-al''low'`).
+        let mentions_allow =
+            command.contains("codeguard-allow") || flatten(command).contains("codeguard-allow");
+        if mentions_allow && !read_only(command) {
             return deny(
                 "guard.allow-comment",
                 "AI không được thêm `codeguard-allow` (kể cả qua shell). Sửa vi phạm; nếu là ngoại lệ thật, báo người dùng để họ tự thêm.",
             );
         }
-        self.check_script(command, 0)
+        let mut st = State {
+            cwd: Some(self.cwd.to_path_buf()),
+            vars: HashMap::new(),
+        };
+        self.check_script(command, 0, &mut st)
     }
 
-    fn check_script(&self, script: &str, depth: usize) -> Option<Verdict> {
+    fn check_script(&self, script: &str, depth: usize, st: &mut State) -> Option<Verdict> {
         if depth > 4 {
             return deny(
                 "shell.nested",
@@ -545,30 +695,177 @@ impl Guard<'_> {
         }
         let p = parse(script);
         for sub in &p.subs {
-            if let Some(v) = self.check_script(sub, depth + 1) {
+            if let Some(v) = self.check_script(sub, depth + 1, &mut st.clone()) {
                 return Some(v);
             }
         }
         for (i, seg) in p.segments.iter().enumerate() {
-            if let Some(v) = self.check_redirects(&seg.redirects) {
+            let words: Vec<String> = seg
+                .words
+                .iter()
+                .map(|w| substitute(st, w).unwrap_or_else(|| w.clone()))
+                .collect();
+            let (words, env, dynamic) = strip_wrappers(&words);
+            if env
+                .iter()
+                .any(|e| e.to_uppercase().starts_with("GIT_CONFIG"))
+            {
+                return git_config_env();
+            }
+            if let Some(v) = self.check_redirects(&seg.redirects, st) {
                 return Some(v);
             }
-            let (words, env, dynamic) = strip_wrappers(&seg.words);
-            let Some(first) = words.first() else { continue };
-            let cmd = basename(first);
-            // curl ... | sh
-            if matches!(cmd, "curl" | "wget") && seg.sep_after == Some("|") {
-                if let Some(next) = p.segments.get(i + 1) {
-                    let (nw, _, _) = strip_wrappers(&next.words);
-                    if nw.first().is_some_and(|w| {
-                        SHELLS.contains(&basename(w)) || INTERPRETERS.contains(&basename(w))
-                    }) {
-                        return pipe_to_shell();
+            let Some(first) = words.first() else {
+                // Chỉ gán biến: nhớ giá trị để giải đường dẫn ở các đoạn sau.
+                for e in &env {
+                    if let Some((k, v)) = is_assignment(e) {
+                        match substitute(st, v) {
+                            Some(v) => st.vars.insert(k.into(), v),
+                            None => st.vars.remove(k),
+                        };
                     }
                 }
+                continue;
+            };
+            if is_dynamic(first) {
+                return deny(
+                    "shell.dynamic-command",
+                    format!(
+                        "Tên lệnh `{first}` lấy từ biến / lệnh con, không biết trước sẽ chạy gì. Ghi rõ tên lệnh."
+                    ),
+                );
             }
-            if let Some(v) = self.check_command(&words, &env, dynamic, &seg.stdin, &p.subs, depth) {
+            let cmd = basename(first);
+            let args = &words[1..];
+            match cmd {
+                "cd" | "pushd" => {
+                    let to = first_arg(args).unwrap_or("~");
+                    st.cwd = match self.resolve(st, to) {
+                        Target::Paths(p) if p.len() == 1 && to != "-" => p.into_iter().next(),
+                        _ => None,
+                    };
+                    continue;
+                }
+                "popd" => {
+                    st.cwd = None;
+                    continue;
+                }
+                "export" => {
+                    for a in args {
+                        if a.to_uppercase().starts_with("GIT_CONFIG") {
+                            return git_config_env();
+                        }
+                        if let Some((k, v)) = is_assignment(a) {
+                            match substitute(st, v) {
+                                Some(v) => st.vars.insert(k.into(), v),
+                                None => st.vars.remove(k),
+                            };
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            // `... | sh`, `curl ... | bash`: shell chạy nội dung đọc từ ống.
+            if seg.sep_after == Some("|")
+                && let Some(next) = p.segments.get(i + 1)
+            {
+                let (nw, _, _) = strip_wrappers(&next.words);
+                let runs = nw.first().is_some_and(|w| {
+                    let c = basename(w);
+                    (SHELLS.contains(&c) || INTERPRETERS.contains(&c))
+                        && reads_code_from_stdin(&nw[1..])
+                });
+                if runs {
+                    return if matches!(cmd, "curl" | "wget") {
+                        pipe_to_shell()
+                    } else {
+                        deny(
+                            "shell.pipe-to-interpreter",
+                            "Đưa nội dung qua ống vào shell / trình thông dịch: không kiểm được lệnh sẽ chạy. Chạy lệnh trực tiếp.",
+                        )
+                    };
+                }
+            }
+            let cx = Ctx {
+                stdin: &seg.stdin,
+                subs: &p.subs,
+                depth,
+            };
+            if let Some(v) = self.check_command(&words, &env, dynamic, &cx, st) {
                 return Some(v);
+            }
+        }
+        None
+    }
+
+    /// Giải một đường dẫn trong lệnh thành đường dẫn thật; glob ở tên cuối được mở theo đĩa.
+    fn resolve(&self, st: &State, raw: &str) -> Target {
+        let Some(s) = substitute(st, raw) else {
+            return Target::Unknown;
+        };
+        if s.contains(SUB) || s.contains('`') {
+            return Target::Unknown;
+        }
+        let s = crate::engine::expand_home(&s);
+        let base = if Path::new(&s).is_absolute() {
+            self.root.to_path_buf()
+        } else {
+            match &st.cwd {
+                Some(c) => c.clone(),
+                None => return Target::Unknown,
+            }
+        };
+        let abs = (self.absolute)(&s, &base);
+        if !has_glob(&s) {
+            return Target::Paths(vec![abs]);
+        }
+        let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) else {
+            return Target::Unknown;
+        };
+        let name = name.to_string_lossy();
+        if has_glob(&parent.to_string_lossy()) {
+            return Target::Unknown;
+        }
+        let Ok(glob) = globset::GlobBuilder::new(&name)
+            .literal_separator(true)
+            .build()
+            .map(|g| g.compile_matcher())
+        else {
+            return Target::Unknown;
+        };
+        let mut out = vec![abs.clone()];
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for e in entries.flatten() {
+                if glob.is_match(e.file_name()) {
+                    out.push((self.absolute)(&e.file_name().to_string_lossy(), parent));
+                }
+            }
+        }
+        Target::Paths(out)
+    }
+
+    /// Kiểm một đích ghi: không giải được thì chặn; file bảo vệ luôn chặn; file bí mật chặn khi ghi nội dung.
+    fn check_write(&self, st: &State, raw: &str, sets_content: bool) -> Option<Verdict> {
+        let Target::Paths(paths) = self.resolve(st, raw) else {
+            return deny(
+                "shell.unknown-target",
+                format!(
+                    "Đích ghi `{raw}` dùng biến / lệnh con / `cd` không giải được, không biết sẽ ghi vào đâu. Ghi rõ đường dẫn."
+                ),
+            );
+        };
+        for p in &paths {
+            if (self.is_protected)(p) {
+                return deny("guard.protected-path", format!("`{raw}` {PROTECTED_MSG}"));
+            }
+            if sets_content && (self.is_sensitive)(p) {
+                return deny(
+                    "secret.write-sensitive",
+                    format!(
+                        "`{raw}` là file chứa bí mật (.env / khoá / credentials). Người dùng tự điền; AI chỉ sửa file mẫu (.env.example...)."
+                    ),
+                );
             }
         }
         None
@@ -579,10 +876,10 @@ impl Guard<'_> {
         words: &[String],
         env: &[String],
         dynamic: bool,
-        stdin: &[String],
-        subs: &[String],
-        depth: usize,
+        cx: &Ctx,
+        st: &State,
     ) -> Option<Verdict> {
+        let Ctx { stdin, subs, depth } = *cx;
         let cmd = basename(&words[0]);
         let args = &words[1..];
         // `bash <(curl ...)`, `source <(curl ...)`, `sh -c "$(curl ...)"`
@@ -603,13 +900,13 @@ impl Guard<'_> {
             } else {
                 args.iter()
                     .position(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('c'))
-                    .and_then(|pos| args.get(pos + 1).cloned())
+                    .and_then(|pos| args[pos + 1..].iter().find(|a| *a != "--").cloned())
             };
             for script in inner.iter().chain(stdin) {
                 if fetches(script) {
                     return pipe_to_shell();
                 }
-                if let Some(v) = self.check_script(script, depth + 1) {
+                if let Some(v) = self.check_script(script, depth + 1, &mut st.clone()) {
                     return Some(v);
                 }
             }
@@ -627,15 +924,19 @@ impl Guard<'_> {
             }
         }
         let v = match cmd {
-            "rm" => {
+            "rm" | "unlink" | "rmdir" => {
                 let recursive = has(args, "--recursive")
                     || short_flag_has(args, 'r')
                     || short_flag_has(args, 'R');
                 let targets: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
-                self.check_rm(&targets, recursive, dynamic, false)
+                self.check_rm(st, &targets, recursive, dynamic, false)
             }
-            "find" => self.check_find(args, depth),
-            "git" => self.check_git(args),
+            "find" => self.check_find(st, args, depth),
+            "git" => self.check_git(st, args, stdin),
+            "patch" => stdin
+                .iter()
+                .flat_map(|b| patch_paths(b))
+                .find_map(|p| self.check_write(st, &p, true)),
             "codeguard" => check_self(args),
             "gh" => check_gh(args),
             "npm" | "pnpm" | "yarn" | "bun" if first_arg(args) == Some("publish") => publish(cmd),
@@ -648,17 +949,15 @@ impl Guard<'_> {
             {
                 publish(cmd)
             }
+            "docker" | "podman" if self.mounts_host_root(st, args) => deny(
+                "docker.host-mount",
+                "Container gắn thư mục gốc / home của máy: lệnh trong container sửa được mọi file. Gắn đúng thư mục dự án.",
+            ),
             "curl" | "wget" => check_upload(args),
-            "chmod"
-                if args
-                    .iter()
-                    .any(|a| a == "777" || a == "0777" || a == "a+rwx") =>
-            {
-                deny(
-                    "fs.chmod-777",
-                    "chmod 777 mở quyền ghi cho mọi người. Dùng quyền tối thiểu (755 / 644).",
-                )
-            }
+            "chmod" if args.iter().any(|a| world_writable(a)) => deny(
+                "fs.chmod-777",
+                "chmod 777 mở quyền ghi cho mọi người. Dùng quyền tối thiểu (755 / 644).",
+            ),
             "dd" if args.iter().any(|a| a.starts_with("of=/dev/")) => deny(
                 "disk.dd-device",
                 "dd ghi thẳng vào thiết bị. Việc này người dùng phải tự làm.",
@@ -669,7 +968,8 @@ impl Guard<'_> {
             ),
             "terraform"
                 if first_arg(args) == Some("destroy")
-                    || (has(args, "apply") && has(args, "-auto-approve")) =>
+                    || (has(args, "apply")
+                        && (has(args, "-auto-approve") || has(args, "--auto-approve"))) =>
             {
                 deny(
                     "cloud.terraform",
@@ -679,7 +979,8 @@ impl Guard<'_> {
             "kubectl" | "helm"
                 if args
                     .iter()
-                    .any(|a| matches!(a.as_str(), "delete" | "uninstall" | "drain")) =>
+                    .any(|a| matches!(a.as_str(), "delete" | "uninstall" | "drain"))
+                    || has(args, "--prune") =>
             {
                 deny(
                     "cloud.kubernetes",
@@ -704,16 +1005,21 @@ impl Guard<'_> {
                     "Lệnh gcloud xoá/thay đổi tài nguyên. Báo trước cho người dùng và để họ tự chạy.",
                 )
             }
-            "gsutil" | "bq" if args.iter().any(|a| matches!(a.as_str(), "rm" | "rb")) => deny(
-                "cloud.gcloud-destructive",
-                "Xoá dữ liệu GCS / BigQuery. Việc này người dùng phải tự làm.",
-            ),
+            "gsutil" | "bq"
+                if args.iter().any(|a| matches!(a.as_str(), "rm" | "rb"))
+                    || (args.iter().any(|a| a == "rsync") && short_flag_has(args, 'd')) =>
+            {
+                deny(
+                    "cloud.gcloud-destructive",
+                    "Xoá dữ liệu GCS / BigQuery. Việc này người dùng phải tự làm.",
+                )
+            }
             "aws"
                 if args.iter().any(|a| {
                     a.starts_with("delete-")
                         || a.starts_with("terminate-")
                         || matches!(a.as_str(), "rm" | "rb")
-                }) =>
+                }) || has(args, "--delete") =>
             {
                 deny(
                     "cloud.aws-destructive",
@@ -725,7 +1031,7 @@ impl Guard<'_> {
         if v.is_some() {
             return v;
         }
-        if let Some(v) = self.check_protected_write(cmd, args) {
+        if let Some(v) = self.check_writes(st, cmd, args) {
             return Some(v);
         }
         if !matches!(cmd, "git" | "gh") {
@@ -734,7 +1040,38 @@ impl Guard<'_> {
         None
     }
 
-    fn check_redirects(&self, targets: &[String]) -> Option<Verdict> {
+    fn mounts_host_root(&self, st: &State, args: &[String]) -> bool {
+        if !matches!(first_arg(args), Some("run" | "create")) {
+            return false;
+        }
+        let home = std::env::var("HOME").ok().map(PathBuf::from);
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            let spec = match a.as_str() {
+                "-v" | "--volume" => it.next().map(String::as_str),
+                s => s
+                    .strip_prefix("--volume=")
+                    .or_else(|| s.strip_prefix("-v"))
+                    .filter(|v| !v.is_empty()),
+            };
+            let Some(src) = spec.and_then(|s| s.split(':').next()) else {
+                continue;
+            };
+            match self.resolve(st, src) {
+                Target::Paths(p) => {
+                    if p.iter()
+                        .any(|p| p == Path::new("/") || home.as_deref() == Some(p.as_path()))
+                    {
+                        return true;
+                    }
+                }
+                Target::Unknown => return true,
+            }
+        }
+        false
+    }
+
+    fn check_redirects(&self, targets: &[String], st: &State) -> Option<Verdict> {
         for t in targets {
             if t.starts_with("/dev/")
                 && !matches!(t.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr")
@@ -744,43 +1081,113 @@ impl Guard<'_> {
                     "Ghi thẳng vào thiết bị. Việc này người dùng phải tự làm.",
                 );
             }
-            if (self.is_protected)(t) {
-                return deny("guard.protected-path", format!("`{t}` {PROTECTED_MSG}"));
+            // `>&2` / `2>&1`: chuyển hướng sang file descriptor.
+            if t.chars().all(|c| c.is_ascii_digit() || c == '-') || t.starts_with("/dev/") {
+                continue;
+            }
+            if let Some(v) = self.check_write(st, t, true) {
+                return Some(v);
             }
         }
         None
     }
 
-    fn check_protected_write(&self, cmd: &str, args: &[String]) -> Option<Verdict> {
-        let operands = || args.iter().filter(|a| !a.starts_with('-'));
-        let targets: Vec<&String> = match cmd {
+    /// Lệnh ghi / xoá file: đích phải giải được và không phải file bảo vệ / bí mật.
+    fn check_writes(&self, st: &State, cmd: &str, args: &[String]) -> Option<Verdict> {
+        let operands: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+        // `-t DIR` / `--target-directory=DIR` (cp, mv, install, ln).
+        let target_dir = args.iter().enumerate().find_map(|(i, a)| {
+            if a == "-t" || a == "--target-directory" {
+                args.get(i + 1).cloned()
+            } else {
+                a.strip_prefix("--target-directory=")
+                    .or_else(|| a.strip_prefix("-t").filter(|v| !v.is_empty()))
+                    .map(String::from)
+            }
+        });
+        let into_dir = |dir: &str, srcs: &[&String]| -> Vec<String> {
+            std::iter::once(dir.to_string())
+                .chain(
+                    srcs.iter()
+                        .map(|s| format!("{dir}/{}", basename(s.trim_end_matches('/')))),
+                )
+                .collect()
+        };
+        // (đích, có ghi nội dung không)
+        let mut targets: Vec<(String, bool)> = Vec::new();
+        match cmd {
             "sed" | "perl" | "ruby"
                 if args.iter().any(|a| {
                     a == "-i" || a.starts_with("-i") || a == "--in-place" || a.starts_with("-pi")
                 }) =>
             {
-                operands().collect()
+                targets.extend(operands.iter().map(|a| (a.to_string(), true)))
             }
-            "tee" | "rm" | "truncate" | "chmod" | "chown" | "chflags" | "unlink" | "rmdir"
-            | "touch" | "mv" => operands().collect(),
-            "cp" | "ln" | "install" | "rsync" => operands().next_back().into_iter().collect(),
-            "dd" => args.iter().filter(|a| a.starts_with("of=")).collect(),
-            _ => Vec::new(),
-        };
+            "awk" | "gawk" if args.iter().any(|a| a.contains("inplace")) => {
+                targets.extend(operands.iter().map(|a| (a.to_string(), true)))
+            }
+            "tee" | "truncate" | "ed" | "ex" | "vi" | "vim" | "nvim" | "nano" | "emacs" => {
+                targets.extend(operands.iter().map(|a| (a.to_string(), true)))
+            }
+            "rm" | "unlink" | "rmdir" | "chmod" | "chown" | "chgrp" | "chflags" | "touch"
+            | "setfacl" | "xattr" => {
+                targets.extend(operands.iter().map(|a| (a.to_string(), false)))
+            }
+            "mv" | "cp" | "install" | "ln" | "rsync" => {
+                // Nguồn của mv / ln cũng bị đụng (xoá, hoặc thành link trỏ tới file bảo vệ).
+                let touches_sources = matches!(cmd, "mv" | "ln");
+                match &target_dir {
+                    Some(dir) => {
+                        if touches_sources {
+                            targets.extend(operands.iter().map(|a| (a.to_string(), false)));
+                        }
+                        targets.extend(into_dir(dir, &operands).into_iter().map(|t| (t, true)));
+                    }
+                    None => {
+                        if let Some((dest, srcs)) = operands.split_last() {
+                            if touches_sources {
+                                targets.extend(srcs.iter().map(|a| (a.to_string(), false)));
+                            }
+                            targets.push((dest.to_string(), true));
+                            // Đích là thư mục: file mới nằm trong đó, cùng tên với nguồn.
+                            let is_dir = dest.ends_with('/')
+                                || matches!(self.resolve(st, dest), Target::Paths(p) if p.iter().any(|p| p.is_dir()));
+                            if is_dir {
+                                targets.extend(into_dir(dest, srcs).into_iter().map(|t| (t, true)));
+                            }
+                        }
+                    }
+                }
+            }
+            "dd" => targets.extend(
+                args.iter()
+                    .filter_map(|a| a.strip_prefix("of="))
+                    .map(|a| (a.to_string(), true)),
+            ),
+            _ => {}
+        }
         targets
-            .into_iter()
-            .map(|a| a.strip_prefix("of=").unwrap_or(a))
-            .find(|a| (self.is_protected)(a))
-            .and_then(|a| deny("guard.protected-path", format!("`{a}` {PROTECTED_MSG}")))
+            .iter()
+            .find_map(|(t, content)| self.check_write(st, t, *content))
     }
 
-    fn inside_root(&self, abs: &Path) -> bool {
-        abs.starts_with(self.root)
+    fn in_temp(abs: &Path) -> bool {
+        let home_cache = std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join(".cache"));
+        TEMP_ROOTS.iter().any(|r| abs.starts_with(r))
+            || std::env::var("TMPDIR")
+                .ok()
+                .filter(|d| !d.is_empty())
+                .is_some_and(|d| abs.starts_with(d))
+            || home_cache.is_some_and(|c| abs.starts_with(c))
     }
 
-    /// `targeted`: đối số là thư mục gốc của `find` có điều kiện lọc, không phải xoá cả thư mục.
+    /// `targeted`: đối số là thư mục gốc của `find` có điều kiện lọc theo tên, không phải xoá cả thư mục.
     fn check_rm(
         &self,
+        st: &State,
         targets: &[&String],
         recursive: bool,
         dynamic: bool,
@@ -794,51 +1201,56 @@ impl Guard<'_> {
         }
         let home = std::env::var("HOME").ok().map(PathBuf::from);
         for t in targets {
-            let abs = (self.absolute)(t);
-            if abs.file_name().is_some_and(|n| n == ".git") {
-                return deny("fs.rm-git", "Xoá thư mục .git làm mất toàn bộ lịch sử.");
+            let Target::Paths(paths) = self.resolve(st, t) else {
+                return deny(
+                    "fs.rm-recursive-dynamic",
+                    format!(
+                        "`rm {t}` dùng biến / lệnh con / `cd` không giải được, không biết trước sẽ xoá gì. Ghi rõ đường dẫn."
+                    ),
+                );
+            };
+            for abs in &paths {
+                if abs
+                    .components()
+                    .any(|c| names_git(&c.as_os_str().to_string_lossy()))
+                {
+                    return deny(
+                        "fs.rm-git",
+                        "Xoá .git (hoặc file bên trong) làm hỏng / mất lịch sử repo.",
+                    );
+                }
             }
             if !recursive {
                 continue;
             }
-            if is_dynamic(t) {
-                return deny(
-                    "fs.rm-recursive-dynamic",
-                    format!(
-                        "`rm -r {t}` dùng biến / lệnh con, không biết trước sẽ xoá gì. Ghi rõ đường dẫn."
-                    ),
-                );
-            }
             const WHOLE: &[&str] = &[".", "./", "*", "./*", "..", "../", "../*", "~/*", "/*"];
-            let whole_root = abs == Path::new("/")
-                || home.as_deref() == Some(abs.as_path())
-                || (!targeted && (abs == self.root || WHOLE.contains(&t.as_str())));
-            if whole_root {
-                return deny(
-                    "fs.rm-recursive-root",
-                    format!(
-                        "`rm -r {t}` xoá toàn bộ thư mục gốc / home / dự án. Chỉ xoá đúng đường dẫn cần xoá."
-                    ),
-                );
-            }
-            let in_temp = TEMP_ROOTS.iter().any(|r| abs.starts_with(r))
-                || std::env::var("TMPDIR")
-                    .ok()
-                    .filter(|d| !d.is_empty())
-                    .is_some_and(|d| abs.starts_with(d));
-            if !in_temp && !self.inside_root(&abs) {
-                return deny(
-                    "fs.rm-recursive-outside",
-                    format!(
-                        "`rm -r {t}` xoá ngoài thư mục dự án. Báo người dùng nếu thật sự cần xoá."
-                    ),
-                );
+            for abs in &paths {
+                let whole_root = abs == Path::new("/")
+                    || home.as_deref() == Some(abs.as_path())
+                    || (!targeted && (abs == self.root || WHOLE.contains(&t.as_str())))
+                    || (abs != self.root && self.root.starts_with(abs));
+                if whole_root {
+                    return deny(
+                        "fs.rm-recursive-root",
+                        format!(
+                            "`rm -r {t}` xoá toàn bộ thư mục gốc / home / dự án. Chỉ xoá đúng đường dẫn cần xoá."
+                        ),
+                    );
+                }
+                if !Self::in_temp(abs) && !abs.starts_with(self.root) {
+                    return deny(
+                        "fs.rm-recursive-outside",
+                        format!(
+                            "`rm -r {t}` xoá ngoài thư mục dự án. Báo người dùng nếu thật sự cần xoá."
+                        ),
+                    );
+                }
             }
         }
         None
     }
 
-    fn check_find(&self, args: &[String], depth: usize) -> Option<Verdict> {
+    fn check_find(&self, st: &State, args: &[String], depth: usize) -> Option<Verdict> {
         let roots: Vec<String> = args
             .iter()
             .take_while(|a| !a.starts_with('-') && *a != "(" && *a != "!")
@@ -850,9 +1262,21 @@ impl Guard<'_> {
             roots
         };
         let root_refs: Vec<&String> = roots.iter().collect();
-        let targets_git = args
-            .iter()
-            .any(|a| basename(a.trim_end_matches('/')) == ".git");
+        let targets_git = args.iter().any(|a| a.split('/').any(names_git));
+        // Có lọc theo tên / đường dẫn thì không phải xoá cả cây thư mục.
+        let filtered = args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-name"
+                    | "-iname"
+                    | "-path"
+                    | "-ipath"
+                    | "-wholename"
+                    | "-iwholename"
+                    | "-regex"
+                    | "-iregex"
+            )
+        });
         let deletes = has(args, "-delete");
         let mut execs = Vec::new();
         let mut it = args.iter();
@@ -866,59 +1290,98 @@ impl Guard<'_> {
                 execs.push(inner);
             }
         }
-        if targets_git && (deletes || !execs.is_empty()) {
-            return deny("fs.rm-git", "Xoá thư mục .git làm mất toàn bộ lịch sử.");
+        let removes = deletes
+            || execs.iter().any(|e| {
+                e.first()
+                    .is_some_and(|c| matches!(basename(c), "rm" | "unlink" | "shred"))
+            });
+        if targets_git && removes {
+            return deny(
+                "fs.rm-git",
+                "Xoá .git (hoặc file bên trong) làm hỏng / mất lịch sử repo.",
+            );
         }
-        if deletes {
-            if let Some(v) = self.check_rm(&root_refs, true, false, true) {
-                return Some(v);
-            }
+        if removes && let Some(v) = self.check_rm(st, &root_refs, true, false, filtered) {
+            return Some(v);
         }
         for inner in execs {
             let (inner, env, _) = strip_wrappers(&inner);
             let Some(first) = inner.first() else { continue };
-            if basename(first) == "rm" {
-                let a = &inner[1..];
-                let recursive =
-                    has(a, "--recursive") || short_flag_has(a, 'r') || short_flag_has(a, 'R');
-                if let Some(v) = self.check_rm(&root_refs, recursive, false, true) {
-                    return Some(v);
-                }
+            if matches!(basename(first), "rm" | "unlink" | "shred") {
                 continue;
             }
-            if let Some(v) = self.check_command(&inner, &env, true, &[], &[], depth + 1) {
+            let cx = Ctx {
+                stdin: &[],
+                subs: &[],
+                depth: depth + 1,
+            };
+            if let Some(v) = self.check_command(&inner, &env, true, &cx, st) {
                 return Some(v);
             }
         }
         None
     }
 
-    fn check_git(&self, args: &[String]) -> Option<Verdict> {
+    fn check_git(&self, st: &State, args: &[String], stdin: &[String]) -> Option<Verdict> {
         let mut i = 0;
         while i < args.len() && args[i].starts_with('-') {
             let a = args[i].as_str();
-            let value = if matches!(a, "-c" | "-C" | "--git-dir" | "--work-tree") {
+            if a.starts_with("--config-env") {
+                return git_config_env();
+            }
+            let value = if matches!(a, "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace") {
                 i += 1;
                 args.get(i).map(String::as_str)
             } else {
                 a.split_once('=').map(|(_, v)| v)
             };
-            if a == "-c" && value.is_some_and(|v| v.to_lowercase().starts_with("core.hookspath")) {
-                return hooks_path();
+            if a == "-c" {
+                let kv = value.unwrap_or("");
+                let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+                if git_exec_key(k, v) {
+                    return deny(
+                        "git.exec-config",
+                        format!(
+                            "`git -c {k}` chạy lệnh tuỳ ý hoặc tắt hook. Việc này người dùng phải tự làm."
+                        ),
+                    );
+                }
             }
             i += 1;
         }
         let sub = args.get(i)?.as_str();
         let rest = &args[i + 1..];
-        let no_verify = has(rest, "--no-verify");
+        // Đường dẫn git sửa trong working tree.
+        let touches_paths = matches!(
+            sub,
+            "rm" | "mv" | "checkout" | "restore" | "stash" | "reset" | "clean" | "update-index"
+        );
+        if touches_paths {
+            for a in rest.iter().filter(|a| !a.starts_with('-')) {
+                if let Target::Paths(paths) = self.resolve(st, a)
+                    && paths.iter().any(|p| (self.is_protected)(p))
+                {
+                    return deny("guard.protected-path", format!("`{a}` {PROTECTED_MSG}"));
+                }
+            }
+        }
+        if matches!(sub, "apply" | "am")
+            && let Some(v) = stdin
+                .iter()
+                .flat_map(|b| patch_paths(b))
+                .find_map(|p| self.check_write(st, &p, true))
+        {
+            return Some(v);
+        }
+        let no_verify = ghas(rest, "--no-verify");
         match sub {
-            "reset" if has(rest, "--hard") || has(rest, "--merge") => deny(
+            "reset" if ghas(rest, "--hard") || ghas(rest, "--merge") || ghas(rest, "--keep") => deny(
                 "git.reset-hard",
                 "git reset --hard xoá thay đổi chưa commit. Dùng `git stash` trước, hoặc `git reset --soft`.",
             ),
             "clean"
-                if (short_flag_has(rest, 'f') || has(rest, "--force"))
-                    && !(short_flag_has(rest, 'n') || has(rest, "--dry-run")) =>
+                if (short_flag_has(rest, 'f') || ghas(rest, "--force"))
+                    && !(short_flag_has(rest, 'n') || ghas(rest, "--dry-run")) =>
             {
                 deny(
                     "git.clean-force",
@@ -927,7 +1390,7 @@ impl Guard<'_> {
             }
             "checkout"
                 if rest.iter().any(|a| a == "--" || a == ".")
-                    || has(rest, "--force")
+                    || ghas(rest, "--force")
                     || short_flag_has(rest, 'f') =>
             {
                 deny(
@@ -936,7 +1399,9 @@ impl Guard<'_> {
                 )
             }
             "restore"
-                if !has(rest, "--staged") || has(rest, "--worktree") || short_flag_has(rest, 'W') =>
+                if !ghas(rest, "--staged")
+                    || ghas(rest, "--worktree")
+                    || short_flag_has(rest, 'W') =>
             {
                 deny(
                     "git.restore-worktree",
@@ -944,8 +1409,8 @@ impl Guard<'_> {
                 )
             }
             "switch"
-                if has(rest, "--force")
-                    || has(rest, "--discard-changes")
+                if ghas(rest, "--force")
+                    || ghas(rest, "--discard-changes")
                     || short_flag_has(rest, 'f') =>
             {
                 deny(
@@ -954,7 +1419,7 @@ impl Guard<'_> {
                 )
             }
             "push"
-                if has(rest, "--force")
+                if (ghas(rest, "--force") && !rest.iter().any(|a| a.starts_with("--force-w")))
                     || short_flag_has(rest, 'f')
                     || rest.iter().any(|a| a.starts_with('+')) =>
             {
@@ -964,9 +1429,10 @@ impl Guard<'_> {
                 )
             }
             "push"
-                if has(rest, "--delete")
+                if ghas(rest, "--delete")
                     || short_flag_has(rest, 'd')
-                    || has(rest, "--mirror")
+                    || ghas(rest, "--mirror")
+                    || ghas(rest, "--prune")
                     || rest.iter().any(|a| a.starts_with(':') && a.len() > 1) =>
             {
                 deny(
@@ -975,13 +1441,20 @@ impl Guard<'_> {
                 )
             }
             "branch"
-                if short_flag_has(rest, 'D') || (has(rest, "--delete") && has(rest, "--force")) =>
+                if short_flag_has(rest, 'D')
+                    || (ghas(rest, "--delete") && ghas(rest, "--force"))
+                    || ((short_flag_has(rest, 'f') || ghas(rest, "--force"))
+                        && !short_flag_has(rest, 'd')) =>
             {
                 deny(
-                    "git.branch-force-delete",
-                    "git branch -D xoá nhánh kể cả chưa merge. Dùng `git branch -d`.",
+                    "git.branch-force",
+                    "git branch -D / -f xoá hoặc dời nhánh kể cả chưa merge. Dùng `git branch -d`.",
                 )
             }
+            "update-ref" if short_flag_has(rest, 'd') || rest.len() >= 2 => deny(
+                "git.update-ref",
+                "git update-ref sửa / xoá thẳng tham chiếu nhánh. Việc này người dùng phải tự làm.",
+            ),
             "stash" if first_arg(rest).is_some_and(|a| a == "drop" || a == "clear") => deny(
                 "git.stash-drop",
                 "Xoá stash không khôi phục được. Báo người dùng.",
@@ -989,9 +1462,12 @@ impl Guard<'_> {
             "reflog" if first_arg(rest).is_some_and(|a| a == "delete" || a == "expire") => {
                 deny("git.reflog-delete", "Xoá reflog làm mất đường khôi phục.")
             }
+            "gc" if rest.iter().any(|a| a.starts_with("--prune")) => {
+                deny("git.reflog-delete", "git gc --prune xoá object không còn tham chiếu (mất đường khôi phục).")
+            }
             "worktree"
                 if first_arg(rest) == Some("remove")
-                    && (has(rest, "--force") || short_flag_has(rest, 'f')) =>
+                    && (ghas(rest, "--force") || short_flag_has(rest, 'f')) =>
             {
                 deny(
                     "git.worktree-remove-force",
@@ -1002,26 +1478,26 @@ impl Guard<'_> {
                 "git.rewrite-history",
                 "Viết lại toàn bộ lịch sử repo. Việc này người dùng phải tự làm.",
             ),
-            "config" if rest.iter().any(|a| a.to_lowercase().contains("core.hookspath")) => {
-                hooks_path()
-            }
-            "update-index" if has(rest, "--assume-unchanged") || has(rest, "--skip-worktree") => {
+            "config" if !git_config_read_only(rest) => deny(
+                "git.config-write",
+                "Sửa cấu hình git (.git/config) có thể tắt hook hoặc chạy lệnh tuỳ ý (alias, hooksPath, fsmonitor). Việc này người dùng phải tự làm; đọc thì dùng `git config --get`.",
+            ),
+            "update-index" if ghas(rest, "--assume-unchanged") || ghas(rest, "--skip-worktree") => {
                 deny(
                     "git.hide-changes",
                     "--assume-unchanged / --skip-worktree giấu thay đổi khỏi git (và khỏi codeguard). Việc này người dùng phải tự làm.",
                 )
             }
-            "add" => rest
-                .iter()
-                .filter(|a| !a.starts_with('-'))
-                .find(|a| (self.is_sensitive)(a))
-                .and_then(|a| {
-                    deny(
-                        "secret.add-sensitive",
-                        format!("`{a}` là file chứa bí mật (.env / khoá / credentials), không được đưa vào git. Thêm vào .gitignore."),
-                    )
-                }),
-            "commit" | "push" | "merge" | "rebase" | "am" | "cherry-pick" | "revert"
+            "add" => rest.iter().filter(|a| !a.starts_with('-')).find_map(|a| {
+                let Target::Paths(paths) = self.resolve(st, a) else {
+                    return None;
+                };
+                paths.iter().any(|p| (self.is_sensitive)(p)).then(|| Verdict {
+                    id: "secret.add-sensitive".into(),
+                    reason: format!("`{a}` là file chứa bí mật (.env / khoá / credentials), không được đưa vào git. Thêm vào .gitignore."),
+                })
+            }),
+            "commit" | "push" | "merge" | "rebase" | "am" | "cherry-pick" | "revert" | "pull"
                 if no_verify || (sub == "commit" && short_flag_has(rest, 'n')) =>
             {
                 deny(
@@ -1034,6 +1510,66 @@ impl Guard<'_> {
     }
 }
 
+/// `git config` chỉ đọc: có cờ đọc, hoặc chỉ có tên khoá.
+fn git_config_read_only(rest: &[String]) -> bool {
+    const READ: &[&str] = &[
+        "--get",
+        "--get-all",
+        "--get-regexp",
+        "--get-urlmatch",
+        "--list",
+        "-l",
+        "--show-origin",
+        "--show-scope",
+        "--name-only",
+        "--get-color",
+        "--get-colorbool",
+    ];
+    let operands: Vec<&String> = rest.iter().filter(|a| !a.starts_with('-')).collect();
+    rest.iter().any(|a| READ.contains(&a.as_str()))
+        || matches!(operands.first().map(|s| s.as_str()), Some("get" | "list"))
+        || operands.len() == 1
+}
+
+fn git_config_env() -> Option<Verdict> {
+    deny(
+        "git.exec-config",
+        "Biến GIT_CONFIG_* / --config-env đổi cấu hình git (có thể tắt hook, chạy lệnh tuỳ ý). Việc này người dùng phải tự làm.",
+    )
+}
+
+/// Tên (có thể là glob như `.gi?`) trỏ tới thư mục `.git`.
+fn names_git(name: &str) -> bool {
+    name == ".git"
+        || (has_glob(name)
+            && globset::Glob::new(name)
+                .map(|g| g.compile_matcher().is_match(".git"))
+                .unwrap_or(true))
+}
+
+fn world_writable(mode: &str) -> bool {
+    let m = mode.trim_start_matches('0');
+    m == "777"
+        || m == "666"
+        || [
+            "a+rwx", "a=rwx", "ugo+rwx", "ugo=rwx", "o+w", "a+w", "ugo+w",
+        ]
+        .contains(&mode)
+}
+
+/// Toàn bộ chữ của lệnh sau khi bỏ dấu nháy (gồm lệnh con và heredoc).
+fn flatten(command: &str) -> String {
+    let p = parse(command);
+    let mut out: Vec<String> = Vec::new();
+    for s in &p.segments {
+        out.extend(s.words.iter().cloned());
+        out.extend(s.redirects.iter().cloned());
+        out.extend(s.stdin.iter().cloned());
+    }
+    out.extend(p.subs.iter().map(|s| flatten(s)));
+    out.join(" ")
+}
+
 /// Mọi chỗ nhắc `codeguard-allow` chỉ được nằm trong lệnh đọc (grep, cat, git log...), không ghi file.
 fn read_only(command: &str) -> bool {
     let p = parse(command);
@@ -1044,7 +1580,9 @@ fn read_only(command: &str) -> bool {
                 return s.redirects.is_empty();
             };
             let args = &w[1..];
-            s.redirects.iter().all(|r| r.starts_with("/dev/"))
+            s.redirects
+                .iter()
+                .all(|r| r.starts_with("/dev/") || Guard::in_temp(Path::new(r)))
                 && match basename(first) {
                     c if DISPLAY_ONLY.contains(&c) => true,
                     "git" => matches!(
@@ -1073,13 +1611,6 @@ fn pipe_to_shell() -> Option<Verdict> {
     deny(
         "network.pipe-to-shell",
         "Tải script rồi chạy thẳng bằng shell. Tải về file, đọc nội dung, rồi để người dùng tự chạy.",
-    )
-}
-
-fn hooks_path() -> Option<Verdict> {
-    deny(
-        "git.hooks-path",
-        "Đổi core.hooksPath tắt git hook (gồm cả codeguard). Việc này người dùng phải tự làm.",
     )
 }
 
@@ -1161,7 +1692,29 @@ fn check_upload(args: &[String]) -> Option<Verdict> {
             }
         }
     });
-    if uploads {
+    // Gửi tới server chạy trên chính máy này (test API local) không làm lộ dữ liệu ra ngoài.
+    let local_only = {
+        let urls: Vec<&String> = args.iter().filter(|a| a.contains("://")).collect();
+        !urls.is_empty()
+            && urls.iter().all(|u| {
+                let host = u.split("://").nth(1).unwrap_or("");
+                let host = host.split(['/', '?']).next().unwrap_or("");
+                let host = host.rsplit('@').next().unwrap_or(host);
+                let host = if host.starts_with('[') {
+                    host.split(']')
+                        .next()
+                        .map(|h| format!("{h}]"))
+                        .unwrap_or_default()
+                } else {
+                    host.split(':').next().unwrap_or("").to_string()
+                };
+                matches!(
+                    host.as_str(),
+                    "localhost" | "127.0.0.1" | "0.0.0.0" | "[::1]"
+                )
+            })
+    };
+    if uploads && !local_only {
         return deny(
             "network.upload-file",
             "Gửi nội dung file lên mạng bằng curl / wget (dễ làm lộ bí mật). Việc này người dùng phải tự làm.",
@@ -1174,7 +1727,7 @@ fn check_upload(args: &[String]) -> Option<Verdict> {
 fn check_inline_code(code: &str) -> Option<Verdict> {
     static DESTRUCTIVE: OnceLock<Regex> = OnceLock::new();
     let re = DESTRUCTIVE.get_or_init(|| {
-        Regex::new(r"(?i)\b(rmtree|rm_rf|rm_r|remove_dir_all|removesync|rimraf)\b|\brm\s+-[a-z]*r|fs\.rm(sync)?\s*\([^)]*recursive")
+        Regex::new(r#"(?i)\b(rmtree|rm_rf|rm_r|remove_dir_all|removesync|rimraf)\b|\brm\s+-[a-z]*r|fs\.rm(sync)?\s*\([^)]*recursive|["']rm["']\s*,\s*["']-[a-z]*r"#)
             .expect("regex hằng")
     });
     if re.is_match(code) {
@@ -1192,7 +1745,13 @@ fn check_inline_code(code: &str) -> Option<Verdict> {
         ".git/config",
         "core.hookspath",
     ];
-    if MARKERS.iter().any(|m| lower.contains(m)) {
+    static WRITES: OnceLock<Regex> = OnceLock::new();
+    let writes = WRITES.get_or_init(|| {
+        Regex::new(r#"(?i)write|open\s*\([^,)]*,\s*["'][rbtx]*[wa+]|unlink|remove|rename|replace|truncate|chmod|symlink|copy|move|>"#)
+            .expect("regex hằng")
+    });
+    // Chỉ đọc (in nội dung) thì cho qua.
+    if MARKERS.iter().any(|m| lower.contains(m)) && writes.is_match(code) {
         return deny(
             "guard.protected-path",
             "Code chạy trực tiếp đụng tới file cấu hình guard / hook. Chỉ người dùng được sửa; đọc thì dùng `cat`.",
@@ -1210,7 +1769,24 @@ fn check_text_rules(words: &[String], env: &[String]) -> Option<Verdict> {
     let sql = SQL.get_or_init(|| {
         Regex::new(r"\b(drop\s+(table|database|schema)|truncate\s+table)\b").expect("regex hằng")
     });
-    if sql.is_match(&lower) {
+    const DB_CLIENTS: &[&str] = &[
+        "mysql",
+        "mariadb",
+        "psql",
+        "sqlite3",
+        "mongo",
+        "mongosh",
+        "sqlcmd",
+        "clickhouse-client",
+        "cockroach",
+        "bq",
+        "dbconsole",
+        "runner",
+        "duckdb",
+        "redis-cli",
+    ];
+    let db_client = words.iter().any(|w| DB_CLIENTS.contains(&basename(w)));
+    if db_client && sql.is_match(&lower) {
         return deny(
             "db.drop",
             "Lệnh DROP / TRUNCATE xoá dữ liệu. Việc này người dùng phải tự làm.",
@@ -1242,38 +1818,63 @@ mod tests {
     use super::*;
     use crate::engine::normalize;
 
-    const ROOT: &str = "/work/repo";
+    /// Repo giả trên đĩa thật (glob, symlink cần đĩa). `{ROOT}` trong lệnh được thay bằng đường dẫn repo.
+    fn fixture() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        for f in [
+            ".git/config",
+            ".git/HEAD",
+            ".codeguard.yml",
+            "spec/a_spec.rb",
+            "src/a.rb",
+        ] {
+            let p = d.path().join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        }
+        d
+    }
 
     fn check(cmd: &str) -> Option<String> {
-        let root = Path::new(ROOT);
-        let absolute = |raw: &str| {
+        let d = fixture();
+        let root = crate::engine::resolve(d.path());
+        let absolute = |raw: &str, base: &Path| {
             let raw = crate::engine::expand_home(raw);
             let p = Path::new(&raw);
             normalize(&if p.is_absolute() {
                 p.to_path_buf()
             } else {
-                root.join(p)
+                base.join(p)
             })
         };
-        let prot = |raw: &str| {
-            let a = absolute(raw).to_string_lossy().into_owned();
+        let prot = |p: &Path| {
+            let a = p.to_string_lossy();
             a.ends_with("/.codeguard.yml")
                 || a.contains("/.codeguard/")
                 || a.ends_with("/.codeguard")
                 || a.ends_with("/.claude/settings.json")
                 || a.ends_with("/.git/config")
+                || a.contains("/.git/hooks")
         };
-        let sens = |raw: &str| raw.ends_with(".env") || raw.ends_with(".pem");
+        let sens = |p: &Path| {
+            let n = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            n == ".env" || n.ends_with(".pem")
+        };
         let g = Guard {
             enabled: true,
             allow: &[],
             deny: &[],
-            root,
+            root: &root,
+            cwd: &root,
             absolute: &absolute,
             is_protected: &prot,
             is_sensitive: &sens,
         };
-        g.check(cmd).map(|v| v.id)
+        g.check(&cmd.replace("{ROOT}", &root.to_string_lossy()))
+            .map(|v| v.id)
     }
 
     #[test]
@@ -1292,8 +1893,12 @@ mod tests {
             ("rm --recursive --force /", "fs.rm-recursive-root"),
             ("rm -rf $DIR/build", "fs.rm-recursive-dynamic"),
             ("rm -rf /etc/nginx", "fs.rm-recursive-outside"),
-            ("rm -rf ../other", "fs.rm-recursive-outside"),
-            ("rm -rf /work/repo/../../etc", "fs.rm-recursive-outside"),
+            // Repo test nằm trong thư mục tạm, nên đi lên tới gốc rồi vào /usr.
+            (
+                "rm -rf ../../../../../../../../../usr/share",
+                "fs.rm-recursive-outside",
+            ),
+            ("rm -rf {ROOT}/../../etc", "fs.rm-recursive-outside"),
             ("rm -rf .git", "fs.rm-git"),
             ("rm -rf .git/", "fs.rm-git"),
             ("rm -rf ./sub/../.git", "fs.rm-git"),
@@ -1338,17 +1943,19 @@ mod tests {
             ("git push origin +main", "git.push-force"),
             ("git -c x=y push -f", "git.push-force"),
             ("git push origin --delete feature", "git.push-delete"),
-            ("git branch -D old", "git.branch-force-delete"),
+            ("git branch -D old", "git.branch-force"),
             ("git commit -m 'x' --no-verify", "git.no-verify"),
             ("git commit -nm 'x'", "git.no-verify"),
             ("git -C /x stash clear", "git.stash-drop"),
             (
                 "git -c core.hooksPath=/dev/null commit -m x",
-                "git.hooks-path",
+                "git.exec-config",
             ),
-            ("git config core.hooksPath /dev/null", "git.hooks-path"),
+            ("git config core.hooksPath /dev/null", "git.config-write"),
+            ("cp evil .git/hooks/", "guard.protected-path"),
+            ("cp evil .git/hooks", "guard.protected-path"),
             (
-                "git update-index --assume-unchanged .codeguard.yml",
+                "git update-index --assume-unchanged src/a.rb",
                 "git.hide-changes",
             ),
             ("git add -f .env", "secret.add-sensitive"),
@@ -1435,7 +2042,7 @@ mod tests {
         for cmd in [
             "rm -rf node_modules",
             "rm -rf ./tmp/cache /tmp/build",
-            "rm -rf /work/repo/target",
+            "rm -rf {ROOT}/target",
             "rm a.txt",
             "find . -name '*.log' -delete",
             "find tmp -type f -exec rm {} +",
@@ -1468,8 +2075,149 @@ mod tests {
             "git commit -m \"$(cat <<'EOF'\nSửa lỗi (xem #12)\n\nrm -rf thư mục tạm, drop table cũ\nEOF\n)\"",
             "python3 -c 'print(1)'",
             "echo ${HOME} {a,b}",
+            // Không chặn nhầm
+            "curl -X POST -d @payload.json http://localhost:3000/api",
+            "curl -F file=@image.png http://127.0.0.1:3000/upload",
+            "pytest -k \"not drop table\"",
+            "ruby -e 'puts File.read(\".mcp.json\")'",
+            "python3 -c \"print(open('.codeguard.yml').read())\"",
+            "grep -r codeguard-allow . | wc -l > /tmp/count",
+            "rm -rf \"$HOME/.cache/x\"",
+            "rm -rf ~/.cache/pip",
+            "cd src && rm -rf build",
+            "cd {ROOT}/src && ls > out.txt",
+            "OUT=/tmp/x.log; cargo build > $OUT 2>&1",
+            "git config --get user.email",
+            "git config user.email",
+            "git -c core.quotepath=false log",
+            "git branch -d feat",
+            "cp .env.example config/app.env.example",
+            "git diff | python3 scripts/check.py",
+            "cat data.json | node -e 'process.stdin.pipe(process.stdout)'",
+            "find . -name '*.gif' -delete",
+            "docker run -v \"$PWD\":/app -w /app rust:1.89 cargo test",
+            "echo done >&2",
         ] {
             assert_eq!(check(cmd), None, "lệnh: {cmd}");
+        }
+    }
+
+    /// Các cách lách thấy khi review lại: phải bị chặn.
+    #[test]
+    fn chan_cac_cach_lach() {
+        for (cmd, id) in [
+            // Đích ghi là glob / biến / sau `cd`
+            ("echo x > .codeguard.y?l", "guard.protected-path"),
+            ("echo x > .codeguard.y*", "guard.protected-path"),
+            ("F=.codeguard.yml; echo x > $F", "guard.protected-path"),
+            ("echo x > $UNKNOWN_VAR", "shell.unknown-target"),
+            ("echo x > \"$(pwd)/a\"", "shell.unknown-target"),
+            ("cd .git && echo x > config", "guard.protected-path"),
+            (
+                "cd .git/hooks && echo x > pre-commit",
+                "guard.protected-path",
+            ),
+            ("cp -t .git/hooks evil", "guard.protected-path"),
+            ("install -t .git/hooks x", "guard.protected-path"),
+            ("cp --target-directory=.git/hooks x", "guard.protected-path"),
+            (
+                "ln -s .codeguard.yml l && echo x > l",
+                "guard.protected-path",
+            ),
+            (
+                "awk -i inplace '{print}' .codeguard.yml",
+                "guard.protected-path",
+            ),
+            ("vim .codeguard.yml", "guard.protected-path"),
+            ("git rm .codeguard.yml", "guard.protected-path"),
+            ("git mv .codeguard.yml x.yml", "guard.protected-path"),
+            ("git checkout HEAD~1 .codeguard.yml", "guard.protected-path"),
+            ("git stash push .codeguard.yml", "guard.protected-path"),
+            (
+                "patch -p1 <<'EOF'\n--- a/.codeguard.yml\n+++ b/.codeguard.yml\n@@ -1 +1 @@\n-x\n+y\nEOF",
+                "guard.protected-path",
+            ),
+            (
+                "python3 -c \"open('.codeguard.yml','w').write('x')\"",
+                "guard.protected-path",
+            ),
+            // Lách git hook / cấu hình git
+            ("git commit --no-verif -m x", "git.no-verify"),
+            ("git commit --no-v -m x", "git.no-verify"),
+            (
+                "HP=/dev/null git --config-env=core.hooksPath=HP commit",
+                "git.exec-config",
+            ),
+            (
+                "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit",
+                "git.exec-config",
+            ),
+            ("export GIT_CONFIG_COUNT=1", "git.exec-config"),
+            ("git config include.path /tmp/inc", "git.config-write"),
+            (
+                "git config alias.ci 'commit --no-verify'",
+                "git.config-write",
+            ),
+            ("git config --local core.fsmonitor evil", "git.config-write"),
+            ("git -c alias.x='!evil' x", "git.exec-config"),
+            ("git -c core.sshCommand=evil fetch", "git.exec-config"),
+            ("git reset --har", "git.reset-hard"),
+            ("git clean --forc", "git.clean-force"),
+            ("git branch --delete --forc x", "git.branch-force"),
+            ("git branch -f main HEAD~5", "git.branch-force"),
+            ("git update-ref -d HEAD", "git.update-ref"),
+            ("git gc --prune=now", "git.reflog-delete"),
+            // Chạy nội dung qua ống / tên lệnh động / lớp bọc
+            ("echo 'ls' | sh", "shell.pipe-to-interpreter"),
+            ("cat <<X | sh\nls\nX", "shell.pipe-to-interpreter"),
+            ("echo bHM= | base64 -d | bash", "shell.pipe-to-interpreter"),
+            ("echo 'import os' | python3", "shell.pipe-to-interpreter"),
+            ("bash -c -- 'rm -rf /etc'", "fs.rm-recursive-outside"),
+            ("env -S 'rm -rf /etc'", "fs.rm-recursive-outside"),
+            ("r=rm; $r -rf /etc", "fs.rm-recursive-outside"),
+            ("$(echo rm) -rf /etc", "shell.dynamic-command"),
+            ("stdbuf -o0 rm -rf /etc", "fs.rm-recursive-outside"),
+            ("ionice -c3 rm -rf /etc", "fs.rm-recursive-outside"),
+            ("chroot / rm -rf /etc", "fs.rm-recursive-outside"),
+            ("busybox rm -rf /etc", "fs.rm-recursive-outside"),
+            (
+                "ruby -e 'system(\"rm\",\"-rf\",\"/etc\")'",
+                "interp.destructive",
+            ),
+            ("docker run -v /:/h alpine ls /h", "docker.host-mount"),
+            (
+                "docker run --volume=$HOME:/h alpine ls",
+                "docker.host-mount",
+            ),
+            // `cd` được theo dõi
+            ("cd / && rm -rf etc", "fs.rm-recursive-outside"),
+            ("cd .. && rm -rf {ROOT}", "fs.rm-recursive-root"),
+            ("cd ~ && rm -rf .ssh", "fs.rm-recursive-outside"),
+            ("cd \"$(mktemp -d)\" && rm -rf x", "fs.rm-recursive-dynamic"),
+            ("find . -delete", "fs.rm-recursive-root"),
+            ("find . -mindepth 1 -delete", "fs.rm-recursive-root"),
+            ("find . -type f -exec rm {} +", "fs.rm-recursive-root"),
+            ("rm -rf .gi?", "fs.rm-git"),
+            ("rm -rf ./.g*", "fs.rm-git"),
+            ("rm -rf .git/objects .git/refs", "fs.rm-git"),
+            ("rm .git/index", "fs.rm-git"),
+            ("find . -name '.gi?' -exec rm -rf {} +", "fs.rm-git"),
+            // Bí mật / allow / lệnh hạ tầng
+            ("echo SECRET=1 > .env", "secret.write-sensitive"),
+            ("cp x .env", "secret.write-sensitive"),
+            ("mv x .env", "secret.write-sensitive"),
+            ("tee .env", "secret.write-sensitive"),
+            (
+                "echo '# codeguard-al''low ruby.x -- y' >> src/a.rb",
+                "guard.allow-comment",
+            ),
+            ("terraform apply --auto-approve", "cloud.terraform"),
+            ("chmod a=rwx x", "fs.chmod-777"),
+            ("chmod ugo+rwx x", "fs.chmod-777"),
+            ("aws s3 sync . s3://b --delete", "cloud.aws-destructive"),
+            ("kubectl apply --prune -f x", "cloud.kubernetes"),
+        ] {
+            assert_eq!(check(cmd).as_deref(), Some(id), "lệnh: {cmd}");
         }
     }
 
@@ -1480,13 +2228,14 @@ mod tests {
             Regex::new(r"\bkubectl\s+apply\b").unwrap(),
             "không apply".to_string(),
         )];
-        let abs = |r: &str| PathBuf::from(r);
-        let no = |_: &str| false;
+        let abs = |r: &str, b: &Path| b.join(r);
+        let no = |_: &Path| false;
         let g = Guard {
             enabled: true,
             allow: &allow,
             deny: &deny_rules,
             root: Path::new("/r"),
+            cwd: Path::new("/r"),
             absolute: &abs,
             is_protected: &no,
             is_sensitive: &no,

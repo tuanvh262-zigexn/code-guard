@@ -359,7 +359,8 @@ pub fn init(
             } else {
                 sub += &format!(
                     "  - path: {}\n    languages: [{}]\n    versions: {}\n",
-                    ws.path,
+                    // Chuỗi JSON là chuỗi YAML hợp lệ: tên thư mục có `#`, `[`, `:` vẫn đọc lại đúng.
+                    serde_json::to_string(&ws.path)?,
                     modules.join(", "),
                     yaml_versions(&versions)
                 );
@@ -558,7 +559,7 @@ mod tests {
         let mut no_ask = |_: &str| -> Result<String> { panic!("không được hỏi") };
         init(d.path(), &opts, &mut no_ask).unwrap();
         let cfg = std::fs::read_to_string(d.path().join(".codeguard.yml")).unwrap();
-        assert!(cfg.contains("  - path: legacy\n    languages: [ruby]\n    versions: {rails: \"3.2.22\", ruby: \"2.1.5\"}"), "{cfg}");
+        assert!(cfg.contains("  - path: \"legacy\"\n    languages: [ruby]\n    versions: {rails: \"3.2.22\", ruby: \"2.1.5\"}"), "{cfg}");
         assert!(
             cfg.contains("versions: {node: \"20\", vue: \"3.4.0\"}"),
             "{cfg}"

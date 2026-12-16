@@ -78,87 +78,198 @@ fn split_z(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// Đọc `--name-status -z`: `M\0path\0`, `R100\0old\0new\0`, `D\0path\0`...
-fn parse_name_status(bytes: &[u8]) -> Result<Vec<Change>> {
-    let parts = split_z(bytes);
+/// Mode của submodule (gitlink): không phải file, bỏ qua.
+const GITLINK: &str = "160000";
+
+/// Đọc `diff --raw -z`: `:100644 100644 <sha> <sha> M\0path\0`, đổi tên có thêm tên mới.
+fn parse_raw(bytes: &[u8]) -> Result<Vec<Change>> {
     let mut out = Vec::new();
-    let mut it = parts.into_iter();
-    while let Some(status) = it.next() {
-        let path = it.next().context("git --name-status thiếu đường dẫn")?;
-        match status.chars().next() {
-            Some('R') => {
-                let new = it.next().context("git --name-status thiếu tên mới")?;
-                out.push(Change {
-                    path: new,
-                    base: Some(path),
-                    deleted: false,
-                });
-            }
-            Some('A') => out.push(Change {
+    let mut it = split_z(bytes).into_iter();
+    while let Some(header) = it.next() {
+        let fields: Vec<&str> = header.trim_start_matches(':').split(' ').collect();
+        let [old_mode, new_mode, _, _, status] = fields[..] else {
+            bail!("git diff --raw: dòng lạ `{header}`");
+        };
+        let path = it.next().context("git diff --raw thiếu đường dẫn")?;
+        let renamed = status.starts_with(['R', 'C']);
+        let new_path = if renamed {
+            Some(it.next().context("git diff --raw thiếu tên mới")?)
+        } else {
+            None
+        };
+        if old_mode == GITLINK || new_mode == GITLINK {
+            continue;
+        }
+        out.push(match (status.chars().next(), new_path) {
+            (Some('R'), Some(new)) => Change {
+                path: new,
+                base: Some(path),
+                deleted: false,
+            },
+            (Some('C'), Some(new)) => Change {
+                path: new,
+                base: None,
+                deleted: false,
+            },
+            (Some('A'), _) => Change {
                 path,
                 base: None,
                 deleted: false,
-            }),
-            Some('D') => out.push(Change {
+            },
+            (Some('D'), _) => Change {
                 base: Some(path.clone()),
                 path,
                 deleted: true,
-            }),
-            Some('M' | 'T') => out.push(Change {
+            },
+            (Some('M' | 'T'), _) => Change {
                 base: Some(path.clone()),
                 path,
                 deleted: false,
-            }),
-            _ => bail!("git --name-status: trạng thái lạ `{status}`"),
-        }
+            },
+            _ => bail!("git diff --raw: trạng thái lạ `{status}`"),
+        });
     }
     Ok(out)
 }
 
+const DIFF_RAW: &[&str] = &["-M", "--raw", "-z", "--diff-filter=AMRTD"];
+
 /// File đã đổi so với HEAD trong working tree (gồm file chưa track và file đã xoá).
+///
+/// File chưa track được đưa vào một index tạm bằng `add -N`, để git nhận cả đổi tên làm bằng `mv`
+/// thường (chưa `git add`); index thật không bị động tới.
 pub fn changed_files(root: &Path) -> Result<Vec<Change>> {
-    let mut out = if has_head(root)? {
-        parse_name_status(&git_ok(
-            root,
-            &[
-                "diff",
-                "HEAD",
-                "-M",
-                "--name-status",
-                "-z",
-                "--diff-filter=AMRTD",
-            ],
-        )?)?
-    } else {
-        split_z(&git_ok(root, &["ls-files", "-z", "--cached"])?)
+    let untracked = split_z(&git_ok(
+        root,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+    )?);
+    if !has_head(root)? {
+        let mut out: Vec<Change> = split_z(&git_ok(root, &["ls-files", "-z", "--cached"])?)
             .into_iter()
+            .chain(untracked)
             .map(|path| Change {
                 path,
                 base: None,
                 deleted: false,
             })
-            .collect()
-    };
-    for path in split_z(&git_ok(
-        root,
-        &["ls-files", "-z", "--others", "--exclude-standard"],
-    )?) {
-        out.push(Change {
-            path,
-            base: None,
-            deleted: false,
-        });
+            .collect();
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        out.dedup_by(|a, b| a.path == b.path);
+        return Ok(out);
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    out.dedup_by(|a, b| a.path == b.path);
-    Ok(out)
+    let mut args = vec!["diff", "HEAD"];
+    args.extend(DIFF_RAW);
+    if untracked.is_empty() {
+        return parse_raw(&git_ok(root, &args)?);
+    }
+    let index = TempIndex::new(root)?;
+    let mut add = Command::new("git");
+    add.arg("-C")
+        .arg(root)
+        .args(["add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"])
+        .env("GIT_INDEX_FILE", &index.0);
+    let list: Vec<u8> = untracked
+        .iter()
+        .flat_map(|p| p.bytes().chain([0]))
+        .collect();
+    run_with_stdin(add, list, "git add -N")?;
+    let mut diff = Command::new("git");
+    diff.arg("-C")
+        .arg(root)
+        .args(&args)
+        .env("GIT_INDEX_FILE", &index.0);
+    parse_raw(&run_with_stdin(diff, Vec::new(), "git diff HEAD")?)
+}
+
+/// Bản sao index trong thư mục tạm, tự xoá khi xong.
+struct TempIndex(PathBuf);
+
+impl TempIndex {
+    fn new(root: &Path) -> Result<Self> {
+        let real = PathBuf::from(
+            String::from_utf8_lossy(&git_ok(root, &["rev-parse", "--git-path", "index"])?).trim(),
+        );
+        let real = if real.is_absolute() {
+            real
+        } else {
+            root.join(real)
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let tmp =
+            std::env::temp_dir().join(format!("codeguard-index-{}-{nanos}", std::process::id()));
+        match std::fs::copy(&real, &tmp) {
+            Ok(_) => {}
+            // Repo có HEAD nhưng chưa có index (hiếm): git tự dựng index trống.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("sao chép {}", real.display())),
+        }
+        Ok(Self(tmp))
+    }
+}
+
+impl Drop for TempIndex {
+    fn drop(&mut self) {
+        // Xoá file tạm của chính mình; lỗi xoá không ảnh hưởng kết quả kiểm.
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// File đã stage so với HEAD (cho pre-commit). Repo chưa có commit nào thì mọi file là mới.
 pub fn staged_files(root: &Path) -> Result<Vec<Change>> {
-    let mut args = vec!["diff", "--cached", "-M", "--name-status", "-z"];
-    args.push("--diff-filter=AMRTD");
-    parse_name_status(&git_ok(root, &args)?)
+    let mut args = vec!["diff", "--cached"];
+    args.extend(DIFF_RAW);
+    parse_raw(&git_ok(root, &args)?)
+}
+
+/// Chạy lệnh, ghi `input` vào stdin ở luồng riêng (không kẹt khi stdout đầy), trả stdout.
+fn run_with_stdin(mut cmd: Command, input: Vec<u8>, what: &str) -> Result<Vec<u8>> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("không chạy được `{what}`"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .with_context(|| format!("{what}: không mở được stdin"))?;
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let mut stderr = child
+        .stderr
+        .take()
+        .with_context(|| format!("{what}: không mở được stderr"))?;
+    let err_reader = std::thread::spawn(move || {
+        let mut e = String::new();
+        stderr.read_to_string(&mut e).map(|_| e)
+    });
+    let mut out = Vec::new();
+    child
+        .stdout
+        .take()
+        .with_context(|| format!("{what}: không mở được stdout"))?
+        .read_to_end(&mut out)?;
+    writer
+        .join()
+        .map_err(|_| anyhow::anyhow!("{what}: luồng ghi bị lỗi"))??;
+    let err = err_reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("{what}: luồng đọc lỗi bị lỗi"))??;
+    if !child.wait()?.success() {
+        bail!("{what} lỗi: {}", err.trim());
+    }
+    Ok(out)
+}
+
+fn cat_file(root: &Path, mode: &str, specs: &[String]) -> Result<Vec<u8>> {
+    if let Some(bad) = specs.iter().find(|s| s.contains('\n')) {
+        bail!("đường dẫn chứa ký tự xuống dòng, git cat-file không đọc được: {bad:?}");
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(root).args(["cat-file", mode]);
+    let input: String = specs.iter().map(|s| format!("{s}\n")).collect();
+    run_with_stdin(cmd, input.into_bytes(), "git cat-file")
 }
 
 /// Đọc nhiều blob trong một lần gọi git (`cat-file --batch`). Mỗi spec dạng `HEAD:path` hoặc `:path`.
@@ -167,43 +278,7 @@ pub fn blobs(root: &Path, specs: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
     if specs.is_empty() {
         return Ok(Vec::new());
     }
-    if let Some(bad) = specs.iter().find(|s| s.contains('\n')) {
-        bail!("đường dẫn chứa ký tự xuống dòng, git cat-file không đọc được: {bad:?}");
-    }
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["cat-file", "--batch"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("không chạy được `git cat-file`")?;
-    let input: String = specs.iter().map(|s| format!("{s}\n")).collect();
-    let mut stdin = child
-        .stdin
-        .take()
-        .context("git cat-file: không mở được stdin")?;
-    // Ghi ở luồng riêng để không kẹt khi stdout đầy.
-    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
-    let mut raw = Vec::new();
-    child
-        .stdout
-        .take()
-        .context("git cat-file: không mở được stdout")?
-        .read_to_end(&mut raw)?;
-    writer
-        .join()
-        .map_err(|_| anyhow::anyhow!("git cat-file: luồng ghi bị lỗi"))??;
-    let status = child.wait()?;
-    if !status.success() {
-        let mut err = String::new();
-        if let Some(mut e) = child.stderr.take() {
-            e.read_to_string(&mut err)?;
-        }
-        bail!("git cat-file lỗi: {}", err.trim());
-    }
-    parse_batch(&raw, specs.len())
+    parse_batch(&cat_file(root, "--batch", specs)?, specs.len())
 }
 
 fn parse_batch(raw: &[u8], n: usize) -> Result<Vec<Option<Vec<u8>>>> {
@@ -243,29 +318,8 @@ pub fn blob_sizes(root: &Path, specs: &[String]) -> Result<Vec<u64>> {
     if specs.is_empty() {
         return Ok(Vec::new());
     }
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["cat-file", "--batch-check"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("không chạy được `git cat-file`")?;
-    let input: String = specs.iter().map(|s| format!("{s}\n")).collect();
-    child
-        .stdin
-        .take()
-        .context("git cat-file: không mở được stdin")?
-        .write_all(input.as_bytes())?;
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        bail!(
-            "git cat-file --batch-check lỗi: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    String::from_utf8_lossy(&out.stdout)
+    let raw = cat_file(root, "--batch-check", specs)?;
+    String::from_utf8_lossy(&raw)
         .lines()
         .map(|l| {
             l.rsplit(' ')
@@ -389,5 +443,64 @@ mod tests {
         let plain = tempfile::tempdir().unwrap();
         assert_eq!(toplevel(plain.path()).unwrap(), None);
         assert!(changed_files(plain.path()).is_err());
+    }
+
+    #[test]
+    fn doi_ten_chua_add_submodule_va_nhieu_file() {
+        let d = repo();
+        std::fs::write(d.path().join("a.rb"), "x = g rescue nil\nx = 2\nx = 3\n").unwrap();
+        std::fs::write(d.path().join("t.rb"), "t\n").unwrap();
+        run(d.path(), &["add", "."]);
+        run(d.path(), &["commit", "-qm", "i"]);
+        // mv thường (chưa git add) + sửa nhẹ: vẫn nhận là đổi tên; index thật không đổi.
+        std::fs::rename(d.path().join("a.rb"), d.path().join("b.rb")).unwrap();
+        std::fs::write(
+            d.path().join("b.rb"),
+            "x = g rescue nil\nx = 2\nx = 3\nx = 4\n",
+        )
+        .unwrap();
+        // git rm --cached nhưng file vẫn trên đĩa: không coi là xoá.
+        run(d.path(), &["rm", "-q", "--cached", "t.rb"]);
+        let c = changed_files(d.path()).unwrap();
+        assert_eq!(
+            c,
+            vec![Change {
+                path: "b.rb".into(),
+                base: Some("a.rb".into()),
+                deleted: false
+            }]
+        );
+        let staged = staged_files(d.path()).unwrap();
+        assert_eq!(staged.len(), 1, "{staged:?}");
+        assert!(staged[0].deleted);
+        // Submodule (gitlink) bị bỏ qua.
+        let sub = repo();
+        std::fs::write(sub.path().join("s"), "s\n").unwrap();
+        run(sub.path(), &["add", "."]);
+        run(sub.path(), &["commit", "-qm", "s"]);
+        let src = sub.path().to_string_lossy().into_owned();
+        run(
+            d.path(),
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &src,
+                "vendor/sub",
+            ],
+        );
+        let staged = staged_files(d.path()).unwrap();
+        assert!(staged.iter().all(|c| c.path != "vendor/sub"), "{staged:?}");
+        let specs: Vec<String> = staged
+            .iter()
+            .filter(|c| !c.deleted)
+            .map(|c| format!(":{}", c.path))
+            .collect();
+        blob_sizes(d.path(), &specs).unwrap();
+        // Nhiều spec: không kẹt pipe.
+        let many: Vec<String> = (0..20000).map(|_| "HEAD:t.rb".to_string()).collect();
+        assert_eq!(blob_sizes(d.path(), &many).unwrap().len(), 20000);
     }
 }

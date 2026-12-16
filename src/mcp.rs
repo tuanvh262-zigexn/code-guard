@@ -354,8 +354,17 @@ fn outline(engine: &Engine, rel: &str) -> Result<String> {
         vec![rel.to_string()]
     };
     let mut out = Vec::new();
+    let mut skipped = Vec::new();
     for f in &files {
-        let text = source_text(engine, f)?;
+        // Thư mục: bỏ qua file quá lớn / không đọc được và ghi chú; một file thì báo lỗi rõ.
+        let text = match engine.read_source(f)? {
+            Source::Text(t) => t,
+            _ if files.len() > 1 => {
+                skipped.push(f.as_str());
+                continue;
+            }
+            _ => source_text(engine, f)?,
+        };
         let syms = symbols(f, &text)?;
         if files.len() > 1 {
             out.push(format!("## {f}"));
@@ -371,6 +380,13 @@ fn outline(engine: &Engine, rel: &str) -> Result<String> {
             break;
         }
     }
+    if !skipped.is_empty() {
+        out.push(format!(
+            "(bỏ qua {} file lớn hơn max_file_bytes: {})",
+            skipped.len(),
+            skipped.join(", ")
+        ));
+    }
     Ok(if out.is_empty() {
         format!("`{rel}`: không có dòng khai báo nào.")
     } else {
@@ -383,6 +399,23 @@ fn outline(engine: &Engine, rel: &str) -> Result<String> {
 fn block_end(lines: &[&str], start: usize) -> usize {
     let indent = |l: &str| l.len() - l.trim_start().len();
     let base = indent(lines[start]);
+    // Danh sách tham số kéo nhiều dòng: thân khối bắt đầu sau dòng đóng ngoặc.
+    let mut head = start;
+    let mut depth = 0i32;
+    for (j, l) in lines.iter().enumerate().skip(start) {
+        for ch in l.chars() {
+            match ch {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth -= 1,
+                _ => {}
+            }
+        }
+        head = j;
+        if depth <= 0 {
+            break;
+        }
+    }
+    let start = head;
     let mut end = start;
     for (j, l) in lines.iter().enumerate().skip(start + 1) {
         let t = l.trim();
@@ -446,14 +479,17 @@ fn search(
     } else {
         RegexBuilder::new(&regex::escape(query)).build()?
     };
+    // Phạm vi rỗng (`.` / gốc repo) = cả repo.
+    let scope = scope.filter(|s| !s.is_empty());
     let prefix = scope.map(|s| format!("{}/", s.trim_end_matches('/')));
     let mut out = Vec::new();
     let mut more = false;
     'files: for f in engine.all_files()? {
-        if let (Some(s), Some(p)) = (scope, &prefix) {
-            if f != s && !f.starts_with(p.as_str()) {
-                continue;
-            }
+        if let (Some(s), Some(p)) = (scope, &prefix)
+            && f != s
+            && !f.starts_with(p.as_str())
+        {
+            continue;
         }
         let path = engine.root.join(&f);
         let meta = std::fs::metadata(&path).with_context(|| format!("đọc {}", path.display()))?;
@@ -635,6 +671,29 @@ mod tests {
             json!({"path": "app/a.js", "name": "load"}),
         );
         assert!(text.ends_with("3| }"), "{text}");
+        std::fs::write(
+            d.path().join("app/b.ts"),
+            "export function build(\n  a: number,\n): number {\n  return a;\n}\n",
+        )
+        .unwrap();
+        let (_, text) = call(
+            &mut s,
+            "codeguard_read_symbol",
+            json!({"path": "app/b.ts", "name": "build"}),
+        );
+        assert!(
+            text.contains("4|   return a;") && text.ends_with("5| }"),
+            "{text}"
+        );
+        let (_, text) = call(
+            &mut s,
+            "codeguard_search",
+            json!({"query": "return a", "path": "."}),
+        );
+        assert!(text.contains("app/b.ts:4"), "{text}");
+        std::fs::write(d.path().join("app/big.rb"), "def x\n".repeat(300_000)).unwrap();
+        let (err, text) = call(&mut s, "codeguard_outline", json!({"path": "app"}));
+        assert!(!err && text.contains("bỏ qua 1 file"), "{text}");
         assert!(
             call(
                 &mut s,

@@ -214,8 +214,26 @@ static GENERIC: &[Language] = &[
             "tf",
             "tfvars",
         ],
-        filenames: &[".env", "Dockerfile"],
+        filenames: &[
+            ".env",
+            "Dockerfile",
+            ".npmrc",
+            ".pypirc",
+            ".netrc",
+            ".pgpass",
+        ],
         line_comments: &["#"],
+        test_globs: &[],
+        symbols: "",
+    },
+    // Văn bản / tài liệu: chỉ để luật chung (bí mật, conflict marker...) không bỏ sót file lạ đuôi.
+    Language {
+        id: "text",
+        extensions: &[
+            "txt", "md", "markdown", "rst", "adoc", "csv", "tsv", "xml", "html", "htm", "svg",
+        ],
+        filenames: &[],
+        line_comments: &[],
         test_globs: &[],
         symbols: "",
     },
@@ -325,7 +343,7 @@ mod tests {
     fn nhan_dien_ngon_ngu() {
         assert_eq!(detect("config/.env.production").unwrap().id, "config");
         assert_eq!(detect("src/main.rs").unwrap().id, "rust");
-        assert!(detect("README.md").is_none());
+        assert_eq!(detect("README.md").unwrap().id, "text");
         assert!(detect("bin/noext").is_none());
     }
 

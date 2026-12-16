@@ -100,16 +100,25 @@ Luật cho version mà binary chưa có: thêm vào `.codeguard/rules/` của d�
 
 ## Đo trên repo thật
 
-17/12/2026, `smocca_api_v4_1` (Ruby 3.3.3, Rails 7.1.3.4), `codeguard audit` toàn repo: khoảng 0,36 giây,
+17/12/2026, bản d285911 (luật lúc đó), `smocca_api_v4_1` (Ruby 3.3.3, Rails 7.1.3.4), `codeguard audit` toàn repo: khoảng 0,36 giây,
 76 vi phạm. Soát tay các lỗi mức error: đều đúng (eval dữ liệu, `rescue Exception`, nội suy SQL, key nằm trong
 `config/settings*.yml`); 39 chỗ `rubocop:disable` là nợ cũ, được baseline khoá.
 
 ## Giới hạn hiện tại
 
 - Luật regex so từng dòng; không hiểu comment nhiều dòng (`/* */`, `=begin`) và chuỗi nhiều dòng.
-- Chặn lệnh shell là phân tích tĩnh: biến (`$X`) không được thay giá trị (nên `rm -r $X` bị chặn hẳn), alias / hàm
-  shell không được mở. `rsync --delete` chưa chặn.
-- Code chạy bằng trình thông dịch (`python -c`, `ruby -e`, heredoc) chỉ được dò theo chữ (rmtree, rm_rf, tên file
-  được bảo vệ); script tự viết rồi chạy (`python x.py`) không được đọc. Stop / pre-commit vẫn bắt vi phạm trong
-  nội dung file, và file cấu hình guard đổi sẽ hiện trong `git diff` cho người review.
+- Chặn lệnh shell là phân tích tĩnh, không phải sandbox. Đã xử lý: `cd` / `pushd`, biến gán trong cùng lệnh và
+  `HOME` / `TMPDIR`, glob (mở theo đĩa), `-t DIR`, symlink tạo cùng lệnh, `| sh`, tên lệnh động, tiền tố tham số dài
+  của git, `GIT_CONFIG_*`. Đích ghi / xoá không giải được thì chặn (nên `> "$OUT"` với biến lạ bị chặn). Chưa xử lý:
+  alias / hàm shell, `rsync --delete`, giải nén (`tar x`, `unzip`) đè file, ghi bằng chương trình tự viết rồi chạy
+  (`python x.py`).
+- Code chạy bằng trình thông dịch (`python -c`, `ruby -e`, heredoc) chỉ được dò theo chữ: xoá cả thư mục, hoặc tên
+  file được bảo vệ đi kèm thao tác ghi. Ghép chuỗi (`'.code' + 'guard.yml'`) qua được. Lớp sau cùng là Stop /
+  pre-commit / CI: vi phạm trong nội dung vẫn bị bắt, file cấu hình guard đổi hiện trong `git diff`.
+- `codeguard-allow` thêm bằng cách che chữ (sed dùng `\w`...) qua được lớp shell; Stop chặn một lần rồi báo người
+  dùng, commit chỉ cảnh báo (người cũng thêm allow qua commit). Người review cần xem cảnh báo này.
+- File lớn hơn `max_file_bytes` (mặc định 1 MB) không được quét; PostToolUse báo cho AI, `check --all` / `audit` liệt kê.
+- Stop kiểm mọi file đã đổi: thời gian tăng theo số file (đo: 1.500 file đổi khoảng 0,26 giây).
+- Chỉ chạy trên macOS / Linux (hook git là shell script, đường dẫn kiểu POSIX). File không phải UTF-8 được đọc
+  theo kiểu thay ký tự lỗi.
 - Outline / read_symbol dựa vào regex khai báo và thụt lề, không phải parser: code thụt lề lệch có thể cắt sai đoạn.

@@ -345,7 +345,15 @@ impl Engine {
 
     /// File guard / hook mà AI không được sửa (`raw` tương đối thì tính từ `base`).
     pub fn is_protected_at(&self, raw: &str, base: &Path) -> bool {
-        self.matches(&self.protected, raw, base)
+        self.matches(&self.protected, raw, base) || self.is_guard_binary(&self.absolute(raw, base))
+    }
+
+    /// Chính binary codeguard đang chạy (hook gọi nó từ PATH): AI ghi đè là tắt được guard.
+    fn is_guard_binary(&self, abs: &Path) -> bool {
+        static EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
+        EXE.get_or_init(|| std::env::current_exe().ok().map(|p| resolve(&p)))
+            .as_deref()
+            .is_some_and(|exe| exe == abs)
     }
 
     /// File chứa bí mật (.env, khoá...) mà AI không được ghi / commit.

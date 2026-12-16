@@ -106,7 +106,12 @@ impl Baseline {
     /// Cập nhật baseline theo hướng chỉ co lại. Có vi phạm mới thì từ chối, trừ khi `allow_grow`.
     pub fn ratchet(old: Option<&Self>, current: &[Finding], allow_grow: bool) -> Result<Self> {
         if let Some(old) = old {
-            let grown = old.new_findings(current.to_vec());
+            // Bí mật không vào baseline và được báo riêng; không tính là "nợ tăng".
+            let grown: Vec<Finding> = old
+                .new_findings(current.to_vec())
+                .into_iter()
+                .filter(|f| !is_secret(f))
+                .collect();
             if !grown.is_empty() && !allow_grow {
                 bail!(
                     "{} vi phạm mới chưa có trong baseline (ví dụ {}:{} {}). Sửa chúng, hoặc chạy lại với --allow-grow nếu thật sự muốn khoá thêm nợ.",
@@ -155,5 +160,11 @@ mod tests {
         let new = b.new_findings(vec![secret, sample("r", "a.rb", "x")]);
         assert_eq!(new.len(), 1);
         assert!(is_secret(&new[0]));
+        // Chạy lại baseline khi repo còn bí mật: không bị coi là nợ tăng.
+        let again = vec![
+            sample("universal.secret.aws-access-key", "a.yml", "k"),
+            sample("r", "a.rb", "x"),
+        ];
+        assert!(Baseline::ratchet(Some(&b), &again, false).is_ok());
     }
 }

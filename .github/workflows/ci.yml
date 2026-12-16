@@ -4,18 +4,23 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Workflow release gọi lại để không phát hành bản chưa qua CI.
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # Toolchain lấy theo rust-toolchain.toml (cùng bản với Docker), lint không đổi theo bản stable mới.
-      - run: rustup show active-toolchain || rustup toolchain install
+      # Cài đúng toolchain trong rust-toolchain.toml (cùng bản với Docker): lint không đổi theo bản stable mới.
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      # Core phải build sạch khi không bật module ngôn ngữ nào.
+      - run: cargo clippy --locked --no-default-features -- -D warnings
       - run: cargo test --locked
-      # Core phải build được khi không bật module ngôn ngữ nào.
-      - run: cargo build --no-default-features --locked
-      - run: cargo run --quiet -- rules --test
+      - run: cargo run --locked --quiet -- rules --test

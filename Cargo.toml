@@ -2,7 +2,7 @@
 name = "codeguard"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT"
 description = "Guardrail cho code do AI viết: hook Claude Code, git pre-commit và MCP server."
 repository = "https://github.com/tuanvh262-zigexn/code-guard"

@@ -15,10 +15,10 @@ services:
       - target:/app/target
     command: >
       sh -c "cargo fmt --check
-      && cargo clippy --all-targets -- -D warnings
+      && cargo clippy --locked --all-targets -- -D warnings
+      && cargo clippy --locked --no-default-features -- -D warnings
       && cargo test --locked
-      && cargo build --no-default-features --locked
-      && cargo run --quiet -- rules --test"
+      && cargo run --locked --quiet -- rules --test"
 
 volumes:
   cargo-registry:
