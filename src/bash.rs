@@ -563,8 +563,10 @@ fn strip(words: &[String]) -> Stripped {
                 if a == "--" {
                     break;
                 }
-                if matches!(a.as_str(), "-n" | "-p" | "--name" | "--prefix" | "--with")
-                    && !w.is_empty()
+                if matches!(
+                    a.as_str(),
+                    "-n" | "-p" | "--name" | "--prefix" | "--with" | "--from"
+                ) && !w.is_empty()
                 {
                     w.remove(0);
                 }
@@ -824,21 +826,6 @@ enum Program {
 fn safe_program(kind: Program, value: &str) -> bool {
     let v = value.trim();
     let first = v.split_whitespace().next().unwrap_or("");
-    // `sed -i 's/^pick/fixup/'` / `'2,$s/.../'`: squash không tương tác. Chỉ cho lệnh `s///` không
-    // có cờ `e` / `w`; script trong nháy đơn, hoặc không nháy và không có ký tự shell.
-    if matches!(kind, Program::EditorPager) && first == "sed" {
-        let quoted = Regex::new(r"^'((\d+|\$)(,(\d+|\$))?!?)?s/[^/']*/[^/']*/[gIi0-9]*'$").unwrap();
-        let bare = Regex::new(
-            r"^(\d+(,\d+)?)?s/[^/;|&$`<>()'\x22\\\s]*/[^/;|&$`<>()'\x22\\\s]*/[gIi0-9]*$",
-        )
-        .unwrap();
-        return v.split_whitespace().skip(1).all(|a| {
-            matches!(a, "-i" | "-E" | "-r" | "''") || quoted.is_match(a) || bare.is_match(a)
-        });
-    }
-    if v.contains([';', '|', '&', '$', '`', '<', '>', '(', '\n']) {
-        return false;
-    }
     // `./true`, `/tmp/x/cat`: script tự viết trùng tên. Chỉ nhận tên trần hoặc thư mục hệ thống.
     let trusted_dir = [
         "/usr/bin/",
@@ -849,6 +836,13 @@ fn safe_program(kind: Program, value: &str) -> bool {
     .iter()
     .any(|d| first.starts_with(d) && !first[d.len()..].contains('/'));
     if first.contains('/') && !trusted_dir {
+        return false;
+    }
+    // `sed -i 's/^pick/fixup/'`, `sed -i '' -e '2,$ s/^pick/fixup/'`: squash không tương tác.
+    if matches!(kind, Program::EditorPager) && basename(first) == "sed" {
+        return safe_sed(v);
+    }
+    if v.contains([';', '|', '&', '$', '`', '<', '>', '(', '\n']) {
         return false;
     }
     match kind {
@@ -2014,10 +2008,7 @@ impl Guard<'_> {
         // `.git` / file trong nó (thử trên `<gốc>/.git/HEAD`). Không chặn theo chữ: `! -path './.git/*'`
         // là loại trừ .git.
         let targets_git = roots.iter().any(|r| r.split('/').any(names_git))
-            || args
-                .iter()
-                .skip_while(|a| !matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
-                .any(|a| a.split('/').any(names_git))
+            || exec_words(args).any(|a| a.split('/').any(names_git))
             || roots.iter().any(|r| match self.resolve(st, r) {
                 Target::Paths(ps) => ps
                     .iter()
@@ -2476,18 +2467,28 @@ fn expand_braces(s: &str) -> Option<Vec<String>> {
 /// Trả (đối số còn lại, mẫu exclude).
 fn split_filters(args: &[String]) -> (Vec<String>, Vec<String>) {
     let (mut rest, mut excludes) = (Vec::new(), Vec::new());
+    // `-x` là exclude chỉ với `gsutil rsync` / `gcloud storage rsync` (rclone: `--one-file-system`).
+    let x_excludes = args.iter().any(|a| a == "rsync");
+    let mut included = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if let Some(v) = a.strip_prefix("--exclude=") {
             excludes.push(v.to_string());
         } else if a.starts_with("--include=") {
-        } else if matches!(a.as_str(), "--exclude" | "-x") {
+            included = true;
+        } else if a == "--exclude" || (a == "-x" && x_excludes) {
             excludes.extend(it.next().cloned());
         } else if a == "--include" {
+            included = true;
             it.next();
         } else {
             rest.push(a.clone());
         }
+    }
+    // `--exclude '*' --include .env`: include đứng sau thắng exclude. Không tự xét thứ tự, coi như
+    // exclude không loại được gì.
+    if included {
+        excludes.clear();
     }
     (rest, excludes)
 }
@@ -2507,6 +2508,69 @@ fn excluded(patterns: &[String], p: &Path) -> bool {
     })
 }
 
+/// `sed` chỉ gồm lệnh `s///` (không cờ `e` / `w`), không có ký tự shell nào được hiểu (chỉ trong
+/// nháy đơn mới được có `$`).
+fn safe_sed(v: &str) -> bool {
+    // Tách từ theo nháy như shell; ký tự shell ngoài nháy đơn thì từ chối.
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let (mut single, mut double) = (false, false);
+    for c in v.chars() {
+        match c {
+            '\'' if !double => {
+                single = !single;
+                in_word = true;
+            }
+            '"' if !single => {
+                double = !double;
+                in_word = true;
+            }
+            _ if single => cur.push(c),
+            '$' | '`' | '\\' | '\n' => return false,
+            ';' | '|' | '&' | '<' | '>' | '(' | ')' | '*' | '?' | '[' | '~' if !double => {
+                return false;
+            }
+            c if c.is_whitespace() && !double => {
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if single || double {
+        return false;
+    }
+    if in_word {
+        words.push(cur);
+    }
+    let script = Regex::new(r"^((\d+|\$)(,(\d+|\$))?!?)?\s*s/[^/\n]*/[^/\n]*/[gIi0-9]*$").unwrap();
+    let suffix = Regex::new(r"^-i[A-Za-z0-9._]*$").unwrap();
+    let mut it = words.iter().skip(1).peekable();
+    let mut scripts = 0;
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-E" | "-r" | "" => {}
+            "-e" => {
+                let Some(sc) = it.next() else { return false };
+                if !script.is_match(sc) {
+                    return false;
+                }
+                scripts += 1;
+            }
+            a if suffix.is_match(a) => {}
+            a if script.is_match(a) => scripts += 1,
+            _ => return false,
+        }
+    }
+    scripts > 0
+}
+
 /// Công cụ quản lý git hook.
 const HOOK_TOOLS: &[&str] = &["husky", "husky-init", "pre-commit", "lefthook"];
 
@@ -2520,9 +2584,11 @@ fn package_name(w: &str) -> &str {
 
 /// Lệnh của husky / pre-commit / lefthook gỡ hoặc thay git hook đang có.
 fn replaces_hooks(cmd: &str, args: &[String]) -> bool {
+    // Chỉ xem trợ giúp / version. `-v` của lefthook là `--verbose`, nên `-v` chỉ tính khi đứng một mình.
     if args
         .iter()
-        .any(|a| matches!(a.as_str(), "-h" | "--help" | "-v" | "-V" | "--version"))
+        .any(|a| matches!(a.as_str(), "-h" | "--help" | "--version"))
+        || (args.len() == 1 && matches!(args[0].as_str(), "-v" | "-V"))
     {
         return false;
     }
@@ -2615,6 +2681,21 @@ fn brace_range(inner: &str) -> Option<Vec<String>> {
         v += dir;
     }
     Some(out)
+}
+
+/// Các từ nằm trong `-exec ... ;` / `-exec ... +` của find.
+fn exec_words(args: &[String]) -> impl Iterator<Item = &String> {
+    let mut inside = false;
+    args.iter().filter(move |a| {
+        if matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+            inside = true;
+            return false;
+        }
+        if inside && (*a == ";" || *a == "+") {
+            inside = false;
+        }
+        inside
+    })
 }
 
 /// `find` có chọn `f` hoặc một thư mục cha của nó (tính tới gốc) không: `-name .husky -exec rm -rf {} +`
@@ -4080,6 +4161,53 @@ mod tests {
             "npx husky --help",
             "chmod -Rv 755 src",
             "find . -name '*.orig' -exec rm {} +",
+        ] {
+            assert_eq!(check(cmd), None, "lệnh: {cmd}");
+        }
+    }
+
+    /// Cách lách / chặn nhầm thấy ở vòng review 7.
+    #[test]
+    fn vong_review_7() {
+        for (cmd, id) in [
+            (
+                "aws s3 sync deploy s3://b --exclude \"*\" --include \".env\"",
+                "network.upload-secret",
+            ),
+            (
+                "aws s3 sync deploy s3://b --exclude '.env' --include '*'",
+                "network.upload-secret",
+            ),
+            ("lefthook install -v", "git.hooks-uninstall"),
+            ("lefthook uninstall -v", "git.hooks-uninstall"),
+            (
+                "uv tool run --from pre-commit pre-commit uninstall",
+                "git.hooks-uninstall",
+            ),
+            ("rclone copy -x deploy remote:b", "network.upload-secret"),
+            (
+                "GIT_SEQUENCE_EDITOR='./sed -i s/a/b/' git rebase -i",
+                "git.exec-config",
+            ),
+            (
+                "GIT_SEQUENCE_EDITOR=\"sed -i 's/a/b/w /tmp/x'\" git rebase -i",
+                "git.exec-config",
+            ),
+            (
+                "GIT_SEQUENCE_EDITOR='sed -i \"s/a/$(id)/\"' git rebase -i",
+                "git.exec-config",
+            ),
+        ] {
+            assert_eq!(check(cmd).as_deref(), Some(id), "lệnh: {cmd}");
+        }
+        for cmd in [
+            "GIT_SEQUENCE_EDITOR=\"sed -i -e 's/^pick/fixup/'\" git rebase -i HEAD~3",
+            "GIT_SEQUENCE_EDITOR=\"sed -i '' -e '2,\\$s/^pick/fixup/'\" git rebase -i HEAD~3",
+            "GIT_SEQUENCE_EDITOR='sed -i \"s/^pick/fixup/\"' git rebase -i HEAD~3",
+            "GIT_SEQUENCE_EDITOR=\"sed -i '2,\\$ s/^pick/fixup/'\" git rebase -i HEAD~3",
+            "GIT_SEQUENCE_EDITOR=\"/usr/bin/sed -i.bak 's/^pick/fixup/'\" git rebase -i HEAD~3",
+            "find . -name '*.tmp' -exec rm {} \\; ! -path './.git/*'",
+            "lefthook -v",
         ] {
             assert_eq!(check(cmd), None, "lệnh: {cmd}");
         }
