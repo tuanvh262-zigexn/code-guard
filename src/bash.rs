@@ -2543,23 +2543,28 @@ impl Filters {
     /// File `p` chắc chắn không được tải lên: khớp một exclude mà không khớp include nào
     /// (aws: include đứng sau có thể đưa file trở lại; không xét thứ tự nên coi include luôn thắng).
     fn skips(&self, p: &Path) -> bool {
-        let included = matches_any(&self.includes, p);
+        let included = matches_any(&self.includes, p, self.rclone);
         if self.rclone && !self.includes.is_empty() && self.excludes.is_empty() {
             return !included;
         }
-        matches_any(&self.excludes, p) && !included
+        matches_any(&self.excludes, p, self.rclone) && !included
     }
 }
 
 /// File `p` có khớp một mẫu không (glob như aws, hoặc regex như `gsutil -x`).
-fn matches_any(patterns: &[String], p: &Path) -> bool {
+fn matches_any(patterns: &[String], p: &Path, rclone: bool) -> bool {
     let name = p
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     patterns.iter().any(|pat| {
         // rclone: `/` đầu mẫu là neo ở gốc nguồn; chỉ xét file cấp đầu nên tương đương mẫu theo tên.
-        let pat = pat.trim_start_matches('/');
+        // aws ghép mẫu với nguồn nên `/x` là đường dẫn tuyệt đối, không khớp gì: giữ nguyên.
+        let pat = if rclone {
+            pat.trim_start_matches('/')
+        } else {
+            pat.as_str()
+        };
         let glob = globset::Glob::new(pat)
             .map(|g| g.compile_matcher())
             .is_ok_and(|m| m.is_match(&name));
@@ -4306,6 +4311,14 @@ mod tests {
                 "network.upload-secret",
             ),
             (
+                "aws s3 sync deploy s3://b --exclude '/.env'",
+                "network.upload-secret",
+            ),
+            (
+                "aws s3 cp deploy s3://b --recursive --exclude \"/.env\"",
+                "network.upload-secret",
+            ),
+            (
                 "rclone copy deploy remote:b --include '/.env*'",
                 "network.upload-secret",
             ),
@@ -4345,6 +4358,7 @@ mod tests {
             "aws s3 cp deploy s3://b --recursive --exclude '*' --include '*.js'",
             "aws s3 sync deploy s3://b --exclude '.env' --include '*.html'",
             "rclone copy deploy remote:b --include '*.html'",
+            "rclone copy deploy remote:b --exclude '/.env'",
             "git rebase -i --exec 'cargo test' HEAD~2",
             "git rebase -i HEAD~3",
             "GIT_SEQUENCE_EDITOR=\"sed -Ei 's/^pick (.*)/fixup \\1/'\" git rebase -i HEAD~3",
