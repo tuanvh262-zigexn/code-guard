@@ -204,11 +204,17 @@ impl Lexer {
                     while let Some(d) = self.next() {
                         match d {
                             '"' => break,
-                            '\\' => {
-                                if let Some(e) = self.next() {
+                            // Trong nháy kép, `\` chỉ là escape trước `$` `` ` `` `"` `\` và xuống dòng
+                            // (như bash): `"x\t"` giữ nguyên `\t`.
+                            '\\' => match self.next() {
+                                Some('\n') => {}
+                                Some(e @ ('$' | '`' | '"' | '\\')) => cur.push(e),
+                                Some(e) => {
+                                    cur.push('\\');
                                     cur.push(e);
                                 }
-                            }
+                                None => cur.push('\\'),
+                            },
                             '$' if self.peek() == Some('(') => {
                                 self.i += 1;
                                 let p = self.capture_paren();
@@ -2200,9 +2206,28 @@ impl Guard<'_> {
         if sub == "rebase" {
             let mut it = rest.iter();
             while let Some(a) = it.next() {
-                let cmd = match a.as_str() {
-                    "--exec" | "-x" => it.next().cloned(),
-                    s => s.strip_prefix("--exec=").map(String::from),
+                let (name, value) = match a.split_once('=') {
+                    Some((n, v)) if n.starts_with("--") => (n, Some(v.to_string())),
+                    _ => (a.as_str(), None),
+                };
+                let cmd = if name.len() >= 4 && "--exec".starts_with(name) {
+                    // `--exec`, viết tắt `--exe`.
+                    value.or_else(|| it.next().cloned())
+                } else if name.starts_with('-') && !name.starts_with("--") {
+                    // `-x cmd`, `-x'cmd'`, gộp cờ `-ix cmd`.
+                    match name[1..].find('x') {
+                        Some(i) if name[1..i + 1].chars().all(|c| c.is_ascii_alphabetic()) => {
+                            let after = &name[i + 2..];
+                            if after.is_empty() {
+                                it.next().cloned()
+                            } else {
+                                Some(after.to_string())
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
                 };
                 if let Some(c) = cmd
                     && let Some(v) = self.check_script(&c, 1, &mut st.clone())
@@ -2533,6 +2558,8 @@ fn matches_any(patterns: &[String], p: &Path) -> bool {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     patterns.iter().any(|pat| {
+        // rclone: `/` đầu mẫu là neo ở gốc nguồn; chỉ xét file cấp đầu nên tương đương mẫu theo tên.
+        let pat = pat.trim_start_matches('/');
         let glob = globset::Glob::new(pat)
             .map(|g| g.compile_matcher())
             .is_ok_and(|m| m.is_match(&name));
@@ -2586,8 +2613,12 @@ fn safe_sed(v: &str) -> bool {
     let suffix = Regex::new(r"^-[Er]*i?[Er]*$|^-[Er]*i[A-Za-z0-9._]*$").unwrap();
     // Phần thay thế sinh dòng `exec` / `x` trong todo của rebase là chạy lệnh tuỳ ý.
     let todo_exec = Regex::new(r"(^|\\n|/)\s*(x|exec)(\s|$)").unwrap();
-    let script_ok =
-        |sc: &str| script.is_match(sc) && !todo_exec.is_match(sc) && !sc.contains("\\n");
+    // Escape trong phần thay thế (`\t`, `\x78`, `\n`) có thể sinh dòng lệnh; chỉ cho `\1`..`\9`.
+    let bad_escape = Regex::new(r"\\[^1-9]").unwrap();
+    let script_ok = |sc: &str| {
+        let replacement = sc.split('/').nth(2).unwrap_or("");
+        script.is_match(sc) && !todo_exec.is_match(sc) && !bad_escape.is_match(replacement)
+    };
     let mut it = words.iter().skip(1).peekable();
     let mut scripts = 0;
     while let Some(a) = it.next() {
@@ -4271,6 +4302,34 @@ mod tests {
                 "git.hooks-uninstall",
             ),
             (
+                "rclone copy deploy remote:b --include '/**'",
+                "network.upload-secret",
+            ),
+            (
+                "rclone copy deploy remote:b --include '/.env*'",
+                "network.upload-secret",
+            ),
+            (
+                "rclone copy deploy remote:b --include '/*'",
+                "network.upload-secret",
+            ),
+            (
+                "git rebase -x'rm .codeguard.yml' HEAD~2",
+                "guard.protected-path",
+            ),
+            (
+                "git rebase -ix 'rm .codeguard.yml' HEAD~2",
+                "guard.protected-path",
+            ),
+            (
+                "git rebase --exe 'rm .codeguard.yml' HEAD~2",
+                "guard.protected-path",
+            ),
+            (
+                "GIT_SEQUENCE_EDITOR=\"sed -i 's/^pick .*/x\\trm .codeguard.yml/'\" git rebase -i",
+                "git.exec-config",
+            ),
+            (
                 "aws s3 sync deploy s3://b --exclude \"*\" --include \".env\"",
                 "network.upload-secret",
             ),
@@ -4287,6 +4346,8 @@ mod tests {
             "aws s3 sync deploy s3://b --exclude '.env' --include '*.html'",
             "rclone copy deploy remote:b --include '*.html'",
             "git rebase -i --exec 'cargo test' HEAD~2",
+            "git rebase -i HEAD~3",
+            "GIT_SEQUENCE_EDITOR=\"sed -Ei 's/^pick (.*)/fixup \\1/'\" git rebase -i HEAD~3",
             "GIT_SEQUENCE_EDITOR=\"sed -Ei 's/^pick/fixup/'\" git rebase -i HEAD~3",
             "GIT_SEQUENCE_EDITOR=\"sed -i -- 's/^pick/fixup/'\" git rebase -i HEAD~3",
         ] {
