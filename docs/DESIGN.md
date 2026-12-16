@@ -120,6 +120,8 @@ Luật cho version mà binary chưa có: thêm vào `.codeguard/rules/` của d�
   - `cd` trong subshell `( ... )` không ảnh hưởng đoạn sau; `git -C dir`, `env -C dir` đổi thư mục chạy.
   - Đích ghi / xoá không giải được thì chặn: `> "$OUT"` với biến lạ bị chặn, và `xargs` kèm lệnh ghi file cũng bị
     chặn (dùng `find -exec` để guard kiểm được).
+- Ước lượng thận trọng: `cd` trong `if` / `case` / vòng lặp làm thư mục hiện tại thành "không biết"; tải cả thư mục
+  lên storage (`aws s3 sync`, `gsutil cp -r`) chỉ xét file bí mật ở cấp đầu của thư mục đó.
 - Chưa xử lý: alias / hàm shell, `rsync --delete`, giải nén (`tar x`, `unzip`) đè file, ghi bằng chương trình tự
   viết rồi chạy (`python x.py`, `make`).
 - Code chạy bằng trình thông dịch (`python -c`, `ruby -e`, heredoc) chỉ được dò theo chữ: xoá cả thư mục, hoặc tên

@@ -343,7 +343,11 @@ fn main() -> ExitCode {
             event: hook::Event::PreToolUse
         }
     );
-    match run(cli) {
+    // Panic (lỗi lập trình) cũng phải chặn ở PreToolUse: mã thoát 101 bị Claude Code coi là lỗi
+    // không chặn, lệnh vẫn chạy.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(cli)))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("lỗi nội bộ (panic)")));
+    match result {
         Ok(code) => code,
         Err(e) => {
             eprintln!("codeguard: {e:#}");
