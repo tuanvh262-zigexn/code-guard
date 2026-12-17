@@ -6,6 +6,11 @@ on:
   pull_request:
   # Workflow release gọi lại để không phát hành bản chưa qua CI.
   workflow_call:
+    inputs:
+      linux_only:
+        description: Chỉ chạy trên Linux (máy macOS Apple Silicon của GitHub hay thiếu, job xếp hàng bị huỷ).
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -15,7 +20,9 @@ jobs:
     # macOS có đường dẫn tạm / symlink khác Linux (/tmp → /private/tmp): test cả hai.
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Push / PR: inputs rỗng (null != true) -> chạy cả hai. Release: chỉ Linux (commit đã qua CI
+        # macOS khi lên main). So với `true`: biểu thức GitHub coi null == false.
+        os: ${{ fromJSON(inputs.linux_only == true && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5

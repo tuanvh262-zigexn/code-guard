@@ -10,17 +10,20 @@ permissions:
 jobs:
   ci:
     uses: ./.github/workflows/ci.yml
+    with:
+      linux_only: true
 
   build:
     needs: ci
     strategy:
       matrix:
         include:
-          # Hai bản macOS dựng chung một máy (Apple Silicon dựng được cả x86_64, chạy thử qua Rosetta):
-          # chỉ cần xin một máy macOS, máy macOS hay thiếu và job xếp hàng quá lâu bị huỷ.
+          # Hai bản macOS dựng chung một máy Intel: máy Apple Silicon của GitHub hay thiếu, job xếp hàng
+          # quá 15 phút bị huỷ. Bản arm64 dựng chéo, không chạy thử được trên Intel: kiểm kiến trúc
+          # bằng lipo (code đã qua test trên macOS Apple Silicon ở CI của main).
           - name: macos
-            targets: aarch64-apple-darwin x86_64-apple-darwin
-            os: macos-latest
+            targets: x86_64-apple-darwin aarch64-apple-darwin
+            os: macos-15-intel
           - name: linux-x86_64
             targets: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
@@ -43,11 +46,17 @@ jobs:
             # Toolchain theo rust-toolchain.toml; thêm target cần build.
             rustup target add "$target"
             cargo build --release --locked --target "$target"
-            # Chạy thử đúng binary sẽ phát hành (x86_64 trên máy Apple Silicon chạy qua Rosetta).
+            # Chạy thử đúng binary sẽ phát hành; bản dựng chéo (arm64 trên máy Intel) thì kiểm kiến trúc.
             bin="target/$target/release/codeguard"
-            if [ "$target" = x86_64-apple-darwin ]; then run="arch -x86_64 $bin"; else run=$bin; fi
-            $run --version
-            $run rules --test
+            if [ "$target" = aarch64-apple-darwin ] && [ "$(uname -m)" != arm64 ]; then
+              [ "$(lipo -archs "$bin")" = arm64 ] || { echo "sai kiến trúc: $(lipo -archs "$bin")"; exit 1; }
+              # Apple Silicon chỉ chạy binary có chữ ký: ký ad-hoc rồi kiểm.
+              codesign --force -s - "$bin"
+              codesign -v "$bin"
+            else
+              "$bin" --version
+              "$bin" rules --test
+            fi
             # Tên không kèm tag: link releases/latest/download/codeguard-<target>.tar.gz luôn trỏ bản mới nhất.
             name="codeguard-$target"
             mkdir "$name"
