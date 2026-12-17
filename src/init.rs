@@ -133,6 +133,8 @@ pub fn merge_claude_hooks(settings: &mut Value) -> Result<bool> {
         ),
         ("Stop", None, "codeguard hook stop"),
     ];
+    // Hook Stop chạy cả linter của dự án (timeout mặc định 300s): đặt thời hạn hook dài hơn.
+    let timeout = |event: &str| (event == "Stop").then_some(600);
     let obj = settings
         .as_object_mut()
         .context("settings phải là object JSON")?;
@@ -153,7 +155,11 @@ pub fn merge_claude_hooks(settings: &mut Value) -> Result<bool> {
         if present {
             continue;
         }
-        let mut entry = json!({"hooks": [{"type": "command", "command": command}]});
+        let mut hook = json!({"type": "command", "command": command});
+        if let Some(t) = timeout(event) {
+            hook["timeout"] = json!(t);
+        }
+        let mut entry = json!({"hooks": [hook]});
         if let Some(m) = matcher {
             entry["matcher"] = json!(m);
         }
@@ -322,16 +328,23 @@ fn detect_versions(
     Ok((found, missing))
 }
 
+/// Linter CI gợi ý cho dự án.
+struct SuggestedLinter {
+    name: &'static str,
+    run: &'static [&'static str],
+    files: &'static [&'static str],
+    append_files: bool,
+    /// Lý do chưa bật được ngay (ghi dạng comment để người dùng sửa rồi bật).
+    needs: Option<&'static str>,
+}
+
+const RUBY_FILES: &[&str] = &["**/*.rb", "**/*.rake", "**/Gemfile", "**/*.gemspec"];
+const JS_FILES: &[&str] = &[
+    "**/*.js", "**/*.jsx", "**/*.ts", "**/*.tsx", "**/*.vue", "**/*.mjs", "**/*.cjs",
+];
+
 /// Linter CI của dự án, suy từ tool mà module ngôn ngữ phát hiện (Gemfile.lock, package.json...).
-/// Trả (tên, lệnh, glob file, có truyền danh sách file không).
-fn suggest_linters(
-    versions: &BTreeMap<String, String>,
-) -> Vec<(
-    &'static str,
-    &'static [&'static str],
-    &'static [&'static str],
-    bool,
-)> {
+fn suggest_linters(versions: &BTreeMap<String, String>) -> Vec<SuggestedLinter> {
     let has = |k: &str| versions.contains_key(k);
     let major = |k: &str| {
         versions
@@ -339,23 +352,25 @@ fn suggest_linters(
             .and_then(|v| v.split('.').next())
             .and_then(|m| m.parse::<u32>().ok())
     };
-    let mut out: Vec<(
-        &'static str,
-        &'static [&'static str],
-        &'static [&'static str],
-        bool,
-    )> = Vec::new();
+    let s = |name, run, files, append_files| SuggestedLinter {
+        name,
+        run,
+        files,
+        append_files,
+        needs: None,
+    };
+    let mut out = Vec::new();
     if has("ccru") {
         // ccru = RuboCop của dự án + luật JS / ERB riêng; truyền file thì nó lint cả file,
         // codeguard lọc lại chỉ dòng mới (giống ccru chạy trên diff ở CI).
-        out.push((
+        out.push(s(
             "ccru",
             &["bundle", "exec", "ccru"],
             &["**/*.rb", "**/*.rake", "**/*.js", "**/*.erb"],
             true,
         ));
     } else if has("rubocop") {
-        out.push((
+        out.push(s(
             "rubocop",
             &[
                 "bundle",
@@ -365,23 +380,27 @@ fn suggest_linters(
                 "emacs",
                 "--force-exclusion",
             ],
-            &["**/*.rb", "**/*.rake", "**/Gemfile", "**/*.gemspec"],
+            RUBY_FILES,
             true,
         ));
     }
-    // ESLint 9 bỏ formatter `unix`; bản đó cần tự cấu hình formatter dạng file:dòng.
-    if major("eslint").is_some_and(|m| m < 9) {
-        out.push((
+    if let Some(m) = major("eslint") {
+        let mut l = s(
             "eslint",
             &["npx", "--no-install", "eslint", "--format", "unix"],
-            &[
-                "**/*.js", "**/*.jsx", "**/*.ts", "**/*.tsx", "**/*.vue", "**/*.mjs", "**/*.cjs",
-            ],
+            JS_FILES,
             true,
-        ));
+        );
+        // ESLint 9 bỏ formatter `unix` khỏi lõi; `--format unix` tìm gói eslint-formatter-unix.
+        if m >= 9 {
+            l.needs = Some(
+                "ESLint 9: cài gói eslint-formatter-unix (npm i -D eslint-formatter-unix) rồi bật",
+            );
+        }
+        out.push(l);
     }
     if has("ruff") {
-        out.push((
+        out.push(s(
             "ruff",
             &["ruff", "check", "--output-format", "concise"],
             &["**/*.py"],
@@ -389,7 +408,7 @@ fn suggest_linters(
         ));
     }
     if has("golangci-lint") {
-        out.push((
+        out.push(s(
             "golangci-lint",
             &["golangci-lint", "run", "./..."],
             &["**/*.go"],
@@ -397,7 +416,7 @@ fn suggest_linters(
         ));
     }
     if has("phpcs") {
-        out.push((
+        out.push(s(
             "phpcs",
             &["vendor/bin/phpcs", "--report=emacs"],
             &["**/*.php"],
@@ -405,7 +424,7 @@ fn suggest_linters(
         ));
     }
     if has("phpstan") {
-        out.push((
+        out.push(s(
             "phpstan",
             &[
                 "vendor/bin/phpstan",
@@ -420,22 +439,67 @@ fn suggest_linters(
     out
 }
 
-fn yaml_linters(cwd: &str, versions: &BTreeMap<String, String>) -> Result<String> {
-    let mut s = String::new();
-    for (name, run, files, append) in suggest_linters(versions) {
-        s += &format!(
-            "  - name: {name}\n    run: {}\n    files: {}\n",
-            serde_json::to_string(run)?,
-            serde_json::to_string(files)?
+/// Lệnh có chạy được trên máy không (tìm trong PATH, hoặc đường dẫn tương đối từ `dir`).
+fn runnable(dir: &Path, program: &str) -> bool {
+    if program.contains('/') {
+        return dir.join(program).is_file();
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|p| p.join(program).is_file()))
+}
+
+/// Khối YAML `linters` cho một workspace và các dòng log. Linter chưa chạy được trên máy (dự án
+/// chạy trong Docker, thiếu gói) được ghi dạng comment kèm cách bật: bật luôn sẽ chặn mọi lần
+/// kiểm tra bằng lỗi "linter không chạy được".
+fn yaml_linters(
+    cwd: &str,
+    versions: &BTreeMap<String, String>,
+    runnable: &dyn Fn(&str) -> bool,
+) -> Result<(String, Vec<String>)> {
+    let mut yaml = String::new();
+    let mut notes = Vec::new();
+    for l in suggest_linters(versions) {
+        let mut block = format!(
+            "- name: {}\n  run: {}\n  files: {}\n",
+            l.name,
+            serde_json::to_string(l.run)?,
+            serde_json::to_string(l.files)?
         );
         if !cwd.is_empty() {
-            s += &format!("    cwd: {}\n", serde_json::to_string(cwd)?);
+            block += &format!("  cwd: {}\n", serde_json::to_string(cwd)?);
         }
-        if !append {
-            s += "    append_files: false\n";
+        if !l.append_files {
+            block += "  append_files: false\n";
+        }
+        let needs = match l.needs {
+            Some(n) => Some(n.to_string()),
+            None if !runnable(l.run[0]) => Some(format!(
+                "chưa thấy `{}` trên máy. Dự án chạy trong Docker thì đổi run thành [docker, compose, exec, -T, <service>, {}] và đặt path_prefix là thư mục dự án trong container, rồi bật",
+                l.run[0],
+                l.run.join(", ")
+            )),
+            None => None,
+        };
+        match needs {
+            None => {
+                notes.push(format!(
+                    "bật linter `{}` (chạy trên dòng mới khi AI dừng / commit / check)",
+                    l.name
+                ));
+                for line in block.lines() {
+                    yaml += &format!("  {line}\n");
+                }
+            }
+            Some(why) => {
+                notes.push(format!("linter `{}` ghi dạng comment: {why}", l.name));
+                yaml += &format!("  # {why}\n");
+                for line in block.lines() {
+                    yaml += &format!("  # {line}\n");
+                }
+            }
         }
     }
-    Ok(s)
+    Ok((yaml, notes))
 }
 
 fn yaml_versions(v: &BTreeMap<String, String>) -> String {
@@ -474,18 +538,16 @@ pub fn init(
                 modules.join(", "),
                 yaml_versions(&versions),
                 if why.is_empty() {
-                    "không có file nguồn".into()
+                    "không có file của module ngôn ngữ nào; chỉ chạy luật chung và checkpoint review".into()
                 } else {
                     why.join(", ")
                 }
             ));
-            let found = yaml_linters(&ws.path, &versions)?;
-            if !found.is_empty() {
-                log.push(format!(
-                    "{label}: thêm linter CI vào `linters` (chạy trên dòng mới khi AI dừng / commit). Dự án chạy trong Docker thì sửa `run`, ví dụ [docker, compose, exec, -T, app, bundle, exec, ccru]"
-                ));
-                linters += &found;
-            }
+            let ws_dir = root.join(&ws.path);
+            let (found, notes) =
+                yaml_linters(&ws.path, &versions, &|p: &str| runnable(&ws_dir, p))?;
+            log.extend(notes.into_iter().map(|n| format!("{label}: {n}")));
+            linters += &found;
             for k in missing {
                 log.push(format!("{label}: chưa tìm thấy version {k}, luật theo version {k} chưa chạy (điền tay trong {CONFIG_FILE})"));
             }
@@ -604,14 +666,36 @@ mod tests {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        let y = yaml_linters("web app", &v).unwrap();
+        // Có `bundle` trên máy, chưa có `golangci-lint`.
+        let (y, notes) = yaml_linters("web app", &v, &|p: &str| p == "bundle").unwrap();
         let cfg: Config = serde_yaml::from_str(&format!("linters:\n{y}")).unwrap();
         let names: Vec<&str> = cfg.linters.iter().map(|l| l.name.as_str()).collect();
-        // ccru đã gồm rubocop; eslint 9 không có formatter unix nên không tự thêm.
-        assert_eq!(names, vec!["ccru", "golangci-lint"]);
+        // ccru đã gồm rubocop. ESLint 9 cần gói formatter, golangci-lint không có trên máy: ghi
+        // dạng comment, không bật (bật sẽ chặn mọi lần kiểm tra bằng lỗi linter không chạy được).
+        assert_eq!(names, vec!["ccru"]);
         assert_eq!(cfg.linters[0].cwd.as_deref(), Some("web app"));
-        assert!(!cfg.linters[1].append_files);
-        assert!(yaml_linters("", &BTreeMap::new()).unwrap().is_empty());
+        assert!(
+            y.contains("# - name: eslint") && y.contains("eslint-formatter-unix"),
+            "{y}"
+        );
+        assert!(
+            y.contains("# - name: golangci-lint") && y.contains("path_prefix"),
+            "{y}"
+        );
+        assert!(y.contains("#   append_files: false"), "{y}");
+        assert_eq!(notes.len(), 3);
+        // Bỏ comment thì là cấu hình hợp lệ.
+        let on = y.replace("  # - ", "  - ").replace("  #   ", "    ");
+        let on: String = on
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let cfg: Config = serde_yaml::from_str(&format!("linters:\n{on}")).unwrap();
+        assert_eq!(cfg.linters.len(), 3);
+        assert!(!cfg.linters[2].append_files);
+        let (y, notes) = yaml_linters("", &BTreeMap::new(), &|_: &str| true).unwrap();
+        assert!(y.is_empty() && notes.is_empty());
     }
 
     #[test]
@@ -621,6 +705,7 @@ mod tests {
         assert!(!merge_claude_hooks(&mut s).unwrap());
         assert_eq!(s["model"], "x");
         assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert_eq!(s["hooks"]["Stop"][1]["hooks"][0]["timeout"], 600);
         assert_eq!(
             s["hooks"]["PreToolUse"][0]["matcher"],
             "Bash|Write|Edit|MultiEdit|NotebookEdit"
