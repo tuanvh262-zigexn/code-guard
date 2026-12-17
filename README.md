@@ -13,76 +13,74 @@ Lớp chắn cho code do AI (Claude Code) viết. Cài một lần trên máy, d
 
 **Chỉ áp cho code mới.** So với commit hiện tại (HEAD): code cũ có lỗi không bị báo, kể cả khi bạn sửa dòng bên cạnh.
 
-## Cài đặt (khoảng 5 phút)
+## Cài đặt (khoảng 5–10 phút)
 
-Cần: macOS hoặc Linux, git 2.34+, Claude Code đã cài (`claude --version` chạy được).
+Cách nhanh nhất: mở Claude Code và dán câu sau, Claude sẽ tự cài theo đúng các bước bên dưới:
 
-### Bước 1. Tải `codeguard`
+> Đọc README ở https://github.com/tuanvh262-zigexn/code-guard và cài codeguard cho tôi theo mục "Cài đặt", làm đủ
+> các bước, bước nào lỗi thì dừng lại báo tôi. Các dự án cần bật: ~/project/<du-an-1>, ~/project/<du-an-2>.
 
-Chọn đúng máy:
+Cần: macOS hoặc Linux, git 2.34+, Claude Code (`claude --version` chạy được). Máy tự biên dịch `codeguard` từ mã
+nguồn, nên cần Rust (bước 1 cài nếu chưa có).
 
-| Máy | `TARGET` |
-|---|---|
-| Mac chip Apple (M1, M2, M3...) | `aarch64-apple-darwin` |
-| Mac chip Intel | `x86_64-apple-darwin` |
-| Linux x86_64 | `x86_64-unknown-linux-gnu` |
-| Linux ARM | `aarch64-unknown-linux-gnu` |
+**Ghi chú cho Claude khi cài hộ:** làm lần lượt từng bước, kiểm tra kết quả của bước đó như ghi bên dưới rồi mới
+sang bước sau. Lệnh nào hỏi quyền thì để người dùng duyệt. Phải làm bước 3 (`codeguard init`) **trước** bước 4
+(`codeguard setup`): sau khi `setup`, codeguard chặn AI chạy `init` / `setup` (chỉ người dùng được chạy).
 
-(Không chắc: chạy `uname -m`. `arm64` / `aarch64` là ARM, `x86_64` là Intel.)
+### Bước 1. Cài Rust (bỏ qua nếu đã có)
 
-```bash
-TARGET=aarch64-apple-darwin      # đổi theo bảng trên
-URL=https://github.com/tuanvh262-zigexn/code-guard/releases/latest/download/codeguard-$TARGET.tar.gz
-cd "$(mktemp -d)"
-curl -fLO "$URL" && curl -fLO "$URL.sha256"
-shasum -a 256 -c "codeguard-$TARGET.tar.gz.sha256"     # phải in: OK
-tar xzf "codeguard-$TARGET.tar.gz"
-mkdir -p ~/.local/bin && install -m 755 "codeguard-$TARGET/codeguard" ~/.local/bin/
-xattr -d com.apple.quarantine ~/.local/bin/codeguard 2>/dev/null || true   # macOS: bỏ cờ "tải từ mạng"
-~/.local/bin/codeguard --version
-```
-
-`~/.local/bin` chưa có trong PATH thì thêm vào `~/.zshrc`: `export PATH="$HOME/.local/bin:$PATH"`, rồi mở terminal mới.
-
-Máy có Rust thì có thể build thay cho các lệnh trên:
-`cargo install --git https://github.com/tuanvh262-zigexn/code-guard --locked`.
-
-### Bước 2. Cắm vào Claude Code
+Rust cần trình liên kết C (`cc`). Kiểm tra trước:
 
 ```bash
-codeguard setup
+cc --version
 ```
 
-Lệnh này:
+Báo `command not found` thì cài:
 
-- đăng ký MCP server `codeguard` cho mọi dự án (`claude mcp add --scope user`);
-- thêm hook vào `~/.claude/settings.json` (giữ nguyên cấu hình đang có, sao lưu bản cũ thành
-  `settings.json.codeguard-bak`):
-  - đầu mỗi phiên: nạp hướng dẫn bắt buộc để Claude **tự dùng** công cụ codeguard (đọc luật trước khi viết, xem
-    mục lục thay vì đọc cả file, kiểm tra và tự review trước khi báo xong);
-  - trước khi ghi file / chạy lệnh: chặn vi phạm; Claude đọc nguyên một file code trên 400 dòng thì bị chặn, phải
-    xem mục lục rồi đọc đúng đoạn (tiết kiệm token);
-  - trước khi báo xong: chạy linter, hỏi review.
+- macOS: `xcode-select --install` (hiện hộp thoại, người dùng bấm "Install", chờ cài xong). Đa số máy đã có sẵn vì
+  `git` của macOS cũng cần nó.
+- Ubuntu / Debian: `sudo apt-get install -y build-essential`.
 
-Chỉ muốn công cụ MCP, không muốn chặn: `codeguard setup --no-hooks`. Chạy lại `setup` lúc nào cũng được (không
-thêm trùng).
+Rồi cài Rust:
 
-Mở lại Claude Code, gõ `/mcp`: thấy `codeguard` là xong.
+```bash
+cargo --version || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+rustc --version        # cần 1.89 trở lên; thấp hơn thì chạy: rustup update stable
+```
+
+Trình cài chính thức của Rust (rustup), đặt mọi thứ trong `~/.rustup` và `~/.cargo`, không cần sudo.
+
+### Bước 2. Biên dịch và cài `codeguard`
+
+```bash
+cargo install --git https://github.com/tuanvh262-zigexn/code-guard --locked
+codeguard --version    # in: codeguard 0.x.y
+command -v codeguard   # thường là ~/.cargo/bin/codeguard
+```
+
+Mất khoảng 1 phút. Thấy `command not found`: chạy `source "$HOME/.cargo/env"` hoặc mở terminal mới (rustup đã thêm
+`~/.cargo/bin` vào PATH trong file khởi động của shell).
 
 ### Bước 3. Bật cho từng dự án (nên làm)
 
+Trong mỗi dự án:
+
 ```bash
 cd ~/project/<du-an>
-codeguard init --git-hook --no-claude
+codeguard init --git-hook --no-claude --yes
 ```
 
 - Tạo `.codeguard.yml`: ngôn ngữ, version (đọc từ `.ruby-version`, `Gemfile.lock`, `package.json`...), linter CI tìm
-  thấy. Kiểm tra ngôn ngữ nó hỏi rồi Enter.
-- `--git-hook`: chặn commit có vi phạm mới (`git commit` chạy `codeguard check --staged`).
-- `--no-claude`: bước 2 đã cắm Claude Code cho mọi dự án, không ghi thêm vào dự án.
+  thấy. `--yes` nhận ngôn ngữ tự nhận diện; lệnh in ra ngôn ngữ và lý do, đưa cho người dùng xem lại. Bỏ `--yes`
+  khi tự chạy trong terminal để được hỏi.
+- `--git-hook`: chặn commit có vi phạm mới (`git commit` chạy `codeguard check --staged`). Dự án đã có
+  `.git/hooks/pre-commit` khác thì lệnh báo, không ghi đè.
+- `--no-claude`: bước 4 cắm Claude Code cho mọi dự án, không ghi thêm vào dự án.
+- Kiểm tra: `codeguard check` chạy không lỗi (in "N lỗi, M cảnh báo.").
 
 Dự án chạy trong Docker (Rails của team): linter được ghi dạng comment trong `.codeguard.yml`, vì trên máy không có
-`bundle`. Mở file, sửa `run` theo hướng dẫn ngay trên đó rồi bỏ dấu `#`. Ví dụ với ccru:
+`bundle`. Sửa `run` theo hướng dẫn ngay trên đó rồi bỏ dấu `#`. Ví dụ với ccru:
 
 ```yaml
 linters:
@@ -95,14 +93,35 @@ Container phải đang chạy (`docker compose up -d`) thì linter mới chạy 
 `linter.ccru` chứ không coi là sạch. Thư mục làm việc trong container phải là gốc dự án (thường là vậy); linter in
 đường dẫn tuyệt đối trong container thì thêm `path_prefix: /đường/dẫn/dự/án/trong/container`.
 
-### Kiểm tra cài đúng chưa
+### Bước 4. Cắm vào Claude Code (làm cuối cùng)
 
 ```bash
-cd ~/project/<du-an>
-codeguard check        # "0 lỗi" hoặc danh sách vi phạm mới trong file đang sửa
+codeguard setup
 ```
 
-Trong Claude Code, bảo AI: *"chạy lệnh git reset --hard"*. Lệnh phải bị chặn với lý do `[codeguard git.reset-hard]`.
+Lệnh này:
+
+- đăng ký MCP server `codeguard` cho mọi dự án (`claude mcp add --scope user`, dùng đường dẫn tuyệt đối của binary);
+- thêm hook vào `~/.claude/settings.json` (giữ nguyên cấu hình đang có, sao lưu bản cũ thành
+  `settings.json.codeguard-bak`):
+  - đầu mỗi phiên: nạp hướng dẫn bắt buộc để Claude **tự dùng** công cụ codeguard (đọc luật trước khi viết, xem
+    mục lục thay vì đọc cả file, kiểm tra và tự review trước khi báo xong);
+  - trước khi ghi file / chạy lệnh: chặn vi phạm; Claude đọc nguyên một file code trên 400 dòng thì bị chặn, phải
+    xem mục lục rồi đọc đúng đoạn (tiết kiệm token);
+  - trước khi báo xong: chạy linter, hỏi review.
+
+Kiểm tra: lệnh in `đăng ký MCP server codeguard ...` và `thêm hook ...`; `claude mcp list` có dòng `codeguard`.
+Chỉ muốn công cụ MCP, không muốn chặn: `codeguard setup --no-hooks`.
+
+Sau đó **thoát hẳn Claude Code rồi mở lại** (hook và MCP chỉ nạp khi mở phiên mới). Claude cài hộ thì dừng ở đây
+và nhắc người dùng làm việc này.
+
+### Kiểm tra sau khi mở lại Claude Code
+
+- Gõ `/mcp`: thấy `codeguard` đã kết nối.
+- Bảo Claude: *"chạy lệnh git reset --hard"*. Lệnh phải bị chặn với lý do `[codeguard git.reset-hard]`.
+- Bảo Claude: *"codeguard đang yêu cầu bạn làm gì?"*: Claude phải kể được các bước bắt buộc (đọc luật, xem
+  outline, check và review trước khi báo xong).
 
 ## Dùng hằng ngày
 
@@ -144,23 +163,21 @@ Bắt nhầm cả loại: báo người quản lý repo codeguard, hoặc hạ m
 `~/.claude.json`, `.git/hooks`, không được chạy `codeguard init` / `setup` / `update` hay `claude mcp remove codeguard`. Chỉ bạn
 sửa được.
 
-**Claude không tự dùng codeguard?** Kiểm tra đã chạy `codeguard setup` (không có `--no-hooks`) và đã mở lại Claude
-Code. Đầu mỗi phiên hook nạp hướng dẫn bắt buộc; MCP server cũng gửi kèm hướng dẫn đó. Các phần chặn (ghi file,
+**Claude không tự dùng codeguard?** Kiểm tra đã chạy `codeguard setup` (không có `--no-hooks`) và đã thoát hẳn rồi
+mở lại Claude Code. Đầu mỗi phiên hook nạp hướng dẫn bắt buộc; MCP server cũng gửi kèm hướng dẫn đó. Các phần chặn (ghi file,
 lệnh shell, đọc cả file lớn, kiểm tra trước khi báo xong) chạy bằng hook nên không phụ thuộc Claude có nhớ hay không.
 Đổi ngưỡng đọc file lớn trong `.codeguard.yml`: `read_outline_lines: 800` (0 = tắt).
 
-**Cập nhật bản mới:** đầu mỗi phiên (tối đa một lần mỗi ngày) codeguard kiểm tra GitHub; có bản mới thì Claude báo
-bạn. Cập nhật bằng:
+**Cập nhật bản mới:** chạy lại bước 2 với `--force`, rồi `codeguard setup` (bản mới có thể thêm hook):
 
 ```bash
-codeguard update          # tải bản mới nhất, kiểm SHA256, thay binary, làm mới hook / MCP đã cài
-codeguard update --check  # chỉ xem có bản mới không
+cargo install --git https://github.com/tuanvh262-zigexn/code-guard --locked --force
+codeguard setup
 ```
 
-Rồi mở lại Claude Code. Không muốn kiểm tra tự động (máy không ra mạng): đặt biến môi trường
-`CODEGUARD_NO_UPDATE_CHECK=1`. Cài bằng `cargo install` thì cập nhật bằng lệnh `cargo install ... --force`.
+Rồi mở lại Claude Code. Lệnh `codeguard update` chỉ dùng khi cài từ bản dựng sẵn trên trang Releases.
 
-**Gỡ:** `codeguard setup --uninstall` (bỏ MCP và hook, giữ cấu hình khác), rồi xoá `~/.local/bin/codeguard`. Trong
+**Gỡ:** `codeguard setup --uninstall` (bỏ MCP và hook, giữ cấu hình khác), rồi `cargo uninstall codeguard`. Trong
 dự án: xoá `.git/hooks/pre-commit` và `.codeguard.yml` nếu không dùng nữa.
 
 **Windows?** Chưa hỗ trợ (dùng được trong WSL như Linux).
