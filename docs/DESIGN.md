@@ -15,7 +15,10 @@ src/
   git.rs         file đã đổi / đã stage (nhận đổi tên), đọc nội dung hàng loạt bằng `cat-file --batch`
   hook.rs        hook Claude Code: PreToolUse / PostToolUse / Stop
   bash.rs        chặn lệnh shell nguy hiểm (phân tích token)
-  mcp.rs         MCP server stdio: tool guard + tool đọc tiết kiệm token (outline, read_symbol, references, search)
+  mcp.rs         MCP server stdio: tool guard + tool đọc tiết kiệm token (outline, read_symbol, references, search,
+                 find_reuse, context)
+  reuse.rs       kho symbol của repo (cache .git/aiguard-symbols), xếp hạng tìm code có sẵn, reuse_roots / golden_examples
+  context.rs     ngữ cảnh cho file sắp tạo: luật, checkpoint, file mẫu, file bên cạnh, quy ước đặt tên / test
   ast/           tree-sitter: khai báo trong file (outline / read_symbol), chỗ dùng một tên (references)
     mod.rs       API chung (Symbol, Kind, symbols, occurrences, references), duyệt cây, chạy song song
     ruby.rs  javascript.rs (JS / TS / TSX / khối <script> Vue)  python.rs  go.rs  php.rs  rust.rs
@@ -144,6 +147,74 @@ file Ruby 1.853 dòng / JS 3.113 dòng khoảng 10–11 ms mỗi lần (regex c�
 Test tự kiểm: feature khớp module, id ngôn ngữ không trùng, regex outline hợp lệ, luật có ví dụ bad/good đúng,
 id luật đúng tiền tố, regex không dùng `\w{n}` (bảng Unicode làm chậm mỗi lần chạy hook).
 
+## Kho symbol, tìm code có sẵn, ngữ cảnh file (`reuse.rs`, `context.rs`)
+
+AI hay viết lại thứ đã có (helper định dạng ngày, composable kiểm quyền) vì không biết nó tồn tại. Hai tool:
+
+- `aiguard_find_reuse {query, kind?, path?, limit=15}` (CLI `aiguard reuse`): tìm trong kho symbol.
+- `aiguard_context {path}` (CLI `aiguard context`): mọi thứ cần trước khi tạo / sửa một file, gọn trong một lần gọi.
+
+`aiguard_search` (tìm chuỗi / regex) giữ nguyên: hai việc khác nhau, tên tool đã có trong hướng dẫn của người dùng.
+
+**Kho.** Mỗi khai báo: loại, tên, tên đầy đủ (container), dòng, dòng khai báo, doc comment liền trên (hoặc
+docstring Python), và với JS / TS / Vue: có `export` không (`export ...`, `export { a }`, `export default A`).
+Loại thêm ngoài loại AST: `component` (file `.vue` / `.svelte` theo tên file, `user-card.vue` -> `UserCard`; hàm tên
+viết hoa của TSX / JSX), `composable` (hàm `useXxx`). Nguồn: AST nếu có grammar; không thì regex khai báo của bảng
+ngôn ngữ (C#, Java, Kotlin, shell); file code chưa có module (Swift, Dart, C, Scala...) dùng regex khai báo chung, để
+dự án ngôn ngữ chưa có module vẫn dùng được tool.
+
+**Cache.** `.git/aiguard-symbols` (JSON), khoá theo từng file: đường dẫn + mtime (nano giây) + kích thước, kèm
+phiên bản aiguard + danh sách grammar (đổi thì dựng lại). Mỗi lần gọi: liệt kê file (tôn trọng `.gitignore` /
+`ignore`), stat, parse song song (tối đa 8 luồng) file mới / đổi, bỏ file mất, ghi lại nếu có đổi (file tạm +
+rename, từ chối symlink). Cache nằm trong `.git/aiguard-*` nên được bảo vệ khỏi AI (worktree: thêm
+`.git/worktrees/*/aiguard-*`). MCP server giữ kho trong bộ nhớ theo repo.
+
+Không dùng được cache thì nói rõ, không âm thầm: không phải repo git; `.git` chỉ đọc (mount `:ro`) hoặc ghi lỗi;
+cache hỏng / khác phiên bản (dựng lại). Câu trả lời vẫn đúng vì kho dựng trong bộ nhớ; cache chỉ để tăng tốc.
+
+**Xếp hạng.** Trùng tên (kể cả bỏ `_` / hoa thường: `check_permission` = `checkPermission`) > đầu tên > mọi từ của
+câu tìm có trong tên (tách camelCase / snake_case / kebab, số ít / số nhiều) > chuỗi con > một phần các từ >
+chữ ký / doc comment > tên file. Cộng điểm: trong `reuse_roots`, có `export`. Trừ: method (sau hàm / class cùng
+điểm), file test (luôn sau mọi file thường). `kind` lọc theo loại hoặc vai trò file (`service`, `helper`, `store`).
+
+**Ngữ cảnh.** Cho file `path` (chưa cần tồn tại): ngôn ngữ (module nào, hay chỉ luật chung core), workspace +
+version; luật áp cho đường dẫn (dài quá 900 ký tự thì in luật riêng của vùng + id các luật lỗi, chi tiết gọi
+`aiguard_rules`); checkpoint review sẽ hỏi; file mẫu (`golden_examples` đúng vai trò, workspace sâu đè gốc) kèm mục
+lục; file cùng thư mục cùng đuôi (không có thì file cùng vai trò ở nơi khác), cùng hậu tố tên và sửa gần đây xếp
+trước, kèm mục lục hai file đầu; quy ước suy từ các file đó khi đa số (từ 60%) cùng theo: kiểu tên file, hậu tố
+class (`*Controller`), class chính trùng tên file (gợi ý tên cho file này), chỗ đặt test (test của file bên cạnh ->
+đường dẫn test cho file này, đã có hay chưa); symbol có sẵn liên quan tới các từ trong tên file (bỏ từ chung như
+`controller`, `service`; chỉ khớp mạnh: trùng tên, đầu tên, đủ mọi từ). Khoảng 2,2 KB trên hai repo đo dưới đây.
+
+**Kết quả trùng.** Khai báo cùng loại + cùng tên đầy đủ ở nhiều file gộp một dòng "(cùng tên ở N file khác)":
+partial class C# không lặp lại, và hàm bị chép ở nhiều component (`formatDate` trong 9 view) hiện ra ngay. Hàm lồng
+trong hàm (callback, hàm phụ cục bộ) không vào kho; biến trong `<script>` của SFC và hàm chưa `export` xếp sau.
+
+**Tốc độ.** `Engine::all_files` duyệt song song (`ignore::WalkParallel`); kho stat file ngay trong luồng duyệt.
+Phần tính sẵn để xếp hạng (tên viết thường, từ trong tên / chữ ký / doc, tên file, test, vai trò) tính một lần khi
+parse hoặc nạp cache, không tính lại mỗi lần tìm. Đo 17/12/2026 (Docker Linux arm64, 5 CPU, bản release):
+
+| Repo | Kho | Dựng lần đầu | Lệnh CLI có cache | MCP lần sau |
+|---|---|---|---|---|
+| Rails 6,7 nghìn file, mount `:ro` | 2.551 file, 11.947 symbol | 0,25–0,34 s (lệnh 0,24–0,46 s) | không có cache (báo rõ `Read-only file system`) | 21–33 ms |
+| cùng repo, chép vào ổ của container | cache 1,9 MB | 0,29 s | 75–96 ms (gồm nạp luật) | 9–14 ms |
+| Vue / TS + .NET 4 nghìn file, worktree, `:ro` | 1.795 file, 14.874 symbol | 0,21–0,46 s | không có cache | 19–30 ms |
+| cùng repo, chép vào ổ của container | cache 2,1 MB | 0,31 s | 90–96 ms | 9–12 ms |
+
+Ổ bind mount của Docker trên macOS chậm hơn ổ thật; chạy thẳng trên máy sẽ gần dòng "chép vào ổ của container".
+
+**Cấu hình.** `reuse_roots` (thư mục hoặc glob) và `golden_examples` (`vai trò: file`) ở gốc và trong từng
+workspace (tương đối từ thư mục workspace). Phải tồn tại; sai là lỗi kèm tên khoá. Kiểm khi dùng (tool / lệnh
+reuse, context), không kiểm trong `Engine::load`: một file mẫu bị đổi tên không được làm hỏng mọi hook ghi file.
+`init` gợi ý `reuse_roots` từ thư mục có thật theo quy ước của từng stack (Rails `app/helpers`, `app/services`,
+`app/models/concerns`, `lib`; Vue / React `src/components`, `src/composables`, `src/utils`, `src/stores`...; Go
+`internal`, `pkg`; Python thư mục package; Rust `src`) và thư mục mang tên dùng chung ở mọi stack (`Services/`,
+`Helpers/`, `shared/`, tối đa 4 cấp, bỏ thư mục test / vendor).
+
+**Hướng dẫn và hook.** `GUIDANCE` bắt AI gọi `aiguard_context` trước khi tạo file mới và `aiguard_find_reuse` trước
+khi viết helper / component / hàm mới. PreToolUse `Write` tạo file code mới (không phải test) mà không có vi phạm thì
+trả `additionalContext` nhắc hai tool đó: chỉ là chuỗi, không dựng kho trong hook, không chặn.
+
 ### Version
 
 `init` đọc version từ file của dự án và ghi vào `versions:`. Luật có `requires:` chỉ chạy khi version khớp;
@@ -223,6 +294,9 @@ Luật cho version mà binary chưa có: thêm vào `.aiguard/rules/` của dự
   theo kiểu thay ký tự lỗi.
 - Outline / read_symbol của ngôn ngữ chưa có grammar (C#, Java, shell) dựa vào regex khai báo và thụt lề: code
   thụt lề lệch có thể cắt sai đoạn.
+- Kho symbol: C# / Java chỉ có khai báo kiểu (regex của bảng ngôn ngữ), chưa có method; ngôn ngữ chưa có
+  module dùng regex khai báo chung (một dòng). Tìm theo tên / từ, không theo ngữ nghĩa: hàm đặt tên lạ (`fmt_d`)
+  chỉ tìm được qua doc comment. Quy ước đặt tên chỉ suy từ file bên cạnh, không đọc cấu hình linter.
 - References theo tên, không theo kiểu: hai method cùng tên ở hai class đều được tính (chỗ định nghĩa cho thấy
   có mấy nơi khai báo). Template của Vue / ERB chưa được parse; gọi động (`send("na" + "me")`, `$obj->$m()`)
   không thấy được.

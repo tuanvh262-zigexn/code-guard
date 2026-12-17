@@ -18,6 +18,7 @@ languages: [{languages}]
 versions:{versions}
 {workspaces}
 {linters}
+{reuse}
 # Đổi mức luật: id hoặc tiền tố có `*` -> off | warning | error
 # severity:
 #   js.console: off
@@ -579,6 +580,24 @@ fn yaml_linters(
     Ok((yaml, notes))
 }
 
+/// Phần `reuse_roots` / `golden_examples` của cấu hình mới.
+fn reuse_yaml(roots: &[String]) -> Result<String> {
+    let mut out = String::from(
+        "# Thư mục code dùng chung (helper, service, component, composable...): aiguard_find_reuse /\n# aiguard_context xếp code ở đây lên trước để AI dùng lại thay vì viết mới. Nhận glob\n# ('app/*/concerns'); đường dẫn phải tồn tại. Workspace con khai báo riêng trong `workspaces[].reuse_roots`.\n",
+    );
+    if roots.is_empty() {
+        out += "# reuse_roots: [app/helpers, src/composables]\n";
+    } else {
+        let items: Vec<String> = roots
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<Result<_, _>>()?;
+        out += &format!("reuse_roots: [{}]\n", items.join(", "));
+    }
+    out += "# File mẫu chuẩn theo vai trò: aiguard_context đưa cho AI khi tạo file cùng vai trò.\n# golden_examples:\n#   controller: app/controllers/users_controller.rb\n#   component: src/components/UserCard.vue\n";
+    Ok(out)
+}
+
 fn yaml_versions(v: &BTreeMap<String, String>) -> String {
     let items: Vec<String> = v.iter().map(|(k, v)| format!("{k}: \"{v}\"")).collect();
     format!("{{{}}}", items.join(", "))
@@ -596,7 +615,13 @@ pub fn init(
         let mut root_part = (Vec::new(), BTreeMap::new());
         let mut sub = String::new();
         let mut linters = String::new();
-        for ws in detect_workspaces(root)? {
+        let detected = detect_workspaces(root)?;
+        let ws_paths: Vec<String> = detected.iter().map(|w| w.path.clone()).collect();
+        let roots = crate::reuse::suggest_roots(
+            &Engine::load_with(root, Config::default())?.all_files()?,
+            &ws_paths,
+        );
+        for ws in detected {
             let modules = choose_modules(&ws, opts, ask)?;
             let (versions, missing) = detect_versions(&root.join(&ws.path), &modules)?;
             let label = if ws.path.is_empty() {
@@ -647,12 +672,22 @@ pub fn init(
                 "\n# Thư mục con có ngôn ngữ / version riêng (init tự tìm theo Gemfile.lock, package.json...)\nworkspaces:\n{sub}"
             )
         };
+        let reuse = reuse_yaml(&roots)?;
+        if roots.is_empty() {
+            log.push("reuse_roots: không thấy thư mục dùng chung quen thuộc; tự khai báo nếu có (aiguard_find_reuse ưu tiên code ở đó)".into());
+        } else {
+            log.push(format!(
+                "reuse_roots: [{}] (thư mục dùng chung tìm thấy, aiguard_find_reuse / aiguard_context xếp code ở đây lên trước; sửa trong {CONFIG_FILE})",
+                roots.join(", ")
+            ));
+        }
         let available = lang::ids();
         let config = CONFIG_TEMPLATE
             .replace("{available}", &available.join(", "))
             .replace("{languages}", &root_part.0.join(", "))
             .replace("{versions}", &format!(" {}", yaml_versions(&root_part.1)))
             .replace("{workspaces}", &workspaces)
+            .replace("{reuse}", &reuse)
             .replace(
                 "{linters}",
                 &if linters.is_empty() {
@@ -882,6 +917,8 @@ mod tests {
             r#"{"engines": {"node": ">=20"}, "dependencies": {"vue": "^3.4.0"}}"#,
         );
         w("frontend/src/a.ts", "x\n");
+        w("frontend/src/composables/useA.ts", "x\n");
+        w("api/app/services/s.rb", "x\n");
         w("frontend/node_modules/x/package.json", "{}");
         w("frontend/node_modules/x/i.js", "x\n");
         w("docs/package.json", "{}"); // không có file nguồn: không thành workspace
@@ -914,7 +951,13 @@ mod tests {
             cfg.contains("versions: {node: \"20\", vue: \"3.4.0\"}"),
             "{cfg}"
         );
+        // Thư mục dùng chung có thật của từng workspace; cấu hình nạp lại và kiểm tồn tại được.
+        assert!(
+            cfg.contains("reuse_roots: [\"api/app/services\", \"frontend/src/composables\"]"),
+            "{cfg}"
+        );
         let e = crate::engine::Engine::load(d.path()).unwrap();
+        crate::reuse::ReuseConfig::load(&e).unwrap();
         let ids = |rel: &str, t: &str| -> Vec<String> {
             e.scan_text(rel, t, crate::rule::Stage::Ci)
                 .into_iter()

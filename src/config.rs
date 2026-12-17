@@ -54,6 +54,13 @@ pub struct Config {
     pub read_outline_lines: usize,
     /// Linter thật của dự án chạy trên file đã đổi (chỉ giữ lỗi ở dòng mới), để khớp CI.
     pub linters: Vec<LinterConfig>,
+    /// Thư mục (hoặc glob) chứa code dùng chung nên tái sử dụng (helper, service, component,
+    /// composable...), tương đối từ gốc repo: `aiguard_find_reuse` / `aiguard_context` xếp symbol ở
+    /// đây lên trước. Đường dẫn phải tồn tại.
+    pub reuse_roots: Vec<String>,
+    /// File mẫu chuẩn theo vai trò (`controller: app/controllers/users_controller.rb`):
+    /// `aiguard_context` đưa cho AI khi tạo file cùng vai trò. File phải tồn tại.
+    pub golden_examples: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +111,13 @@ pub struct WorkspaceConfig {
     /// Ghép đè lên `versions` ở gốc.
     #[serde(default)]
     pub versions: BTreeMap<String, String>,
+    /// Như `reuse_roots` ở gốc nhưng tương đối từ thư mục workspace; cộng thêm vào danh sách gốc.
+    #[serde(default)]
+    pub reuse_roots: Vec<String>,
+    /// Như `golden_examples` ở gốc, đường dẫn tương đối từ thư mục workspace; áp cho file trong
+    /// workspace này (đè vai trò trùng tên của gốc).
+    #[serde(default)]
+    pub golden_examples: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +172,8 @@ impl Default for Config {
                 "**/.git/config",
                 // File trạng thái của aiguard trong thư mục git (câu hỏi review đã hỏi, cache linter).
                 "**/.git/aiguard-*",
+                // Worktree: file trạng thái nằm trong `.git/worktrees/<tên>/` của repo chính.
+                "**/.git/worktrees/*/aiguard-*",
                 "**/.githooks/**",
                 "**/.husky/**",
                 "**/.claude/hooks/**",
@@ -202,6 +218,8 @@ impl Default for Config {
             review_on_stop: true,
             read_outline_lines: 400,
             linters: Vec::new(),
+            reuse_roots: Vec::new(),
+            golden_examples: BTreeMap::new(),
         }
     }
 }
