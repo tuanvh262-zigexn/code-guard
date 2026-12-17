@@ -27,7 +27,7 @@ pub enum Event {
 /// (`instructions`). Claude Code cắt hướng dẫn MCP ở 4.096 ký tự: giữ ngắn.
 pub const GUIDANCE: &str = "aiguard đang bật trên máy này (lớp chắn cho code AI viết). BẮT BUỘC:
 1. Trước khi tạo / sửa một file code: gọi MCP `aiguard_rules` với `path` của file đó, viết theo các luật trả về.
-2. Tìm hiểu code: dùng `aiguard_outline` (mục lục file / thư mục kèm số dòng) và `aiguard_search` trước, rồi đọc đúng đoạn cần bằng `aiguard_read_symbol` hoặc Read có `offset` / `limit`. Không Read nguyên một file code lớn (hook sẽ chặn).
+2. Tìm hiểu code: dùng `aiguard_outline` (mục lục file / thư mục kèm số dòng) và `aiguard_search` trước, rồi đọc đúng đoạn cần bằng `aiguard_read_symbol` hoặc Read có `offset` / `limit`. Không Read nguyên một file code lớn (hook sẽ chặn). Trước khi đổi tên, đổi chữ ký / tham số, xoá hay đổi hành vi một hàm / class / hằng: gọi `aiguard_references` với tên đó (chỗ dùng theo AST, không tính comment / chuỗi) và sửa đủ mọi chỗ gọi.
 3. Trước khi báo xong: gọi `aiguard_check_changes` và `aiguard_review`; sửa hết lỗi, trả lời từng câu review bằng cách đọc code thật.
 4. Bị aiguard chặn thì sửa code theo gợi ý. Không thêm `aiguard-allow`, không sửa `.aiguard.yml` / hook / cấu hình Claude Code để né.
 Claude chạy ở thư mục cha của nhiều repo: truyền `repo` (một đường dẫn trong repo) cho `aiguard_check_changes` / `aiguard_review`.";

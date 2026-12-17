@@ -522,3 +522,41 @@ fn setup_refresh_chi_lam_moi_phan_da_cai() {
     );
     assert_eq!(s["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
 }
+
+#[cfg(feature = "ruby")]
+#[test]
+fn refs_tim_cho_dung_theo_ast_tu_thu_muc_con() {
+    let d = repo();
+    write(
+        d.path(),
+        "app/models/user.rb",
+        "class User\n  def full_name\n  end\nend\n",
+    );
+    write(
+        d.path(),
+        "app/views/show.rb",
+        "# full_name\nuser.full_name\nputs 'full_name'\n",
+    );
+    let o = aiguard(&d.path().join("app/views"), &["refs", "full_name"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let out = text(&o);
+    assert!(
+        out.contains("app/models/user.rb:2: [def] def full_name")
+            && out.contains("app/views/show.rb:2: user.full_name")
+            && !out.contains("show.rb:1")
+            && !out.contains("show.rb:3"),
+        "{out}"
+    );
+    // `--path` tính từ thư mục hiện tại.
+    let o = aiguard(
+        &d.path().join("app/views"),
+        &["refs", "full_name", "--path", "."],
+    );
+    let out = text(&o);
+    assert!(
+        out.contains("show.rb:2") && !out.contains("user.rb"),
+        "{out}"
+    );
+    let o = aiguard(d.path(), &["refs", "full_name", "--limit", "0"]);
+    assert!(!o.status.success());
+}

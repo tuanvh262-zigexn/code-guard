@@ -2,13 +2,14 @@
 //!
 //! Hai nhóm tool:
 //! - Guard: luật áp cho file, kiểm vi phạm mới, thêm luật từ lỗi review.
-//! - Đọc tiết kiệm token: outline file, đọc đúng một hàm / class, tìm chỗ dùng có giới hạn,
-//!   để AI không phải đọc cả file lớn chỉ để tìm một đoạn.
+//! - Đọc tiết kiệm token: outline file, đọc đúng một hàm / class (AST tree-sitter nếu ngôn ngữ có
+//!   grammar), chỗ dùng một tên theo AST, tìm chuỗi có giới hạn, để AI không phải đọc cả file lớn
+//!   chỉ để tìm một đoạn.
 
 use crate::engine::{Engine, Source, decode};
 use crate::finding::Severity;
 use crate::rule::Stage;
-use crate::{git, lang, promote, report};
+use crate::{ast, git, lang, promote, report};
 use anyhow::{Context, Result, bail};
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
@@ -78,6 +79,16 @@ fn tools() -> Value {
             }}
         },
         {
+            "name": "aiguard_references",
+            "description": "Mọi chỗ dùng một tên (class, hàm, method, hằng, biến) trong repo theo AST: chỉ tính định danh trong code, không tính comment / chuỗi; chỗ định nghĩa xếp trước, đánh dấu [def]. Gọi TRƯỚC khi đổi tên, đổi chữ ký / tham số, xoá hay đổi hành vi một hàm để sửa đủ mọi chỗ gọi.",
+            "inputSchema": {"type": "object", "required": ["symbol"], "properties": {
+                "symbol": {"type": "string", "description": "Tên cần tìm, ví dụ `find_user`, `UserService`, `User.find` (lấy đoạn cuối), `$total`."},
+                "path": {"type": "string", "description": "Chỉ tìm trong thư mục / file này."},
+                "limit": {"type": "integer", "description": "Số dòng kết quả tối đa (mặc định 60, tối đa 400)."},
+                "repo": {"type": "string", "description": "Một đường dẫn nằm trong repo cần kiểm (tuyệt đối, hoặc tương đối từ thư mục Claude chạy). Bỏ trống: repo nơi Claude chạy."}
+            }}
+        },
+        {
             "name": "aiguard_promote_rule",
             "description": "Biến lỗi bắt được khi review thành luật MỚI trong promoted.yml (không sửa được luật đã có). Bắt buộc có ví dụ bad; trả về số chỗ đang khớp trong repo để soát bắt nhầm. Chỉ dùng khi người dùng yêu cầu; nên chạy dry_run trước.",
             "inputSchema": {"type": "object", "required": ["id", "pattern", "message", "bad_examples"], "properties": {
@@ -114,6 +125,18 @@ fn required(a: &Value, key: &str) -> Result<String> {
     str_arg(a, key)?
         .filter(|s| !s.is_empty())
         .with_context(|| format!("thiếu `{key}`"))
+}
+
+/// `limit` của tool đọc: 1..MAX_LINES, bỏ trống thì `default`.
+fn limit_arg(a: &Value, default: usize) -> Result<usize> {
+    match a.get("limit") {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => Ok(v
+            .as_u64()
+            .filter(|n| (1..=MAX_LINES as u64).contains(n))
+            .with_context(|| format!("`limit` phải là số 1..{MAX_LINES}"))?
+            as usize),
+    }
 }
 
 /// Dấu thời gian của cấu hình + từng file luật dự án.
@@ -264,14 +287,7 @@ impl Server {
                     Some(_) => Some(rel_of("path")?),
                     None => None,
                 };
-                let limit = match a.get("limit") {
-                    None | Some(Value::Null) => 50,
-                    Some(v) => v
-                        .as_u64()
-                        .filter(|n| (1..=MAX_LINES as u64).contains(n))
-                        .with_context(|| format!("`limit` phải là số 1..{MAX_LINES}"))?
-                        as usize,
-                };
+                let limit = limit_arg(a, 50)?;
                 let is_regex = match a.get("regex") {
                     None | Some(Value::Null) => false,
                     Some(v) => v.as_bool().context("`regex` phải là true/false")?,
@@ -282,6 +298,18 @@ impl Server {
                     is_regex,
                     scope.as_deref(),
                     limit,
+                )
+            }
+            "aiguard_references" => {
+                let scope = match str_arg(a, "path")? {
+                    Some(_) => Some(rel_of("path")?),
+                    None => None,
+                };
+                references_text(
+                    engine,
+                    &required(a, "symbol")?,
+                    scope.as_deref(),
+                    limit_arg(a, 60)?,
                 )
             }
             "aiguard_promote_rule" => {
@@ -380,21 +408,59 @@ fn source_text(engine: &Engine, rel: &str) -> Result<String> {
     }
 }
 
-/// Các dòng khai báo của một file: (số dòng, tên, nội dung dòng).
-fn symbols(rel: &str, text: &str) -> Result<Vec<(usize, String, String)>> {
+/// Một khai báo cho outline / read_symbol: dòng của tên, khoảng dòng của khối (tính từ 1).
+struct Decl {
+    line: usize,
+    signature: String,
+    start: usize,
+    end: usize,
+    /// Khớp tên người dùng đưa vào `read_symbol`.
+    matches: Box<dyn Fn(&str) -> bool>,
+}
+
+/// Khai báo của một file. Ngôn ngữ có grammar tree-sitter thì dùng AST (kết quả của tree-sitter là
+/// cuối cùng, không đổi sang regex khi file có lỗi cú pháp: tree-sitter vẫn trả cây cho phần đúng).
+/// Ngôn ngữ chưa có grammar (C#, Java, shell...) thì dùng regex dòng khai báo của bảng ngôn ngữ và
+/// đoán cuối khối theo thụt lề.
+fn declarations(rel: &str, text: &str) -> Result<Vec<Decl>> {
+    if let Some(found) = ast::symbols(rel, text) {
+        return Ok(found
+            .with_context(|| format!("parse `{rel}`"))?
+            .into_iter()
+            .map(|s| Decl {
+                line: s.line,
+                signature: s.signature.clone(),
+                start: s.start_line,
+                end: s.end_line,
+                matches: Box::new(move |q| s.matches(q)),
+            })
+            .collect());
+    }
     let language =
         lang::detect(rel).with_context(|| format!("không nhận diện được ngôn ngữ của `{rel}`"))?;
     let re = language
         .symbol_re()
         .with_context(|| format!("ngôn ngữ `{}` chưa hỗ trợ outline", language.id))?;
-    Ok(text
-        .lines()
+    let lines: Vec<&str> = text.lines().collect();
+    Ok(lines
+        .iter()
         .enumerate()
         .filter_map(|(i, l)| {
-            re.captures(l)
-                .map(|c| (i + 1, c["name"].to_string(), l.trim_end().to_string()))
+            let name = re.captures(l)?["name"].to_string();
+            Some(Decl {
+                line: i + 1,
+                signature: l.trim_end().to_string(),
+                start: i + 1,
+                end: block_end(&lines, i) + 1,
+                matches: Box::new(move |q| name == q || name.rsplit([':', '.']).next() == Some(q)),
+            })
         })
         .collect())
+}
+
+/// File có outline: có grammar AST hoặc có regex dòng khai báo.
+fn has_outline(rel: &str) -> bool {
+    ast::has_grammar(rel) || lang::detect(rel).is_some_and(|l| l.symbol_re().is_some())
 }
 
 fn outline(engine: &Engine, rel: &str) -> Result<String> {
@@ -405,7 +471,7 @@ fn outline(engine: &Engine, rel: &str) -> Result<String> {
             .all_files()?
             .into_iter()
             .filter(|f| rel.is_empty() || f.starts_with(&prefix))
-            .filter(|f| lang::detect(f).is_some_and(|l| l.symbol_re().is_some()))
+            .filter(|f| has_outline(f))
             .collect()
     } else {
         vec![rel.to_string()]
@@ -422,12 +488,17 @@ fn outline(engine: &Engine, rel: &str) -> Result<String> {
             }
             _ => source_text(engine, f)?,
         };
-        let syms = symbols(f, &text)?;
+        let decls = declarations(f, &text)?;
         if files.len() > 1 {
             out.push(format!("## {f}"));
         }
-        for (n, _, line) in syms {
-            out.push(format!("{n}: {line}"));
+        let mut last = 0;
+        for d in decls {
+            // Hai khai báo trên cùng một dòng (`impl X { fn a() {} }`) chỉ in dòng đó một lần.
+            if d.line != last {
+                out.push(format!("{}: {}", d.line, d.signature));
+                last = d.line;
+            }
         }
         if out.len() >= MAX_LINES {
             out.truncate(MAX_LINES);
@@ -451,8 +522,8 @@ fn outline(engine: &Engine, rel: &str) -> Result<String> {
     })
 }
 
-/// Dòng cuối của khối bắt đầu ở `start`: dòng không rỗng đầu tiên thụt lề bằng hoặc ít hơn,
-/// tính cả dòng đóng (`end`, `}`) nếu có.
+/// Dòng cuối của khối bắt đầu ở `start` (chỉ cho ngôn ngữ chưa có grammar): dòng không rỗng đầu
+/// tiên thụt lề bằng hoặc ít hơn, tính cả dòng đóng (`end`, `}`) nếu có.
 fn block_end(lines: &[&str], start: usize) -> usize {
     let indent = |l: &str| l.len() - l.trim_start().len();
     let base = indent(lines[start]);
@@ -508,23 +579,92 @@ fn block_end(lines: &[&str], start: usize) -> usize {
 fn read_symbol(engine: &Engine, rel: &str, name: &str) -> Result<String> {
     let text = source_text(engine, rel)?;
     let lines: Vec<&str> = text.lines().collect();
-    let found: Vec<usize> = symbols(rel, &text)?
+    let found: Vec<Decl> = declarations(rel, &text)?
         .into_iter()
-        .filter(|(_, n, _)| n == name || n.rsplit([':', '.']).next() == Some(name))
-        .map(|(line, _, _)| line - 1)
+        .filter(|d| (d.matches)(name))
         .collect();
     if found.is_empty() {
         bail!("không thấy `{name}` trong `{rel}`; gọi aiguard_outline để xem tên đúng");
     }
     let mut out = Vec::new();
-    for start in found.into_iter().take(5) {
-        let end = block_end(&lines, start).min(start + MAX_LINES - 1);
+    for d in found.into_iter().take(5) {
+        let start = d.start - 1;
+        let end = (d.end - 1).min(start + MAX_LINES - 1);
         out.push(format!("## {rel}:{}-{}", start + 1, end + 1));
         for (i, l) in lines.iter().enumerate().take(end + 1).skip(start) {
             out.push(format!("{}| {l}", i + 1));
         }
     }
     Ok(out.join("\n"))
+}
+
+/// Chỗ dùng một tên trong repo (AST: không tính comment / chuỗi), chỗ định nghĩa xếp trước.
+pub fn references_text(
+    engine: &Engine,
+    symbol: &str,
+    scope: Option<&str>,
+    limit: usize,
+) -> Result<String> {
+    let name = ast::ident_of(symbol)?;
+    let grammars = ast::grammar_ids();
+    if grammars.is_empty() {
+        bail!(
+            "bản build này không có grammar AST nào (build không bật module ngôn ngữ): dùng aiguard_search"
+        );
+    }
+    let files = in_scope(engine.all_files()?, scope);
+    let refs = ast::references(
+        &engine.root,
+        &files,
+        name,
+        &ast::RefOptions {
+            max_file_bytes: engine.cfg.max_file_bytes,
+            limit,
+        },
+    )?;
+    let mut out = Vec::new();
+    if refs.total == 0 {
+        out.push(format!(
+            "Không thấy `{name}` trong {} file có grammar ({}); comment và chuỗi không tính. Tìm theo chữ: aiguard_search.",
+            refs.scanned,
+            grammars.join(", ")
+        ));
+    } else {
+        out.push(format!(
+            "`{name}`: {} dòng trong {} file ({} chỗ định nghĩa, đánh dấu [def]). Comment và chuỗi không tính.",
+            refs.total, refs.files, refs.definitions
+        ));
+        for h in &refs.hits {
+            let mark = if h.definition { "[def] " } else { "" };
+            out.push(format!("{}:{}: {mark}{}", h.file, h.line, h.text));
+        }
+        if refs.total > refs.hits.len() {
+            out.push(format!(
+                "... còn {} dòng khác (đang giới hạn {limit}); thu hẹp `path`.",
+                refs.total - refs.hits.len()
+            ));
+        }
+    }
+    if !refs.too_large.is_empty() {
+        out.push(format!(
+            "(bỏ qua {} file lớn hơn max_file_bytes: {})",
+            refs.too_large.len(),
+            refs.too_large.join(", ")
+        ));
+    }
+    Ok(out.join("\n"))
+}
+
+/// Lọc file theo phạm vi (file hoặc thư mục, tương đối từ gốc repo); rỗng / `None` = cả repo.
+fn in_scope(files: Vec<String>, scope: Option<&str>) -> Vec<String> {
+    let Some(s) = scope.filter(|s| !s.is_empty()) else {
+        return files;
+    };
+    let prefix = format!("{}/", s.trim_end_matches('/'));
+    files
+        .into_iter()
+        .filter(|f| f == s || f.starts_with(&prefix))
+        .collect()
 }
 
 fn search(
@@ -539,18 +679,9 @@ fn search(
     } else {
         RegexBuilder::new(&regex::escape(query)).build()?
     };
-    // Phạm vi rỗng (`.` / gốc repo) = cả repo.
-    let scope = scope.filter(|s| !s.is_empty());
-    let prefix = scope.map(|s| format!("{}/", s.trim_end_matches('/')));
     let mut out = Vec::new();
     let mut more = false;
-    'files: for f in engine.all_files()? {
-        if let (Some(s), Some(p)) = (scope, &prefix)
-            && f != s
-            && !f.starts_with(p.as_str())
-        {
-            continue;
-        }
+    'files: for f in in_scope(engine.all_files()?, scope) {
         let path = engine.root.join(&f);
         let meta = std::fs::metadata(&path).with_context(|| format!("đọc {}", path.display()))?;
         if meta.len() > engine.cfg.max_file_bytes {
@@ -816,5 +947,91 @@ mod tests {
         );
         assert!(text.contains("còn kết quả khác"), "{text}");
         assert!(call(&mut s, "aiguard_search", json!({"query": "x", "limit": 0})).0);
+    }
+
+    #[cfg(all(feature = "ruby", feature = "javascript"))]
+    #[test]
+    fn references_qua_mcp_dinh_nghia_truoc_va_loc_path() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("app/models")).unwrap();
+        std::fs::create_dir_all(d.path().join("web")).unwrap();
+        std::fs::write(
+            d.path().join("app/models/user.rb"),
+            "class User\n  # find_user trong comment\n  def self.find_user(id)\n    where(id: id).first\n  end\nend\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("app/a_controller.rb"),
+            "class AController\n  def show\n    User.find_user(1)\n    log(\"find_user\")\n  end\nend\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("web/api.js"),
+            "// find_user\nexport const load = () => api.find_user(1);\n",
+        )
+        .unwrap();
+        std::fs::write(d.path().join("notes.md"), "find_user\n").unwrap();
+        std::fs::write(d.path().join(".gitignore"), "tmp/\n").unwrap();
+        std::fs::create_dir_all(d.path().join("tmp")).unwrap();
+        std::fs::write(d.path().join("tmp/x.rb"), "find_user\n").unwrap();
+        let mut s = Server::new(d.path());
+        let (err, text) = call(
+            &mut s,
+            "aiguard_references",
+            json!({"symbol": "User.find_user"}),
+        );
+        assert!(!err, "{text}");
+        assert_eq!(
+            text,
+            "`find_user`: 3 dòng trong 3 file (1 chỗ định nghĩa, đánh dấu [def]). Comment và chuỗi không tính.\n\
+             app/models/user.rb:3: [def] def self.find_user(id)\n\
+             app/a_controller.rb:3: User.find_user(1)\n\
+             web/api.js:2: export const load = () => api.find_user(1);"
+        );
+        let (_, text) = call(
+            &mut s,
+            "aiguard_references",
+            json!({"symbol": "find_user", "path": "app", "limit": 1}),
+        );
+        assert!(
+            text.contains("app/models/user.rb:3: [def]")
+                && !text.contains("web/api.js")
+                && text.contains("còn 1 dòng khác"),
+            "{text}"
+        );
+        let (err, text) = call(&mut s, "aiguard_references", json!({"symbol": "zzz"}));
+        assert!(!err && text.starts_with("Không thấy `zzz`"), "{text}");
+        assert!(call(&mut s, "aiguard_references", json!({"symbol": "a b"})).0);
+        assert!(
+            call(
+                &mut s,
+                "aiguard_references",
+                json!({"symbol": "x", "limit": 401})
+            )
+            .0
+        );
+        assert!(call(&mut s, "aiguard_references", json!({})).0);
+    }
+
+    /// AST: khối đọc ra đúng kể cả khi thụt lề lệch (regex cũ cắt theo thụt lề).
+    #[cfg(feature = "ruby")]
+    #[test]
+    fn read_symbol_theo_ast_khong_phu_thuoc_thut_le() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("a.rb"),
+            "class A\ndef go\n  if x\n  end\n    y\nend\n\ndef other\nend\nend\n",
+        )
+        .unwrap();
+        let mut s = Server::new(d.path());
+        let (_, text) = call(
+            &mut s,
+            "aiguard_read_symbol",
+            json!({"path": "a.rb", "name": "A.go"}),
+        );
+        assert_eq!(
+            text,
+            "## a.rb:2-6\n2| def go\n3|   if x\n4|   end\n5|     y\n6| end"
+        );
     }
 }
