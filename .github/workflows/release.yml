@@ -16,13 +16,16 @@ jobs:
     strategy:
       matrix:
         include:
-          - target: aarch64-apple-darwin
+          # Hai bản macOS dựng chung một máy (Apple Silicon dựng được cả x86_64, chạy thử qua Rosetta):
+          # chỉ cần xin một máy macOS, máy macOS hay thiếu và job xếp hàng quá lâu bị huỷ.
+          - name: macos
+            targets: aarch64-apple-darwin x86_64-apple-darwin
             os: macos-latest
-          - target: x86_64-apple-darwin
-            os: macos-latest
-          - target: x86_64-unknown-linux-gnu
+          - name: linux-x86_64
+            targets: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
-          - target: aarch64-unknown-linux-gnu
+          - name: linux-aarch64
+            targets: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
     steps:
@@ -32,29 +35,29 @@ jobs:
         run: |
           want="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           [ "$want" = "${{ github.ref_name }}" ] || { echo "tag ${{ github.ref_name }} khác Cargo.toml ($want)"; exit 1; }
-      # Toolchain theo rust-toolchain.toml; thêm target cần build.
-      - run: rustup target add ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }}
-      # Chạy thử đúng binary sẽ phát hành (x86_64 trên máy Apple Silicon chạy qua Rosetta).
-      - name: Chạy thử binary
+      - name: Dựng, chạy thử, đóng gói
         shell: bash
         run: |
-          bin=target/${{ matrix.target }}/release/codeguard
-          if [ "${{ matrix.target }}" = x86_64-apple-darwin ]; then run="arch -x86_64 $bin"; else run=$bin; fi
-          $run --version
-          $run rules --test
-      - name: Đóng gói
-        shell: bash
-        run: |
-          # Tên không kèm tag: link releases/latest/download/codeguard-<target>.tar.gz luôn trỏ bản mới nhất.
-          name=codeguard-${{ matrix.target }}
-          mkdir "$name"
-          cp target/${{ matrix.target }}/release/codeguard README.md LICENSE "$name"/
-          tar czf "$name.tar.gz" "$name"
-          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          set -euo pipefail
+          for target in ${{ matrix.targets }}; do
+            # Toolchain theo rust-toolchain.toml; thêm target cần build.
+            rustup target add "$target"
+            cargo build --release --locked --target "$target"
+            # Chạy thử đúng binary sẽ phát hành (x86_64 trên máy Apple Silicon chạy qua Rosetta).
+            bin="target/$target/release/codeguard"
+            if [ "$target" = x86_64-apple-darwin ]; then run="arch -x86_64 $bin"; else run=$bin; fi
+            $run --version
+            $run rules --test
+            # Tên không kèm tag: link releases/latest/download/codeguard-<target>.tar.gz luôn trỏ bản mới nhất.
+            name="codeguard-$target"
+            mkdir "$name"
+            cp "$bin" README.md LICENSE "$name"/
+            tar czf "$name.tar.gz" "$name"
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: ${{ matrix.name }}
           path: codeguard-*.tar.gz*
 
   # Chỉ phát hành khi mọi target build xong, tránh release thiếu file.
