@@ -872,6 +872,27 @@ mod tests {
         assert_eq!(ids, ["universal.secret.aws-access-key"]);
     }
 
+    /// Token SendGrid: ví dụ dựng lúc chạy (viết thẳng trong rules/*.yml thì push protection của
+    /// GitHub coi là key thật và chặn push).
+    #[test]
+    fn bat_token_sendgrid() {
+        let (_d, e) = engine();
+        let token = format!("SG.{}.{}", "a1".repeat(11), "b2c".repeat(14) + "d");
+        let ids: Vec<String> = e
+            .scan_text(
+                "app/mailer.rb",
+                &format!("KEY = \"{token}\"\n"),
+                Stage::Session,
+            )
+            .into_iter()
+            .map(|f| f.rule_id)
+            .collect();
+        assert!(
+            ids.iter().any(|i| i == "universal.secret.saas-token"),
+            "{ids:?}"
+        );
+    }
+
     #[test]
     fn delta_chi_lay_vi_pham_moi() {
         let (_d, e) = engine();
