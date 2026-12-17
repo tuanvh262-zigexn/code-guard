@@ -46,9 +46,44 @@ fn detect_versions(root: &Path) -> Result<Vec<(&'static str, String)>> {
             None => capture(root, "Gemfile", r#"(?m)^\s*ruby\s+["']([0-9.]+)"#)?,
         },
     };
-    let rails = capture(root, "Gemfile.lock", r"(?m)^    rails \(([0-9.]+)\)")?;
-    Ok([("ruby", ruby), ("rails", rails)]
+    let gem = |name: &str| capture(root, "Gemfile.lock", &format!(r"(?m)^    {name} \(([0-9.]+)\)"));
+    let rails = gem("rails")?;
+    // Có linter trong bundle: luật cùng loại bật ở mức chặn (CI của dự án fail với mọi offense).
+    let rubocop = gem("rubocop")?;
+    let ccru = gem("ccru")?;
+    Ok([
+        ("ruby", ruby),
+        ("rails", rails),
+        ("rubocop", rubocop),
+        ("ccru", ccru),
+    ]
         .into_iter()
         .filter_map(|(k, v)| v.map(|v| (k, v)))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doc_version_ruby_rails_va_linter() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(".ruby-version"), "2.1.5\n").unwrap();
+        std::fs::write(
+            d.path().join("Gemfile.lock"),
+            "GEM\n  specs:\n    ccru (0.1.7)\n      rubocop (>= 0.5, < 2.0)\n    rails (3.2.22)\n    rubocop (0.35.1)\n",
+        )
+        .unwrap();
+        let v = detect_versions(d.path()).unwrap();
+        assert_eq!(
+            v,
+            vec![
+                ("ruby", "2.1.5".to_string()),
+                ("rails", "3.2.22".to_string()),
+                ("rubocop", "0.35.1".to_string()),
+                ("ccru", "0.1.7".to_string()),
+            ]
+        );
+    }
 }

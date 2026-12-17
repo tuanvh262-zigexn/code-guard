@@ -251,3 +251,343 @@ rules:
     examples:
       bad: ['  before_filter :authenticate']
       good: ['  before_action :authenticate']
+
+  # --- RuboCop: cop bật mặc định, nhận ra được trên một dòng ------------------------
+  # Có rubocop trong Gemfile.lock (CI của dự án chạy nó) thì cop bật mặc định ở cả bản cũ (0.35) lẫn
+  # bản mới là error; cop của rubocop-rails / cop mới hơn 0.35 là warning. Cấu hình riêng của dự án
+  # (.rubocop.yml: độ dài dòng, kiểu ngoặc...) không mã hoá ở đây: cơ chế `linters` chạy rubocop thật.
+  - id: ruby.rubocop.and-or
+    category: convention
+    languages: [ruby]
+    requires: {rubocop: ">=0"}
+    pattern: '^\s*(if|unless|while|until|elsif)\b.*\s(and|or)\s|\s(if|unless|while|until)\s.*\s(and|or)\s'
+    message: '`and` / `or` trong điều kiện (Style/AndOr): độ ưu tiên thấp hơn `=` và `&&`, dễ sai logic.'
+    fix: Dùng `&&` / `||`.
+    examples:
+      bad: ['if user and user.admin?', 'return if a or b']
+      good: ['if user && user.admin?', 'name = "foo and bar"']
+
+  - id: ruby.rubocop.literal-as-condition
+    category: reliability
+    languages: [ruby]
+    requires: {rubocop: ">=0"}
+    pattern: '^\s*(if|unless|elsif)\s+(true|false|nil|[0-9]+|"[^"]*"|''[^'']*''|:[a-z_]\w*)\s*(then\b.*)?$'
+    message: 'Điều kiện là hằng (Lint/LiteralAsCondition / LiteralInCondition): nhánh luôn chạy hoặc không bao giờ chạy.'
+    fix: Bỏ nhánh chết, hoặc dùng biến / cờ cấu hình thật.
+    examples:
+      bad: ['if true', '  unless false', 'elsif 1']
+      good: ['if enabled', 'if true_value?']
+
+  - id: ruby.rubocop.assignment-in-condition
+    category: reliability
+    languages: [ruby]
+    requires: {rubocop: ">=0"}
+    pattern: '^\s*(if|unless|while|until|elsif)\s+[a-z_@][\w@]*\s*=[^=~>]'
+    message: 'Gán trong điều kiện không có ngoặc (Lint/AssignmentInCondition): dễ là gõ nhầm `==`.'
+    fix: So sánh thì dùng `==`; cố ý gán thì bọc ngoặc `if (user = find_user)` hoặc tách dòng.
+    examples:
+      bad: ['if user = User.find_by(id: id)', 'while line = io.gets']
+      good: ['if user == other', 'if (user = User.find_by(id: id))', 'if x =~ /a/']
+
+  - id: ruby.rubocop.hash-rocket
+    category: convention
+    languages: [ruby, erb]
+    requires: {rubocop: ">=0", ruby: ">=1.9"}
+    pattern: '(^|[\s,({\[])\:[a-z_][A-Za-z0-9_]*\s*=>'
+    not_pattern: '(^|[\s,({\[])(["''][^"'']*["'']|[0-9]+|[A-Z][A-Za-z0-9_:]*|[a-z_@][A-Za-z0-9_.@]*)\s*=>'
+    message: 'Hash `:key => v` (Style/HashSyntax, kiểu ruby19 mặc định): CI RuboCop báo lỗi khi mọi key là symbol.'
+    fix: 'Viết `key: v`.'
+    examples:
+      bad: ['link_to "x", path, :class => "btn"', 'h = {:a => 1, :b => 2}']
+      good: ['link_to "x", path, class: "btn"', 'h = {"a" => 1, :b => 2}', 'rescue Foo => e']
+
+  - id: ruby.rubocop.marshal-load
+    severity: warning
+    category: security
+    languages: [ruby]
+    pattern: '\bMarshal\.(load|restore)\s*\('
+    not_pattern: 'Marshal\.(load|restore)\(\s*Marshal\.dump'
+    message: Marshal.load dữ liệu không tin cậy chạy được code tuỳ ý (Security/MarshalLoad).
+    fix: Dùng JSON; chỉ Marshal.load dữ liệu do chính hệ thống ghi và không ai khác sửa được.
+    examples:
+      bad: ['obj = Marshal.load(cookies[:cart])']
+      good: ['copy = Marshal.load(Marshal.dump(obj))', 'obj = JSON.parse(body)']
+
+  - id: ruby.rubocop.yaml-load
+    severity: warning
+    category: security
+    languages: [ruby]
+    requires: {ruby: "<3.1"}
+    pattern: '\b(YAML|Psych)\.load\s*\('
+    message: YAML.load trước Ruby 3.1 (Psych < 4) dựng được object tuỳ ý (Security/YAMLLoad).
+    fix: Dùng YAML.safe_load (khai báo permitted_classes nếu cần).
+    examples:
+      bad: ['config = YAML.load(params[:yml])']
+      good: ['config = YAML.safe_load(text)', 'YAML.load_file(path)']
+
+  - id: ruby.rubocop.json-load
+    severity: warning
+    category: security
+    languages: [ruby]
+    pattern: '\bJSON\.(load|restore)\s*\('
+    message: JSON.load có thể dựng object (create_additions) (Security/JSONLoad).
+    fix: Dùng JSON.parse.
+    examples:
+      bad: ['data = JSON.load(body)']
+      good: ['data = JSON.parse(body)']
+
+  - id: ruby.rubocop.kernel-open
+    severity: warning
+    category: security
+    languages: [ruby]
+    pattern: '(^|[^.\w:])open\s*\(\s*[^"''\s)]|\bURI\.open\s*\('
+    message: 'Kernel#open / URI.open với giá trị động (Security/Open): chuỗi bắt đầu bằng `|` chạy lệnh shell; URL thì gọi mạng không timeout.'
+    fix: File.open cho file, Net::HTTP / thư viện HTTP có timeout cho URL.
+    examples:
+      bad: ['body = open(url).read', 'URI.open(params[:u])']
+      good: ['File.open(path)', 'open("config/a.yml")', 'reopen(x)']
+
+  - id: ruby.rubocop.uri-escape
+    severity: warning
+    category: compat
+    languages: [ruby]
+    pattern: '\bURI\.(escape|encode|unescape|decode)\s*\('
+    not_pattern: '\bURI\.(en|de)code_www_form'
+    message: URI.escape / URI.unescape đã lỗi thời và bị xoá ở Ruby 3.0 (Lint/UriEscapeUnescape).
+    fix: Dùng ERB::Util.url_encode, CGI.escape hoặc URI.encode_www_form_component.
+    examples:
+      bad: ['URI.escape(url)', 'URI.unescape(s)']
+      good: ['CGI.escape(q)', 'URI.encode_www_form_component(q)']
+
+  - id: ruby.rails.output
+    severity: warning
+    category: debug
+    languages: [ruby]
+    paths: ['app/**', 'config/**', 'db/**', 'lib/**/*.rb']
+    pattern: '^\s*(puts|print|pp|p)(\s+[^=\s]|\()'
+    message: 'puts / p / print trong code ứng dụng (Rails/Output): ra stdout, không vào log.'
+    fix: Dùng Rails.logger.
+    examples:
+      bad: ['  puts user.inspect', 'p params', 'pp(result)']
+      good: ['Rails.logger.info(user.id)', 'p = 1', 'print_label(x)']
+
+  - id: ruby.rails.exit
+    severity: warning
+    category: reliability
+    languages: [ruby]
+    paths: ['app/**', 'config/**', 'lib/**/*.rb']
+    pattern: '^\s*(exit!?|abort)\b(\s*$|\s*\(|\s+[0-9"''])'
+    message: exit / abort trong code ứng dụng (Rails/Exit) giết cả worker.
+    fix: Raise lỗi rõ ràng để caller / job xử lý.
+    examples:
+      bad: ['  exit', 'exit 1', 'abort("x")']
+      good: ['raise ImportError, "x"', 'exit_code = 1']
+
+  - id: ruby.rails.find-each
+    severity: warning
+    category: performance
+    languages: [ruby]
+    files: source
+    pattern: '\b[A-Z][A-Za-z0-9_:]*(\.(all|where\([^)]*\)|includes\([^)]*\)|joins\([^)]*\)|order\([^)]*\)))+\.each\b'
+    message: Duyệt cả bảng bằng `.each` nạp hết bản ghi vào bộ nhớ (Rails/FindEach).
+    fix: Dùng find_each / in_batches (lưu ý find_each bỏ qua order).
+    examples:
+      bad: ['User.all.each do |u|', 'Bukken.where(status: 1).each { |b| b.touch }']
+      good: ['User.find_each do |u|', '@users.each do |u|']
+
+  - id: ruby.rails.time-zone
+    severity: warning
+    category: reliability
+    languages: [ruby, erb]
+    requires: {rails: ">=0"}
+    pattern: '\bTime\.(now|parse|local|mktime|at|strptime)\b'
+    not_pattern: 'in_time_zone|\.utc\b|getlocal|\.localtime|Time\.zone'
+    message: Time.now / Time.parse theo múi giờ máy chủ, không theo config.time_zone (Rails/TimeZone).
+    fix: Dùng Time.current / Time.zone.now / Time.zone.parse.
+    examples:
+      bad: ['t = Time.now', 'Time.parse(s)']
+      good: ['t = Time.current', 'Time.zone.parse(s)', 'Time.now.utc']
+
+  - id: ruby.rails.date-today
+    severity: warning
+    category: reliability
+    languages: [ruby, erb]
+    requires: {rails: ">=0"}
+    pattern: '\bDate\.today\b'
+    message: Date.today theo múi giờ máy chủ (Rails/Date).
+    fix: Dùng Date.current.
+    examples:
+      bad: ['d = Date.today']
+      good: ['d = Date.current']
+
+  # --- Rails: bảo mật (rút từ review PR) ---------------------------------------------
+  - id: ruby.rails.csrf-skip
+    severity: warning
+    category: security
+    languages: [ruby]
+    pattern: '\bskip_(before_action|before_filter|around_action)\s+:verify_authenticity_token\b|\bskip_forgery_protection\b'
+    message: Tắt kiểm CSRF cho controller / action.
+    fix: Chỉ tắt cho API không dùng cookie (xác thực bằng token / chữ ký); ghi rõ thứ thay cho CSRF ở cạnh.
+    examples:
+      bad: ['skip_before_action :verify_authenticity_token, only: :create', 'skip_forgery_protection']
+      good: ['protect_from_forgery with: :exception']
+
+  - id: ruby.rails.csrf-null-session
+    severity: warning
+    category: security
+    languages: [ruby]
+    pattern: '^\s*protect_from_forgery\b'
+    not_pattern: 'with:\s*:exception|:with\s*=>\s*:exception'
+    message: 'protect_from_forgery không có `with: :exception`: token sai chỉ reset session rồi VẪN chạy action (mặc định Rails 3.2 / :null_session).'
+    fix: 'Dùng `protect_from_forgery with: :exception`; action không đọc session thì null_session không bảo vệ gì.'
+    examples:
+      bad: ['  protect_from_forgery', 'protect_from_forgery with: :null_session']
+      good: ['protect_from_forgery with: :exception', 'protect_from_forgery :with => :exception']
+
+  - id: ruby.rails.mass-delete
+    severity: warning
+    category: db
+    languages: [ruby]
+    files: source
+    exclude: ['spec/**', 'test/**', 'db/seeds*']
+    pattern: '\b[A-Z][A-Za-z0-9_:]*\.(delete_all|destroy_all)\s*(\(\s*\))?\s*($|#|;|\b(if|unless)\b)'
+    message: Xoá toàn bộ bảng (delete_all / destroy_all không điều kiện); web đang đọc bảng sẽ thấy rỗng / chậm.
+    fix: Thêm điều kiện, xoá theo lô; muốn thay toàn bộ dữ liệu thì ghi bảng mới rồi đổi tên.
+    examples:
+      bad: ['BukkenCount.delete_all', 'Cache::Entry.destroy_all if reset']
+      good: ['BukkenCount.where(day: d).delete_all', 'user.posts.destroy_all']
+
+  - id: ruby.rails.request-format-nil
+    severity: warning
+    category: reliability
+    languages: [ruby, erb]
+    pattern: '\brequest\.format\.(html|json|xml|js|text)\?'
+    not_pattern: 'request\.format\s*(&\.|\.try)|request\.format\.present\?'
+    message: 'request.format có thể nil (Rails 3.2: Accept / đuôi lạ như /favicon.ico) -> NoMethodError 500 trên mọi request đi qua đây.'
+    fix: 'Dùng `request.format.try(:html?)` (Rails 3.2 không có `&.`), hoặc `request.format.to_s`; kiểm source Rails đúng version.'
+    examples:
+      bad: ['if request.format.html?', 'return unless request.format.json?']
+      good: ['if request.format.try(:html?)']
+
+  # --- ccru (gem CI của dự án): luật regex cho .js / .erb ------------------------------
+  # Có ccru trong Gemfile.lock: CI chạy `bundle exec ccru` và fail với MỌI offense (kể cả mức W) trên
+  # dòng đổi, nên tất cả là error. Port từ ccru 0.1.7 (JavaScriptLinter / ErbLinter). Luật cần ngữ
+  # cảnh nhiều dòng (thiếu chấm phẩy, biến không dùng, biến toàn cục, nhiều dòng trống) không port
+  # được bằng regex một dòng: cơ chế `linters` chạy ccru thật bắt các lỗi đó.
+  - id: ruby.ccru.js-es6
+    category: compat
+    languages: [javascript]
+    paths: ['**/*.js']
+    requires: {ccru: ">=0"}
+    pattern: '=>|\b(const|let)\b|`[^`]*\$\{[^}]*\}[^`]*`|\.\.\.|\bclass\s+\w+|\b(import|export)\b'
+    not_pattern: '^\s*(\*|/\*)|\*/\s*$'
+    message: 'Cú pháp ES6 (arrow, const/let, template literal, spread / rest, class, import/export): ccru của CI không cho (trình duyệt cũ).'
+    fix: 'Dùng ES5: function() {}, var, nối chuỗi bằng +, Array.prototype.concat / apply, function constructor + prototype.'
+    examples:
+      bad: ['var f = (a) => a + 1;', 'const x = 1;', 'var s = `id=${id}`;', 'f(...args);', 'class Foo {', 'import $ from "jquery";']
+      good: ['var f = function (a) { return a + 1; };', 'var s = "id=" + id;', ' * const trong comment khối']
+
+  - id: ruby.ccru.js-destructuring
+    category: compat
+    languages: [javascript]
+    paths: ['**/*.js']
+    requires: {ccru: ">=0"}
+    pattern: '\{[^}]*\s*=\s*[^}]*\}'
+    not_pattern: '^\s*(\*|/\*)|\*/\s*$'
+    message: 'ccru coi `{ ... = ... }` trên cùng dòng là destructuring (ES6), kể cả khối `if (x) { y = 1; }` viết một dòng (destructuring thật `var { a } = o` thì ccru không bắt, luật js-es6 cũng không).'
+    fix: Tách phép gán trong khối ra dòng riêng; không dùng destructuring.
+    examples:
+      bad: ['if (x) { y = 1; }', '$(el).on("click", function () { done = true; });']
+      good: ['var a = obj.a;', 'if (x) {']
+
+  - id: ruby.ccru.js-default-params
+    category: compat
+    languages: [javascript]
+    paths: ['**/*.js']
+    requires: {ccru: ">=0"}
+    pattern: '\bfunction\b[^(]*\([^)]*=[^)]*\)|(^|\{|;)\s*(async\s+)?(get\s+|set\s+)?[A-Za-z_$][A-Za-z0-9_$]*\s*\([^)]*=[^)]*\)\s*\{'
+    not_pattern: '(^|\{|;)\s*(if|for|while|switch|catch)\s*\(|^\s*(\*|/\*)'
+    message: Tham số mặc định (ES6) bị ccru chặn.
+    fix: 'Gán mặc định trong thân hàm: `if (n === undefined) { n = 1; }`.'
+    examples:
+      bad: ['function f(a, n = 1) {', '  render(opts = {}) {']
+      good: ['function f(a, n) {', 'if (a === b) {']
+
+  - id: ruby.ccru.js-quality
+    category: reliability
+    languages: [javascript]
+    paths: ['**/*.js']
+    requires: {ccru: ">=0"}
+    pattern: '\beval\s*\(|\bwith\s*\(|\bdocument\.write\s*\(|\bconsole\.(log|debug|info|warn|error)\s*\(|\.innerHTML\s*='
+    not_pattern: '^\s*(\*|/\*)|\*/\s*$'
+    message: 'eval / with / document.write / console.* / innerHTML: ccru của CI chặn.'
+    fix: Bỏ console; dùng DOM API (textContent, createElement) thay innerHTML / document.write; không dùng eval / with.
+    examples:
+      bad: ['console.log(data);', 'el.innerHTML = html;', 'document.write(tag);', 'eval(code);']
+      good: ['el.textContent = text;']
+
+  - id: ruby.ccru.js-loose-equality
+    category: reliability
+    languages: [javascript]
+    paths: ['**/*.js']
+    requires: {ccru: ">=0"}
+    pattern: '[^=!<>]==[^=]|!=[^=]'
+    not_pattern: '===|!==|[!=]=\s*(null|undefined)|^\s*(\*|/\*)'
+    message: So sánh lỏng `==` / `!=` (ccru chặn, trừ so với null / undefined).
+    fix: Dùng `===` / `!==`.
+    examples:
+      bad: ['if (a == b) {', 'if (x != "1") {']
+      good: ['if (a === b) {', 'if (x == null) {', 'if (y != undefined) {']
+
+  - id: ruby.ccru.js-line-length
+    category: convention
+    languages: [javascript]
+    paths: ['**/*.js']
+    requires: {ccru: ">=0"}
+    pattern: '^.{121,}$'
+    not_pattern: '^\s*(\*|/\*)|\*/\s*$'
+    message: Dòng JS dài hơn 120 ký tự (ccru LineTooLong).
+    fix: Xuống dòng.
+    examples:
+      bad: ['var aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa = 1;']
+      good: ['var a = 1;']
+
+  - id: ruby.ccru.trailing-whitespace
+    category: convention
+    languages: [javascript]
+    paths: ['**/*.js']
+    scope: any
+    requires: {ccru: ">=0"}
+    pattern: ' $'
+    message: Khoảng trắng cuối dòng (ccru TrailingWhitespace).
+    fix: Xoá khoảng trắng cuối dòng.
+    examples:
+      bad: ['var a = 1; ', '// comment ']
+      good: ['var a = 1;']
+
+  - id: ruby.ccru.erb-tags
+    category: convention
+    languages: [erb]
+    paths: ['**/*.erb']
+    scope: any
+    requires: {ccru: ">=0"}
+    pattern: '<%\s+#[^%]*%>|<%[^\s#=][^%]*%>|<%=[^\s][^%]*%>|<%#[^\s][^%]*%>'
+    message: 'Thẻ ERB sai quy ước ccru: `<% # x %>` (phải `<%# x %>`), thiếu cách `<%x %>`, `<%=x %>`, `<%#x %>`.'
+    fix: 'Viết `<% code %>`, `<%= code %>`, `<%# comment %>` (có một dấu cách sau thẻ mở).'
+    examples:
+      bad: ['<% # note %>', '<%if a %>', '<%=name %>', '<%#note %>', '<%- if a %>']
+      good: ['<% if a %>', '<%= name %>', '<%# note %>']
+
+  - id: ruby.ccru.erb-trailing-whitespace
+    severity: warning
+    category: convention
+    languages: [erb]
+    paths: ['**/*.erb']
+    scope: any
+    requires: {ccru: ">=0"}
+    pattern: ' $'
+    message: Khoảng trắng cuối dòng ERB (ccru chỉ chặn ở file ERB mới; file sửa thì chỉ nhắc).
+    fix: Xoá khoảng trắng cuối dòng.
+    examples:
+      bad: ['<div> ']
+      good: ['<div>']
