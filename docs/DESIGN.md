@@ -37,6 +37,8 @@ rules/review.yml      checkpoint review chung
   qua xác thực, TRUNCATE / DELETE / UPDATE không WHERE, ALTER TABLE, test gọi dịch vụ thật, comment "phòng khi",
   comment kể lịch sử sửa / cách làm tạm / code bị comment lại), kiểm tra của engine (bảng dưới) và checkpoint
   review (`rules/review.yml`).
+- **Module ngôn ngữ** (`src/lang/<id>/`) gồm: bảng ngôn ngữ (đuôi file, comment, file test, regex khai báo cho
+  outline), bộ luật riêng (id bắt đầu bằng `rule_prefix` của module, có test kiểm), hàm tìm version.
 
 ### Luật regex và linter thật
 
@@ -44,10 +46,29 @@ Luật regex chạy trong vài mili giây nên chặn được ngay lúc AI ghi 
 của dự án (RuboCop với `.rubocop.yml`, ccru, ESLint...) mới là thứ CI dùng, với đúng version và cấu hình. `linters`
 chạy chúng khi AI dừng / pre-commit / `check`, truyền các file đã đổi, rồi giữ lỗi nằm trên dòng mới theo
 `git diff -U0` (file mới: mọi dòng), giống cách ccru lọc theo diff ở CI. Vì linter dạng này thường thoát mã khác 0
-khi file có lỗi cũ, "thoát lỗi" chỉ bị coi là linter hỏng khi không in được dòng `file:dòng:` nào.
+khi file có lỗi cũ, "thoát lỗi" chỉ bị coi là linter hỏng khi không in dòng nào thuộc file đang lint (backtrace hay
+cảnh báo của gem có dạng `file:dòng:` cũng không tính).
+
+- Đường dẫn tuyệt đối trong đầu ra được đổi về đường dẫn trong repo; linter chạy trong container thì `path_prefix` là
+  thư mục dự án trong container.
+- Diff lấy dòng mới đặt cứng prefix `a/` `b/`, không theo `diff.noprefix` của người dùng. File có bản cũ mà diff không
+  có mục (đổi tên chưa `git add`) thì lint cả file: chặt hơn chứ không im lặng bỏ qua.
+- Pre-commit: linter đọc file trên đĩa, nên file còn thay đổi chưa stage lấy dòng mới theo bản trên đĩa, và thông báo
+  ghi rõ điều đó.
+- Kết quả được cache trong `.git/codeguard-linter-cache`, khoá theo cấu hình linter, HEAD và nội dung mọi file đã đổi:
+  AI dừng nhiều lần không chạy lại linter khi không có gì đổi.
+- Quá `timeout_secs` thì dừng cả process group (`bundle exec`, `docker compose exec` sinh tiến trình con).
+- `check --base origin/master` lint mọi thay đổi của nhánh so với điểm rẽ nhánh, như CI chỉ lint phần mới của PR.
 
 Module ngôn ngữ ghi version của tool (ccru, rubocop, eslint, ruff, golangci-lint, phpstan...) vào `versions`, nên luật
-regex của tool đó (`requires: {eslint: ">=0"}`) chỉ chạy, và ở mức error, khi dự án thật sự dùng tool đó.
+regex của tool đó (`requires: {eslint: ">=0"}`, `>=0` = chỉ cần có tool) chỉ chạy khi dự án thật sự dùng tool đó.
+Mức của luật: lỗi chắc chắn, bảo mật, cú pháp mới hơn runtime và luật cứng trong tool (ccru) là error; luật chép từ
+cop / rule mà dự án tự bật tắt được trong cấu hình linter (rubocop, ruff, ESLint kiểu viết, PSR-12, errcheck) là
+warning, vì regex không biết dự án đã tắt nó hay chưa. Linter thật mới biết, và lỗi của linter thật luôn chặn.
+
+`init` gợi ý linter theo tool tìm thấy; lệnh không có trên máy (dự án chạy trong Docker) hay cần thêm gói (ESLint 9
+bỏ formatter `unix`) thì ghi dạng comment kèm cách bật, vì bật một linter không chạy được sẽ chặn mọi lần kiểm tra.
+Ngôn ngữ chưa có module (Rust, Java...) vẫn dùng được luật chung, checkpoint review và `linters` tự khai báo.
 
 ### Luật và checkpoint review
 
@@ -66,8 +87,6 @@ không, ALTER có khoá bảng nóng không. Những chỗ đó thành **checkpo
 Câu hỏi chung lấy từ quy trình review PR thực tế (security 13 điểm, đường dùng chung / request rác / giá trị nil,
 fallback 2 điều kiện, performance, DB, infra). Thứ riêng của một hệ thống (bảng nóng cụ thể, search engine, WAF)
 viết ở checkpoint của dự án, không đưa vào core.
-- **Module ngôn ngữ** (`src/lang/<id>/`) gồm: bảng ngôn ngữ (đuôi file, comment, file test, regex khai báo cho
-  outline), bộ luật riêng (id bắt đầu bằng `rule_prefix` của module, có test kiểm), hàm tìm version.
 
 ### Kiểm tra của engine
 
@@ -131,11 +150,11 @@ Luật cho version mà binary chưa có: thêm vào `.codeguard/rules/` của d�
 | 4 | Vòng lặp Stop hook | Có `stop_hook_active`: lần thứ hai chỉ báo cho người dùng (`systemMessage`), không chặn nữa. Có test | Xong |
 | 5 | Regex dễ bắt nhầm / bỏ sót | Chỉ chặn vi phạm mới; `scope` code/comment theo ký hiệu comment từng ngôn ngữ; `files` source/test; `not_pattern`; mức warning; `codeguard-allow` bắt buộc lý do; `promote` bắt buộc ví dụ và chạy thử trên repo; đo trên repo thật trước khi bật luật mới | Giảm được bắt nhầm; vẫn là regex theo dòng (xem Giới hạn). AST: chưa làm |
 | 6 | Phạm vi quá rộng | Chỉ Claude Code + git (không 5 IDE). Không đọc config của 10 linter. Không tự tìm code chết / trùng lặp ở core. Ngôn ngữ là module độc lập, chỉ thêm khi có dự án cần | Xong |
-| 7 | Rủi ro bảo mật | Không có `--deep`: không chạy lệnh nào lấy từ config (config chỉ chứa regex). `rules_dir` / `baseline` phải nằm trong repo. File cấu hình guard / hook / `.git/config` được bảo vệ khỏi AI qua Write/Edit và các lệnh ghi phổ biến qua Bash (đường dẫn chuẩn hoá `..`, symlink, không phân biệt hoa thường). AI không được tự chạy `codeguard init` / `promote` / `baseline --allow-grow`, không thêm `codeguard-allow` qua shell; MCP promote chỉ thêm luật mới và Claude Code luôn hỏi trước | Phần lớn; còn lỗ ở Giới hạn |
+| 7 | Rủi ro bảo mật | Không có `--deep`. Lệnh duy nhất lấy từ config là `linters` (mảng argv, không qua shell, tên file bắt đầu bằng `-` được thêm `./`); linter chạy với cấu hình của chính dự án (`.rubocop.yml`, `.eslintrc.js` có thể chứa code), như CI vẫn chạy. `.codeguard.yml` và file trạng thái `.git/codeguard-*` (ghi bằng file tạm + rename, từ chối symlink) được bảo vệ khỏi AI. `rules_dir` / `baseline` phải nằm trong repo. File cấu hình guard / hook / `.git/config` được bảo vệ khỏi AI qua Write/Edit và các lệnh ghi phổ biến qua Bash (đường dẫn chuẩn hoá `..`, symlink, không phân biệt hoa thường). AI không được tự chạy `codeguard init` / `promote` / `baseline --allow-grow`, không thêm `codeguard-allow` qua shell; MCP promote chỉ thêm luật mới và Claude Code luôn hỏi trước | Phần lớn; còn lỗ ở Giới hạn |
 
 ## Đo trên repo thật
 
-17/12/2026, bản d285911 (luật lúc đó), `smocca_api_v4_1` (Ruby 3.3.3, Rails 7.1.3.4), `codeguard audit` toàn repo: khoảng 0,36 giây,
+17/12/2026, bản d285911 (luật lúc đó), một dự án Rails 7.1.3.4 (Ruby 3.3.3), `codeguard audit` toàn repo: khoảng 0,36 giây,
 76 vi phạm. Soát tay các lỗi mức error: đều đúng (eval dữ liệu, `rescue Exception`, nội suy SQL, key nằm trong
 `config/settings*.yml`); 39 chỗ `rubocop:disable` là nợ cũ, được baseline khoá.
 

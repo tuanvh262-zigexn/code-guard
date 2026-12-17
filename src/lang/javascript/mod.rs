@@ -80,7 +80,8 @@ fn detect_versions(root: &Path) -> Result<Vec<(&'static str, String)>> {
                 out.push((name, v));
             }
         }
-        // Tool lint dự án dùng: luật trùng với bộ recommended của tool đó chặn ở mức error (CI cũng sẽ fail).
+        // Tool lint dự án dùng: bật luật trùng bộ recommended của tool đó (mức theo từng luật: lỗi
+        // chắc chắn là error, kiểu viết dự án tự cấu hình được là warning).
         for (component, packages) in LINTERS {
             if let Some(v) = packages.iter().find_map(|p| json_dep(pkg, DEPS, p)) {
                 out.push((component, v));

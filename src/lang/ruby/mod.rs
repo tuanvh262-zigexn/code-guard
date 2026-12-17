@@ -48,7 +48,8 @@ fn detect_versions(root: &Path) -> Result<Vec<(&'static str, String)>> {
     };
     let gem = |name: &str| capture(root, "Gemfile.lock", &format!(r"(?m)^    {name} \(([0-9.]+)\)"));
     let rails = gem("rails")?;
-    // Có linter trong bundle: luật cùng loại bật ở mức chặn (CI của dự án fail với mọi offense).
+    // Có linter trong bundle thì bật luật cùng loại: `ruby.ccru.*` chặn (cứng trong gem, CI fail),
+    // `ruby.rubocop.*` cảnh báo (dự án có thể đã tắt cop đó trong `.rubocop.yml`).
     let rubocop = gem("rubocop")?;
     let ccru = gem("ccru")?;
     Ok([

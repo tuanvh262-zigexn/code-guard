@@ -16,7 +16,7 @@ Guardrail cho code do AI viết. Một binary Rust, cắm vào **Claude Code** (
 - **Checkpoint review**: diff chạm vùng mà máy không tự kết luận được (endpoint, code chạy trên mọi request, migration,
   fallback mới, gọi dịch vụ ngoài, cache, query, batch, lockfile, hạ tầng, test) thì trước khi AI báo xong, hook Stop
   đưa câu hỏi review của vùng đó (ai gọi được, IDOR, giá trị framework có thể nil, khoá bảng, fallback có lý do không...)
-  để AI tự kiểm lại code thật. Mỗi file chỉ hỏi một lần. `codeguard review --base origin/main` in cùng danh sách khi
+  để AI tự kiểm lại code thật. Mỗi cặp (checkpoint, file) chỉ hỏi một lần khi còn trong diff. `codeguard review --base origin/main` in cùng danh sách khi
   review PR.
 - **Chạy linter CI của dự án** (ccru, rubocop, eslint, ruff, golangci-lint, phpcs, phpstan...) trên file đã đổi, chỉ
   giữ lỗi ở dòng mới, khi AI dừng và khi commit: code AI viết qua được CI kiểu "lint phần thay đổi" ngay từ máy.
@@ -161,16 +161,22 @@ Linter CI (`init` tự thêm nếu thấy tool; đầu ra phải có dạng `fil
 
 ```yaml
 linters:
-  - name: ccru                              # lỗi mang id linter.ccru, luôn là error
+  - name: ccru                              # lỗi mang id linter.ccru, mặc định error (đổi được bằng severity)
     run: [docker, compose, exec, -T, app, bundle, exec, ccru]   # mảng, không qua shell; file nối vào cuối
     files: ['**/*.rb', '**/*.rake', '**/*.js', '**/*.erb']
     cwd: backend                            # tuỳ chọn: chạy trong workspace con
     stages: [session, commit, ci]           # mặc định; ci = `codeguard check` (không gồm `check --all`)
     timeout_secs: 300
     append_files: true                      # false: không truyền file (vd golangci-lint run ./...)
+    path_prefix: /var/www/app               # tuỳ chọn: linter in đường dẫn tuyệt đối trong container
 ```
 
-Linter không chạy được, quá giờ, hoặc thoát lỗi mà không in dòng `file:dòng:` nào thì là lỗi (không coi là sạch).
+`{files}` trong `run` đặt danh sách file vào giữa lệnh thay vì nối cuối. Linter không chạy được, quá giờ, hoặc thoát
+lỗi mà không in dòng nào thuộc file đang lint thì là lỗi `linter.<tên>` (không coi là sạch). Linter chạy với cấu hình
+của chính dự án (`.rubocop.yml`, `.eslintrc.js`...) như CI. `codeguard check --base origin/master` lint mọi thay đổi
+của nhánh so với điểm rẽ nhánh, như CI chỉ lint phần mới của PR.
+
+Ngôn ngữ chưa có module (Rust, Java...) vẫn có luật chung, checkpoint review và `linters` tự khai báo.
 
 Tắt hẳn câu hỏi ở hook Stop: `review_on_stop: false`; tắt một checkpoint: `severity: {review.cache: off}`.
 

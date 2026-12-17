@@ -252,6 +252,12 @@ checkpoints:
       - 'Diff có làm đúng yêu cầu gốc (nguyên văn của khách / issue), không làm thêm ngoài phạm vi? Thiết kế / mô tả PR là diễn giải của người viết, có thể sai: đối chiếu lại với nguyên văn.'
       - 'Thay đổi bị revert / bỏ giữa chừng mà mô tả PR vẫn nhắc? Có chỗ phải đổi song song (repo / service khác dùng chung bảng, API, hàng đợi) mà chưa đổi?'
       - 'Thứ tự release an toàn chưa (bảng / migration trước code dùng nó; hai bên tương thích trong lúc deploy)?'
+      - 'Yêu cầu so với một hệ / trang khác ("giống trang X", "như bản cũ"): đã đọc code của chính nguồn so sánh đó chưa, hay chỉ đoán?'
+      - 'Commit sửa lỗi có đổi hành vi ngoài lỗi được báo (thêm alert, tự bỏ chọn, đổi thứ tự)? Hành vi mới cần nguồn yêu cầu; không có thì là phạm vi mới, tách ra hoặc hỏi lại.'
+      - 'Lỗi cùng gốc ở chỗ khác: tìm theo khái niệm nghiệp vụ, tên cột, route, không chỉ theo tên hàm đã sửa. Chỗ nào còn lỗi mà chưa sửa?'
+      - 'Bật tính năng có sẵn cho trang / mẫu URL mới: đã thử mọi tương tác của trang đó (sắp xếp, lọc, phân trang, PC / SP) chưa?'
+      - 'Dữ liệu trước đây bị loại ra (lọc, bỏ qua, ẩn) giờ có lọt vào luồng mới không?'
+      - 'Mô tả thay đổi (PR / commit) có nói đủ: làm gì, vì sao, ảnh hưởng ai, cách kiểm, thứ tự release?'
     examples:
       hit: ['app/models/user.rb', 'README.md']
       miss: []

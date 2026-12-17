@@ -321,12 +321,13 @@ rules:
     category: db
     files: source
     exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**', '**/fixtures/**']
-    pattern: '(?i)\bTRUNCATE\s+(TABLE\s+)?[`"\w.]+'
+    # `TRUNCATE TABLE x`, hoặc `TRUNCATE x` ở đầu chuỗi SQL; không bắt `title.truncate 30`.
+    pattern: '(?i)\bTRUNCATE\s+TABLE\b|[''"`]\s*TRUNCATE\s+[`"\w.]+'
     message: TRUNCATE xoá cả bảng và khoá bảng; web đang đọc bảng đó sẽ chậm / lỗi.
     fix: Ghi vào bảng mới rồi đổi tên (swap), hoặc xoá theo lô có giới hạn.
     examples:
       bad: ['execute("TRUNCATE TABLE bukken_counts")', 'conn.exec("truncate users")']
-      good: ['rename_table :bukken_counts_new, :bukken_counts', 'title.truncate(30)']
+      good: ['rename_table :bukken_counts_new, :bukken_counts', 'title.truncate(30)', 'truncate title, length: 30', '= title.truncate 30']
 
   - id: universal.db.delete-without-where
     category: db
