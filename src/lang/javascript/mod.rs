@@ -40,6 +40,24 @@ pub static MODULE: Module = Module {
     detect_versions,
 };
 
+/// (thành phần trong `requires`, các gói npm tương ứng).
+const LINTERS: &[(&str, &[&str])] = &[
+    ("eslint", &["eslint"]),
+    (
+        "typescript-eslint",
+        &[
+            "typescript-eslint",
+            "@typescript-eslint/eslint-plugin",
+            "@typescript-eslint/parser",
+        ],
+    ),
+    ("eslint-plugin-react", &["eslint-plugin-react"]),
+    ("eslint-plugin-react-hooks", &["eslint-plugin-react-hooks"]),
+    ("eslint-plugin-vue", &["eslint-plugin-vue"]),
+    ("biome", &["@biomejs/biome"]),
+    ("prettier", &["prettier"]),
+];
+
 fn detect_versions(root: &Path) -> Result<Vec<(&'static str, String)>> {
     const DEPS: &[&str] = &["dependencies", "devDependencies"];
     let pkg = read_json(root, "package.json")?;
@@ -60,6 +78,12 @@ fn detect_versions(root: &Path) -> Result<Vec<(&'static str, String)>> {
         for name in ["typescript", "vue", "react", "next"] {
             if let Some(v) = json_dep(pkg, DEPS, name) {
                 out.push((name, v));
+            }
+        }
+        // Tool lint dự án dùng: luật trùng với bộ recommended của tool đó chặn ở mức error (CI cũng sẽ fail).
+        for (component, packages) in LINTERS {
+            if let Some(v) = packages.iter().find_map(|p| json_dep(pkg, DEPS, p)) {
+                out.push((component, v));
             }
         }
     }

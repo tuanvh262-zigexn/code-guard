@@ -88,3 +88,233 @@ rules:
     examples:
       bad: ['el.innerHTML = html', '<div v-html="body"></div>']
       good: ['el.textContent = text']
+
+  # --- Rút từ eslint:recommended (error khi dự án có eslint: CI lint sẽ fail) ---------
+  - id: js.eslint.no-with
+    category: correctness
+    languages: [javascript, typescript, vue]
+    requires: {eslint: ">=0"}
+    pattern: '^\s*with\s*\([^)]*\)\s*\{?\s*$'
+    message: Câu lệnh `with` (eslint no-with) làm phạm vi biến khó đoán, cấm trong strict mode.
+    fix: Gán object ra biến rồi truy cập thuộc tính trực tiếp.
+    examples:
+      bad: ['with (obj) {']
+      good: ['const { a, b } = obj', 'expect(fn).toBeCalled().with(1)']
+
+  - id: js.eslint.no-prototype-builtins
+    category: correctness
+    languages: [javascript, typescript, vue]
+    requires: {eslint: ">=0"}
+    pattern: '\.(hasOwnProperty|isPrototypeOf|propertyIsEnumerable)\s*\('
+    not_pattern: '\bObject\.prototype\.(hasOwnProperty|isPrototypeOf|propertyIsEnumerable)\.call\b|\{\}\.hasOwnProperty\.call\b'
+    message: Gọi `obj.hasOwnProperty()` trực tiếp (eslint no-prototype-builtins); object từ JSON / Object.create(null) có thể ghi đè hoặc không có hàm này.
+    fix: Dùng `Object.prototype.hasOwnProperty.call(obj, key)` (chạy cả ES5), hoặc `Object.hasOwn(obj, key)` khi môi trường hỗ trợ ES2022.
+    examples:
+      bad: ['if (params.hasOwnProperty("id")) {']
+      good: ['if (Object.hasOwn(params, "id")) {', 'Object.prototype.hasOwnProperty.call(params, "id")']
+
+  - id: js.eslint.use-isnan
+    category: correctness
+    languages: [javascript, typescript, vue]
+    requires: {eslint: ">=0"}
+    pattern: '[!=]==?\s*NaN\b|\bNaN\s*[!=]=='
+    message: So sánh với NaN (eslint use-isnan) luôn ra false / true.
+    fix: Dùng `Number.isNaN(x)`.
+    examples:
+      bad: ['if (price === NaN) {', 'if (x != NaN) {']
+      good: ['if (Number.isNaN(price)) {']
+
+  - id: js.eslint.valid-typeof
+    category: correctness
+    languages: [javascript, typescript, vue]
+    requires: {eslint: ">=0"}
+    pattern: '\btypeof\s+[\w.$\[\]]+\s*[!=]==?\s*[''"](?:[^''"]*)[''"]'
+    not_pattern: '\btypeof\s+[\w.$\[\]]+\s*[!=]==?\s*[''"](undefined|object|boolean|number|string|function|symbol|bigint)[''"]'
+    message: So `typeof` với chuỗi không phải tên kiểu hợp lệ (eslint valid-typeof), điều kiện không bao giờ đúng.
+    fix: Dùng một trong undefined, object, boolean, number, string, function, symbol, bigint.
+    examples:
+      bad: ['if (typeof cb === "fucntion") {', 'typeof x == "array"']
+      good: ['if (typeof cb === "function") {']
+
+  - id: js.eslint.no-compare-neg-zero
+    category: correctness
+    languages: [javascript, typescript, vue]
+    requires: {eslint: ">=0"}
+    pattern: '[!=<>]=?=?\s*-0(?:\.0+)?\b(?:[^.0-9]|$)'
+    not_pattern: '=>\s*-0'
+    message: So sánh với -0 (eslint no-compare-neg-zero) cũng khớp +0.
+    fix: Dùng `Object.is(x, -0)`.
+    examples:
+      bad: ['if (x === -0) {']
+      good: ['if (Object.is(x, -0)) {', 'const y = x - 0.5']
+
+  - id: js.eslint.no-unsafe-negation
+    category: correctness
+    languages: [javascript, typescript, vue]
+    requires: {eslint: ">=0"}
+    pattern: '![A-Za-z_$][\w$.]*\s+(in|instanceof)\s'
+    message: '`!a in b` / `!a instanceof B` (eslint no-unsafe-negation) phủ định toán hạng trái chứ không phủ định cả biểu thức.'
+    fix: Viết `!(key in obj)` / `!(a instanceof B)`.
+    examples:
+      bad: ['if (!key in obj) {', 'if (!err instanceof HttpError) {']
+      good: ['if (!(key in obj)) {']
+
+  - id: js.eslint.no-async-promise-executor
+    category: correctness
+    languages: [javascript, typescript, vue]
+    requires: {eslint: ">=0"}
+    pattern: '\bnew\s+Promise\s*\(\s*async\b'
+    message: Executor async của Promise (eslint no-async-promise-executor) nuốt lỗi ném ra bên trong, promise treo mãi.
+    fix: Bỏ `new Promise`, viết thẳng hàm async; hoặc executor đồng bộ.
+    examples:
+      bad: ['return new Promise(async (resolve, reject) => {']
+      good: ['return new Promise((resolve) => setTimeout(resolve, ms))']
+
+  - id: js.eslint.no-empty-pattern
+    category: correctness
+    languages: [javascript, typescript, vue]
+    requires: {eslint: ">=0"}
+    pattern: '\b(const|let|var)\s+(\{\s*\}|\[\s*\])\s*='
+    message: Destructuring rỗng (eslint no-empty-pattern) không lấy ra gì, thường là gõ nhầm `{}` thay cho `= {}`.
+    fix: Liệt kê thuộc tính cần lấy, hoặc bỏ dòng.
+    examples:
+      bad: ['const {} = props', 'let [] = list']
+      good: ['const { id } = props']
+
+  - id: js.eslint.no-unsafe-finally
+    category: correctness
+    languages: [javascript, typescript, vue]
+    requires: {eslint: ">=0"}
+    pattern: '\bfinally\s*\{[^}]*\b(return|throw)\b'
+    message: return / throw trong finally (eslint no-unsafe-finally) ghi đè lỗi hoặc giá trị của try / catch.
+    fix: Chỉ dọn dẹp trong finally; trả về / ném lỗi ở try hoặc catch.
+    examples:
+      bad: ['} finally { return cleanup() }']
+      good: ['} finally { conn.release() }']
+
+  # --- typescript-eslint recommended ------------------------------------------------
+  - id: js.ts.require-import
+    category: convention
+    languages: [typescript]
+    requires: {typescript-eslint: ">=0"}
+    pattern: '^\s*(const|let|var)\s+[\w${}\s,:]+=\s*require\s*\(\s*[''"]'
+    message: '`require()` trong TypeScript (typescript-eslint no-require-imports) mất kiểu của module.'
+    fix: Dùng `import x from "..."`.
+    examples:
+      bad: ['const fs = require("fs")']
+      good: ['import fs from "fs"']
+
+  - id: js.ts.non-null-assertion
+    severity: warning
+    category: types
+    languages: [typescript, vue]
+    pattern: '[\w$)\]]!\.[A-Za-z_$]|[\w$)\]]!\['
+    not_pattern: '!==?|[''"`][^''"`]*![.\[]'
+    message: Non-null assertion `x!.` (typescript-eslint no-non-null-assertion, strict) tắt kiểm tra null; null thật sẽ thành lỗi lúc chạy.
+    fix: Kiểm tra null (`if (!x) return`) hoặc `x?.` có chủ đích.
+    examples:
+      bad: ['const n = user!.name', 'items!.length', 'map.get(k)!.push(v)']
+      good: ['const n = user?.name', 'if (a !== b) {']
+
+  - id: js.ts.no-var
+    severity: warning
+    category: convention
+    languages: [typescript, vue]
+    requires: {typescript: ">=0"}
+    pattern: '^\s*var\s+[A-Za-z_$]'
+    message: '`var` trong code TypeScript (eslint no-var): phạm vi hàm, dễ dùng nhầm trước khi gán.'
+    fix: Dùng `const` (hoặc `let` nếu phải gán lại).
+    examples:
+      bad: ['var count = 0']
+      good: ['let count = 0', '  declare var __APP__: string']
+
+  # --- React / Vue ------------------------------------------------------------------
+  - id: js.react.index-key
+    severity: warning
+    category: correctness
+    languages: [javascript, typescript]
+    pattern: '\bkey=\{\s*(i|idx|index|_?i)\s*\}|\bkey=\{\s*`[^`]*\$\{\s*(i|idx|index)\s*\}`\s*\}'
+    message: Dùng chỉ số mảng làm `key` (react/no-array-index-key); thêm / xoá / sắp lại phần tử làm React gắn nhầm state.
+    fix: Dùng id ổn định của phần tử.
+    examples:
+      bad: ['<Row key={index} item={item} />', '<li key={`row-${i}`}>']
+      good: ['<Row key={item.id} item={item} />']
+
+  - id: js.react.direct-state-mutation
+    category: correctness
+    languages: [javascript, typescript]
+    requires: {eslint-plugin-react: ">=0"}
+    pattern: '\bthis\.state\.[\w$.\[\]]+\s*(=[^=]|\+\+|--|[+\-*/]=)|\bthis\.state\s*=[^=]'
+    not_pattern: '^\s*constructor\b'
+    message: Sửa thẳng `this.state` (react/no-direct-mutation-state); React không render lại.
+    fix: Dùng `this.setState(...)`. Khởi tạo state chỉ trong constructor.
+    examples:
+      bad: ['this.state.count = this.state.count + 1', 'this.state.items[0] = x']
+      good: ['this.setState({ count: this.state.count + 1 })', 'if (this.state.count === 1) {']
+
+  - id: js.react.conditional-hook
+    category: correctness
+    languages: [javascript, typescript]
+    requires: {eslint-plugin-react-hooks: ">=0"}
+    pattern: '\b(if|for|while)\s*\(.*\)\s*\{?\s*(const|let)?[^=]*=?\s*\buse[A-Z]\w*\s*\(|&&\s*use[A-Z]\w*\s*\('
+    message: Gọi hook trong điều kiện / vòng lặp (react-hooks/rules-of-hooks); thứ tự hook đổi giữa các lần render.
+    fix: Gọi hook ở đầu component, đặt điều kiện bên trong hook.
+    examples:
+      bad: ['if (open) { const [x, setX] = useState(0) }', 'const data = enabled && useQuery(key)']
+      good: ['const [x, setX] = useState(0)', 'useEffect(() => { if (open) load() }, [open])']
+
+  - id: js.vue.v-if-with-v-for
+    category: correctness
+    languages: [vue]
+    requires: {eslint-plugin-vue: ">=0"}
+    scope: any
+    pattern: '\bv-for=.*\bv-if=|\bv-if=.*\bv-for='
+    message: v-if cùng phần tử với v-for (vue/no-use-v-if-with-v-for); v-if chạy cho từng phần tử, dễ hiểu nhầm thứ tự.
+    fix: Lọc bằng computed rồi v-for, hoặc bọc v-if ở `<template>` ngoài.
+    examples:
+      bad: ['<li v-for="u in users" v-if="u.active" :key="u.id">']
+      good: ['<li v-for="u in activeUsers" :key="u.id">']
+
+  # --- Bảo mật (eslint-plugin-security, eslint no-implied-eval) ----------------------
+  - id: js.security.implied-eval
+    category: security
+    languages: [javascript, typescript, vue]
+    pattern: '\b(setTimeout|setInterval|setImmediate|execScript)\s*\(\s*([''"`]|[A-Za-z_$][\w$]*\s*\+\s*[''"`])'
+    message: Truyền chuỗi code cho setTimeout / setInterval (eslint no-implied-eval) là eval trá hình.
+    fix: Truyền hàm `setTimeout(() => run(), ms)`.
+    examples:
+      bad: ['setTimeout("refresh()", 1000)', 'setInterval(name + "()", 500)']
+      good: ['setTimeout(refresh, 1000)', 'setTimeout(() => refresh(), 1000)']
+
+  - id: js.security.document-write
+    severity: warning
+    category: security
+    languages: [javascript, typescript, vue]
+    pattern: '\bdocument\.(write|writeln)\s*\('
+    message: document.write chèn HTML thô (XSS) và chặn render trang.
+    fix: Tạo phần tử bằng DOM API (createElement, textContent, append).
+    examples:
+      bad: ['document.write("<script src=" + url + "></script>")']
+      good: ['document.body.append(script)']
+
+  - id: js.security.child-process-dynamic
+    category: security
+    languages: [javascript, typescript]
+    files: source
+    pattern: '\b(exec|execSync)\s*\(\s*(`[^`]*\$\{|[''"][^''"]*[''"]\s*\+|[A-Za-z_$][\w$]*\s*\+)'
+    message: Chạy lệnh shell ghép từ chuỗi động (eslint-plugin-security detect-child-process), nguy cơ chèn lệnh.
+    fix: Dùng `execFile` / `spawn` với mảng tham số, không qua shell.
+    examples:
+      bad: ['execSync(`git log ${branch}`)', 'exec("convert " + file)']
+      good: ['execFile("git", ["log", branch])', 'regex.exec(line)']
+
+  - id: js.security.post-message-wildcard
+    severity: warning
+    category: security
+    languages: [javascript, typescript, vue]
+    pattern: '\.postMessage\s*\(.*,\s*[''"]\*[''"]\s*\)'
+    message: postMessage với targetOrigin `*` gửi dữ liệu cho bất kỳ trang nào đang chứa cửa sổ đích.
+    fix: Ghi rõ origin đích (`https://example.com`).
+    examples:
+      bad: ['parent.postMessage({ token }, "*")']
+      good: ['parent.postMessage({ ready: true }, "https://shop.example.com")']

@@ -425,6 +425,35 @@ mod tests {
 
     #[cfg(feature = "javascript")]
     #[test]
+    fn package_json_tim_tool_lint() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("package.json"),
+            r#"{"devDependencies": {"eslint": "^8.57.0", "@typescript-eslint/parser": "~7.1.0", "eslint-plugin-vue": "latest", "typescript": "5.4.2"}}"#,
+        )
+        .unwrap();
+        let found = (module("javascript").unwrap().detect_versions)(d.path()).unwrap();
+        assert!(
+            found.contains(&("eslint", "8.57.0".to_string())),
+            "{found:?}"
+        );
+        assert!(
+            found.contains(&("typescript-eslint", "7.1.0".to_string())),
+            "{found:?}"
+        );
+        assert!(
+            found.contains(&("typescript", "5.4.2".to_string())),
+            "{found:?}"
+        );
+        // Version không đọc được thì không ghi (luật theo version để người dùng tự điền).
+        assert!(
+            !found.iter().any(|(k, _)| *k == "eslint-plugin-vue"),
+            "{found:?}"
+        );
+    }
+
+    #[cfg(feature = "javascript")]
+    #[test]
     fn package_json_hong_la_loi() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("package.json"), "{ hỏng").unwrap();
