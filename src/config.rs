@@ -86,7 +86,7 @@ fn linter_timeout() -> u64 {
     300
 }
 
-fn yes() -> bool {
+pub(crate) fn yes() -> bool {
     true
 }
 

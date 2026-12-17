@@ -6,11 +6,11 @@
 //! trước (thêm mới, không tính chỗ đã có).
 
 use anyhow::{Context, Result, bail};
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::GlobSet;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::rule::FileKind;
+use crate::rule::{FileKind, globs};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -27,15 +27,11 @@ pub struct CheckpointDef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
     /// `false`: chỉ hiện trong `codeguard review`, hook Stop không hỏi.
-    #[serde(default = "yes")]
+    #[serde(default = "crate::config::yes")]
     pub stop: bool,
     pub questions: Vec<String>,
     #[serde(default)]
     pub examples: CheckpointExamples,
-}
-
-fn yes() -> bool {
-    true
 }
 
 /// Đường dẫn phải / không được kích hoạt. Checkpoint có `pattern`: `đường dẫn :: dòng thêm mới`.
@@ -54,17 +50,6 @@ pub struct Checkpoint {
     paths: Option<GlobSet>,
     exclude: Option<GlobSet>,
     re: Option<Regex>,
-}
-
-fn globs(patterns: &[String], what: &str) -> Result<Option<GlobSet>> {
-    if patterns.is_empty() {
-        return Ok(None);
-    }
-    let mut b = GlobSetBuilder::new();
-    for p in patterns {
-        b.add(Glob::new(p).with_context(|| format!("{what}: glob sai `{p}`"))?);
-    }
-    Ok(Some(b.build()?))
 }
 
 impl Checkpoint {

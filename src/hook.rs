@@ -7,10 +7,12 @@ use crate::bash::Guard;
 use crate::config::CONFIG_FILE;
 use crate::engine::{Engine, Source, resolve};
 use crate::finding::{Finding, Severity, has_errors};
+use crate::review::Hit;
 use crate::rule::Stage;
 use crate::{git, lang, report};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -324,7 +326,9 @@ fn stop(cwd: &Path, input: &Value) -> Result<Option<Value>> {
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| format!("{}/", p.display()))
             .unwrap_or_default();
-        for mut f in engine.check_changed(Stage::Session)? {
+        // Lấy danh sách thay đổi một lần, dùng cho cả kiểm tra lẫn câu hỏi review.
+        let changes = git::changed_files(&root)?;
+        for mut f in engine.check_changes(Stage::Session, "HEAD", &changes)? {
             if f.severity == Severity::Error {
                 f.file = format!("{prefix}{}", f.file);
                 errors.push(f);
@@ -332,7 +336,12 @@ fn stop(cwd: &Path, input: &Value) -> Result<Option<Value>> {
         }
         // Đã chặn một lần trong lượt này thì không hỏi thêm (tránh vòng lặp); để lượt sau.
         if engine.cfg.review_on_stop && !active {
-            questions.push_str(&review_questions(&engine, &root, &prefix)?);
+            let hits = engine
+                .review_hits(&engine.review_changes_of(changes)?)
+                .into_iter()
+                .filter(|h| h.checkpoint.def.stop)
+                .collect();
+            questions.push_str(&review_questions(hits, &root, &prefix)?);
         }
     }
     if errors.is_empty() && questions.is_empty() {
@@ -345,7 +354,7 @@ fn stop(cwd: &Path, input: &Value) -> Result<Option<Value>> {
         })));
     }
     // Đã bị chặn một lần mà vẫn còn lỗi: cho dừng để tránh vòng lặp, báo cho người dùng.
-    if input.get("stop_hook_active").and_then(Value::as_bool) == Some(true) {
+    if active {
         return Ok(Some(json!({
             "systemMessage": format!("codeguard: AI kết thúc khi còn {} vi phạm trong file đã đổi; người dùng cần xem lại (`codeguard check`). Pre-commit / CI chặn lỗi thường, còn `codeguard-allow` mới và test bị xoá chỉ hiện cảnh báo khi commit.", errors.len()),
         })));
@@ -368,41 +377,47 @@ const REVIEW_STATE: &str = "codeguard-review-asked";
 
 /// Câu hỏi review cho những cặp (checkpoint, file) chưa hỏi; ghi nhớ để lượt sau không hỏi lại.
 /// Cặp không còn trong diff thì bỏ khỏi bộ nhớ (đổi lại sau này sẽ được hỏi lại).
-fn review_questions(engine: &Engine, root: &Path, prefix: &str) -> Result<String> {
-    let changes = engine.review_changes_worktree()?;
-    let hits: Vec<crate::review::Hit> = engine
-        .review_hits(&changes)
-        .into_iter()
-        .filter(|h| h.checkpoint.def.stop)
-        .collect();
-    let state = crate::git::git_path(root, REVIEW_STATE)?;
-    let asked: std::collections::BTreeSet<String> = crate::git::read_state(&state)?
-        .map(|t| t.lines().map(String::from).collect())
-        .unwrap_or_default();
-    let key = |id: &str, f: &str| format!("{id}\t{f}");
-    let current: std::collections::BTreeSet<String> = hits
+fn review_questions(hits: Vec<Hit<'_>>, root: &Path, prefix: &str) -> Result<String> {
+    let state = git::git_path(root, REVIEW_STATE)?;
+    let asked = load_asked(&state)?;
+    let current: BTreeSet<String> = hits
         .iter()
-        .flat_map(|h| h.files.iter().map(|f| key(&h.checkpoint.def.id, f)))
+        .flat_map(|h| h.files.iter().map(|f| asked_key(&h.checkpoint.def.id, f)))
         .collect();
-    let fresh: Vec<crate::review::Hit> = hits
-        .into_iter()
+    let fresh = select_fresh(hits, &asked, prefix);
+    if current != asked {
+        save_asked(&state, &current)?;
+    }
+    Ok(crate::review::report(&fresh))
+}
+
+fn asked_key(id: &str, file: &str) -> String {
+    format!("{id}\t{file}")
+}
+
+fn load_asked(state: &Path) -> Result<BTreeSet<String>> {
+    Ok(git::read_state(state)?
+        .map(|t| t.lines().map(String::from).collect())
+        .unwrap_or_default())
+}
+
+fn save_asked(state: &Path, keys: &BTreeSet<String>) -> Result<()> {
+    let lines: Vec<&str> = keys.iter().map(String::as_str).collect();
+    git::write_state(state, &lines.join("\n"))
+}
+
+/// Bỏ các file đã hỏi khỏi từng checkpoint, thêm tiền tố thư mục (repo con trong thư mục cha).
+fn select_fresh<'a>(hits: Vec<Hit<'a>>, asked: &BTreeSet<String>, prefix: &str) -> Vec<Hit<'a>> {
+    hits.into_iter()
         .filter_map(|mut h| {
-            h.files
-                .retain(|f| !asked.contains(&key(&h.checkpoint.def.id, f)));
-            (!h.files.is_empty()).then_some(h)
-        })
-        .map(|mut h| {
+            let id = h.checkpoint.def.id.clone();
+            h.files.retain(|f| !asked.contains(&asked_key(&id, f)));
             for f in &mut h.files {
                 *f = format!("{prefix}{f}");
             }
-            h
+            (!h.files.is_empty()).then_some(h)
         })
-        .collect();
-    if current != asked {
-        let lines: Vec<&str> = current.iter().map(String::as_str).collect();
-        crate::git::write_state(&state, &lines.join("\n"))?;
-    }
-    Ok(crate::review::report(&fresh))
+        .collect()
 }
 
 #[cfg(test)]

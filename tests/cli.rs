@@ -364,3 +364,35 @@ fn check_base_bat_ca_phan_da_commit_nhu_ci() {
     assert!(t.contains("app/a.rb:3") && !t.contains("app/a.rb:1"), "{t}");
     assert!(t.contains("ruby.rescue-nil"), "{t}");
 }
+
+#[test]
+fn linter_cwd_files_giua_lenh_va_file_doi_ten() {
+    let d = repo();
+    // Linter chạy trong thư mục con `web`, danh sách file đặt giữa lệnh bằng `{files}`; linter
+    // kiểm tham số cuối là `--end` để chắc file không bị nối vào cuối.
+    write(
+        d.path(),
+        ".codeguard.yml",
+        "version: 1\nlanguages: [ruby]\nlinters:\n  - name: sub\n    run: [sh, lint.sh, '{files}', --end]\n    files: ['**/*.rb']\n    cwd: web\n",
+    );
+    write(
+        d.path(),
+        "web/lint.sh",
+        "last=''; for a in \"$@\"; do last=$a; done\n[ \"$last\" = --end ] || { echo \"bad args: $*\"; exit 2; }\nfor f in \"$@\"; do [ \"$f\" = --end ] || awk -v f=\"$f\" '/BAD/{print f\":\"NR\":1: W: Fake: bad\"}' \"$f\"; done\nexit 1\n",
+    );
+    write(d.path(), "web/app/old.rb", "BAD\nx = 1\n");
+    write(d.path(), "other/b.rb", "BAD\n");
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-qm", "init"]);
+    // Đổi tên (đã `git mv`) và thêm một dòng lỗi: dòng lỗi cũ đi theo file không bị báo.
+    git(d.path(), &["mv", "web/app/old.rb", "web/app/new.rb"]);
+    write(d.path(), "web/app/new.rb", "BAD\nx = 1\nBAD\n");
+    // File ngoài `cwd` không được đưa cho linter.
+    write(d.path(), "other/b.rb", "BAD\nBAD\n");
+    let o = codeguard(d.path(), &["check"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("web/app/new.rb:3"), "{t}");
+    assert!(!t.contains("web/app/new.rb:1"), "{t}");
+    assert!(!t.contains("other/b.rb") && !t.contains("bad args"), "{t}");
+}

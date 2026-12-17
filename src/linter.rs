@@ -8,9 +8,9 @@
 
 use crate::config::LinterConfig;
 use crate::finding::{Finding, Severity, fingerprint};
-use crate::rule::Stage;
+use crate::rule::{Stage, globs};
 use anyhow::{Context, Result, bail};
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::GlobSet;
 use regex::Regex;
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
@@ -48,14 +48,9 @@ impl Linter {
                 bail!("{ctx}: cwd phải là thư mục con của repo");
             }
         }
-        let mut b = GlobSetBuilder::new();
-        for g in &cfg.files {
-            b.add(Glob::new(g).with_context(|| format!("{ctx}: glob sai `{g}`"))?);
-        }
-        Ok(Self {
-            files: b.build()?,
-            cfg,
-        })
+        // `files` rỗng đã bị từ chối ở trên.
+        let files = globs(&cfg.files, &ctx)?.unwrap_or_else(GlobSet::empty);
+        Ok(Self { files, cfg })
     }
 
     pub fn runs_at(&self, stage: Stage) -> bool {

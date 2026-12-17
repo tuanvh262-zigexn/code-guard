@@ -532,7 +532,11 @@ impl Engine {
 
     /// Thay đổi trong working tree so với HEAD, để xét checkpoint.
     pub fn review_changes_worktree(&self) -> Result<Vec<ReviewChange>> {
-        let changes = git::changed_files(&self.root)?;
+        self.review_changes_of(git::changed_files(&self.root)?)
+    }
+
+    /// Như `review_changes_worktree` với danh sách thay đổi (so HEAD) đã có sẵn.
+    pub fn review_changes_of(&self, changes: Vec<git::Change>) -> Result<Vec<ReviewChange>> {
         let bases: Vec<Option<String>> = changes
             .iter()
             .map(|c| c.base.clone().filter(|_| self.review_needs_text(&c.path)))
@@ -960,11 +964,20 @@ impl Engine {
     }
 
     fn check_changed_vs(&self, stage: Stage, rev: &str) -> Result<Vec<Finding>> {
+        self.check_changes(stage, rev, &git::changed_files_vs(&self.root, rev)?)
+    }
+
+    /// Vi phạm mới trong `changes` (working tree so với commit `rev`), gồm cả lỗi linter.
+    pub fn check_changes(
+        &self,
+        stage: Stage,
+        rev: &str,
+        changes: &[git::Change],
+    ) -> Result<Vec<Finding>> {
         let mut out = Vec::new();
         let mut files = Vec::new();
-        let changes = git::changed_files_vs(&self.root, rev)?;
-        out.extend(self.run_linters(stage, git::DiffAgainst::Worktree(rev.into()), &changes)?);
-        for c in changes {
+        out.extend(self.run_linters(stage, git::DiffAgainst::Worktree(rev.into()), changes)?);
+        for c in changes.iter().cloned() {
             if c.deleted {
                 out.extend(self.test_deleted(&c.path, stage));
                 continue;

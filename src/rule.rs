@@ -116,13 +116,14 @@ pub struct Rule {
     exclude: Option<GlobSet>,
 }
 
-fn globset(patterns: &[String]) -> Result<Option<GlobSet>> {
+/// GlobSet từ danh sách glob; rỗng thì `None` (không giới hạn). `what` ghi vào lỗi glob sai.
+pub(crate) fn globs(patterns: &[String], what: &str) -> Result<Option<GlobSet>> {
     if patterns.is_empty() {
         return Ok(None);
     }
     let mut b = GlobSetBuilder::new();
     for p in patterns {
-        b.add(Glob::new(p).with_context(|| format!("glob sai: {p}"))?);
+        b.add(Glob::new(p).with_context(|| format!("{what}: glob sai `{p}`"))?);
     }
     Ok(Some(b.build()?))
 }
@@ -149,8 +150,8 @@ impl Rule {
             crate::version::satisfies("0", c)
                 .with_context(|| format!("{}: điều kiện `{component}: {c}`", ctx()))?;
         }
-        let paths = globset(&def.paths).with_context(ctx)?;
-        let exclude = globset(&def.exclude).with_context(ctx)?;
+        let paths = globs(&def.paths, "paths").with_context(ctx)?;
+        let exclude = globs(&def.exclude, "exclude").with_context(ctx)?;
         Ok(Self {
             def,
             origin: origin.into(),
