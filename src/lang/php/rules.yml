@@ -280,8 +280,10 @@ rules:
       bad: ['$key = env("STRIPE_KEY");']
       good: ['$key = config("services.stripe.key");', '$this->env("x");']
 
-  # --- PSR-12: chỉ chạy khi dự án có PHP_CodeSniffer / PHP-CS-Fixer / Pint (CI sẽ chặn) --------------
+  # --- PSR-12: chạy khi dự án có PHP_CodeSniffer / PHP-CS-Fixer / Pint. Warning: chuẩn do cấu hình
+  # của dự án quyết định; chặn đúng như CI là việc của `linters` chạy phpcs thật.
   - id: php.psr12.short-open-tag
+    severity: warning
     category: style
     languages: [php]
     requires: {php-style: ">=0"}
@@ -295,6 +297,7 @@ rules:
       good: ['<?php echo $x; ?>', '<?= $x ?>']
 
   - id: php.psr12.var-property
+    severity: warning
     category: style
     languages: [php]
     requires: {php-style: ">=0"}
@@ -306,6 +309,7 @@ rules:
       good: ['    private $name;', '    $var = 1;']
 
   - id: php.psr12.constant-case
+    severity: warning
     category: style
     languages: [php]
     requires: {php-style: ">=0"}
@@ -329,6 +333,7 @@ rules:
       good: ['} elseif ($a) {']
 
   - id: php.psr12.tab-indent
+    severity: warning
     category: style
     languages: [php]
     requires: {php-style: ">=0"}
@@ -341,6 +346,7 @@ rules:
       good: ['    return $x;']
 
   - id: php.psr12.trailing-whitespace
+    severity: warning
     category: style
     languages: [php]
     requires: {php-style: ">=0"}

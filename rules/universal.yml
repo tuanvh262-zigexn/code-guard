@@ -332,12 +332,12 @@ rules:
     category: db
     files: source
     exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**', '**/fixtures/**']
-    pattern: '(?i)\bDELETE\s+FROM\s+[`"\w.]+\s*([''"`;)]|$)'
+    pattern: '(?i)\bDELETE\s+FROM\s+[`"]?[\w.]+[`"]?\s*([''"]\s*([;),]|$)|;|$)'
     message: DELETE không có WHERE xoá toàn bộ bảng.
     fix: Thêm điều kiện WHERE, xoá theo lô; muốn làm rỗng bảng thì dùng bảng swap.
     examples:
-      bad: ['execute("DELETE FROM applies")', 'db.exec("delete from users;")']
-      good: ['execute("DELETE FROM applies WHERE created_at < ?", cutoff)']
+      bad: ['execute("DELETE FROM applies")', 'db.exec("delete from users;")', 'DELETE FROM `sessions`;']
+      good: ['execute("DELETE FROM applies WHERE created_at < ?", cutoff)', '$this->db->query("DELETE FROM `" . DB_PREFIX . "setting` WHERE store_id = 0");']
 
   - id: universal.db.update-without-where
     severity: warning
