@@ -15,7 +15,10 @@ src/
   git.rs         file đã đổi / đã stage (nhận đổi tên), đọc nội dung hàng loạt bằng `cat-file --batch`
   hook.rs        hook Claude Code: PreToolUse / PostToolUse / Stop
   bash.rs        chặn lệnh shell nguy hiểm (phân tích token)
-  mcp.rs         MCP server stdio: tool guard + tool đọc tiết kiệm token (outline, read_symbol, search)
+  mcp.rs         MCP server stdio: tool guard + tool đọc tiết kiệm token (outline, read_symbol, references, search)
+  ast/           tree-sitter: khai báo trong file (outline / read_symbol), chỗ dùng một tên (references)
+    mod.rs       API chung (Symbol, Kind, symbols, occurrences, references), duyệt cây, chạy song song
+    ruby.rs  javascript.rs (JS / TS / TSX / khối <script> Vue)  python.rs  go.rs  php.rs  rust.rs
   linter.rs      chạy linter thật của dự án trên file đã đổi, chỉ giữ lỗi ở dòng mới (khớp CI)
   review.rs      checkpoint review: vùng rủi ro máy không kết luận được -> câu hỏi cho AI / người review
   promote.rs     lỗi review -> luật
@@ -106,6 +109,34 @@ PreToolUse (không phải vi phạm, không tắt được bằng allow).
 1. Tạo `src/lang/<id>/mod.rs` khai báo `pub static MODULE: Module` và `src/lang/<id>/rules.yml`.
 2. Thêm feature `<id> = []` vào `Cargo.toml` (và vào `default`).
 3. Thêm `<id> = "<id>"` vào `register!(...)` trong `src/lang/mod.rs`.
+4. Có grammar tree-sitter thì thêm crate grammar (tuỳ chọn, bật trong feature `<id>`), tạo `src/ast/<id>.rs`
+   (`Spec`: node khai báo, node định danh, node thân hàm) và nối vào `host` trong `src/ast/mod.rs`.
+
+## AST (tree-sitter)
+
+`src/ast/` là nền cho các tool đọc code: `symbols(path, text)` trả danh sách khai báo (kind, tên, container,
+dòng đầu / cuối của khối, dòng chứa tên); `references(root, files, name, opts)` trả chỗ dùng một tên.
+
+- Grammar là dependency tuỳ chọn, bật theo feature của module ngôn ngữ (`ruby`, `javascript` gồm TS / TSX,
+  `python`, `go`, `php`) và feature `rust` (Rust chưa có module luật, `.rs` được nối thẳng vào grammar).
+  `--no-default-features` vẫn build: không có grammar nào, outline / read_symbol dùng regex, references báo lỗi rõ.
+- Ngôn ngữ có grammar thì luôn dùng cây tree-sitter, không chuyển sang regex khi file có lỗi cú pháp:
+  tree-sitter chịu lỗi (đoạn hỏng thành node `ERROR`, phần còn lại vẫn đúng). Ngôn ngữ không có grammar đi
+  nhánh regex một cách tường minh (`mcp::declarations`).
+- Khối của symbol tính theo node: gồm decorator Python, `export` của JS / TS, attribute và doc comment `///`
+  của Rust. Container: class / module / namespace / trait / impl / hàm bao ngoài; method Go thuộc kiểu
+  receiver. Tên đầy đủ nối bằng `::` (Ruby, PHP, Rust) hoặc `.`; `read_symbol` nhận đuôi tên đầy đủ viết bằng
+  `.`, `::` hay `#` (`find`, `User.find`, `Engine::check`).
+- Chỗ dùng: chỉ node định danh (identifier, constant, property, type, symbol Ruby `:name`, khoá `name:`,
+  `$name` PHP...), nên chữ trùng trong comment và chuỗi không tính; phần nội suy trong chuỗi là code nên có
+  tính. Chỗ định nghĩa = node trùng vị trí tên của một khai báo (`impl X` không tính là định nghĩa `X`).
+- Tốc độ: lọc file theo chữ trước khi parse, parse song song theo số CPU (tối đa 8), mỗi file một lần
+  cho cả chỗ dùng lẫn chỗ định nghĩa. File lớn hơn `max_file_bytes` bị bỏ qua và liệt kê.
+
+Đo 17/12/2026 (Docker Linux arm64, 5 CPU, bản release), một dự án Rails 6.7 nghìn file (2,2 nghìn file có
+grammar): `aiguard refs` cả repo 0,19–0,47 giây (gồm khởi động; `id`: 1.596 dòng trong 419 file). Outline một
+file Ruby 1.853 dòng / JS 3.113 dòng khoảng 10–11 ms mỗi lần (regex cũ khoảng 1–3 ms). Binary release
+4,1 MB -> 12,7 MB (bảng parse của 8 grammar).
 
 Test tự kiểm: feature khớp module, id ngôn ngữ không trùng, regex outline hợp lệ, luật có ví dụ bad/good đúng,
 id luật đúng tiền tố, regex không dùng `\w{n}` (bảng Unicode làm chậm mỗi lần chạy hook).
@@ -144,11 +175,11 @@ Luật cho version mà binary chưa có: thêm vào `.aiguard/rules/` của dự
 
 | # | Nhược điểm | Cách xử lý ở đây | Trạng thái |
 |---|---|---|---|
-| 1 | Không hỗ trợ Ruby | Module `ruby` hạng nhất: luật Ruby/Rails, tìm version Ruby + Rails từ `.ruby-version` / `Gemfile.lock`, luật theo version (Ruby 2.1 cấm `&.`, `dig`; Rails ≥ 6.1 cấm `update_attributes`...). Bước tiếp: `Analyzer` dùng tree-sitter-ruby cho độ phức tạp, đặt tên. Code chết theo kiểu import không áp cho Rails (autoload) nên sẽ dựa vào quy ước Zeitwerk | Luật + version: xong. AST: bước sau |
+| 1 | Không hỗ trợ Ruby | Module `ruby` hạng nhất: luật Ruby/Rails, tìm version Ruby + Rails từ `.ruby-version` / `Gemfile.lock`, luật theo version (Ruby 2.1 cấm `&.`, `dig`; Rails ≥ 6.1 cấm `update_attributes`...). tree-sitter-ruby cho outline / read_symbol / references. Bước tiếp: độ phức tạp, code chết (không theo import vì Rails autoload, sẽ dựa vào quy ước Zeitwerk) | Luật + version + AST đọc code: xong. Độ phức tạp / code chết: bước sau |
 | 2 | Repo non, không CI, không binary | CI chạy fmt, clippy `-D warnings`, test (cả test CLI trên repo git thật), build không module, `rules --test`; toolchain cố định. Workflow release build binary macOS arm64/x86_64 + Linux x86_64/arm64 kèm SHA256, kiểm tag khớp `Cargo.toml`, chỉ phát hành khi mọi target build xong | CI: xong. Binary: có workflow, chưa phát hành bản nào |
 | 3 | Giới thiệu nói quá | README chỉ ghi điều kiểm chứng được. Mỗi luật có ví dụ bad/good chạy trong test. Số đo thật ghi kèm ngày và repo | Xong |
 | 4 | Vòng lặp Stop hook | Có `stop_hook_active`: lần thứ hai chỉ báo cho người dùng (`systemMessage`), không chặn nữa. Có test | Xong |
-| 5 | Regex dễ bắt nhầm / bỏ sót | Chỉ chặn vi phạm mới; `scope` code/comment theo ký hiệu comment từng ngôn ngữ; `files` source/test; `not_pattern`; mức warning; `aiguard-allow` bắt buộc lý do; `promote` bắt buộc ví dụ và chạy thử trên repo; đo trên repo thật trước khi bật luật mới | Giảm được bắt nhầm; vẫn là regex theo dòng (xem Giới hạn). AST: chưa làm |
+| 5 | Regex dễ bắt nhầm / bỏ sót | Chỉ chặn vi phạm mới; `scope` code/comment theo ký hiệu comment từng ngôn ngữ; `files` source/test; `not_pattern`; mức warning; `aiguard-allow` bắt buộc lý do; `promote` bắt buộc ví dụ và chạy thử trên repo; đo trên repo thật trước khi bật luật mới | Giảm được bắt nhầm; luật vẫn là regex theo dòng (xem Giới hạn). AST mới dùng cho tool đọc code |
 | 6 | Phạm vi quá rộng | Chỉ Claude Code + git (không 5 IDE). Không đọc config của 10 linter. Không tự tìm code chết / trùng lặp ở core. Ngôn ngữ là module độc lập, chỉ thêm khi có dự án cần | Xong |
 | 7 | Rủi ro bảo mật | Không có `--deep`. Lệnh duy nhất lấy từ config là `linters` (mảng argv, không qua shell, tên file bắt đầu bằng `-` được thêm `./`); linter chạy với cấu hình của chính dự án (`.rubocop.yml`, `.eslintrc.js` có thể chứa code), như CI vẫn chạy. `.aiguard.yml` và file trạng thái `.git/aiguard-*` (ghi bằng file tạm + rename, từ chối symlink) được bảo vệ khỏi AI. `rules_dir` / `baseline` phải nằm trong repo. File cấu hình guard / hook / `.git/config` được bảo vệ khỏi AI qua Write/Edit và các lệnh ghi phổ biến qua Bash (đường dẫn chuẩn hoá `..`, symlink, không phân biệt hoa thường). AI không được tự chạy `aiguard init` / `promote` / `baseline --allow-grow`, không thêm `aiguard-allow` qua shell; MCP promote chỉ thêm luật mới và Claude Code luôn hỏi trước | Phần lớn; còn lỗ ở Giới hạn |
 
@@ -187,4 +218,8 @@ Luật cho version mà binary chưa có: thêm vào `.aiguard/rules/` của dự
 - Stop kiểm mọi file đã đổi: thời gian tăng theo số file (đo: 1.500 file đổi khoảng 0,26 giây).
 - Chỉ chạy trên macOS / Linux (hook git là shell script, đường dẫn kiểu POSIX). File không phải UTF-8 được đọc
   theo kiểu thay ký tự lỗi.
-- Outline / read_symbol dựa vào regex khai báo và thụt lề, không phải parser: code thụt lề lệch có thể cắt sai đoạn.
+- Outline / read_symbol của ngôn ngữ chưa có grammar (C#, Java, shell) dựa vào regex khai báo và thụt lề: code
+  thụt lề lệch có thể cắt sai đoạn.
+- References theo tên, không theo kiểu: hai method cùng tên ở hai class đều được tính (chỗ định nghĩa cho thấy
+  có mấy nơi khai báo). Template của Vue / ERB chưa được parse; gọi động (`send("na" + "me")`, `$obj->$m()`)
+  không thấy được.

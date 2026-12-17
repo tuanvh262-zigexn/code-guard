@@ -485,7 +485,8 @@ mod tests {
         }
     }
 
-    /// Mọi feature trong `default` của Cargo.toml phải có module tương ứng (và ngược lại).
+    /// Mọi feature trong `default` của Cargo.toml phải có module tương ứng (và ngược lại), trừ
+    /// feature chỉ có grammar AST.
     #[cfg(all(
         feature = "ruby",
         feature = "javascript",
@@ -503,6 +504,9 @@ mod tests {
             .filter(|(i, _)| i % 2 == 1)
             .map(|(_, s)| s)
             .collect();
+        // Feature chỉ bật grammar AST (`src/ast/`), chưa có module ngôn ngữ (luật, version).
+        const AST_ONLY_FEATURES: &[&str] = &["rust"];
+        features.retain(|f| !AST_ONLY_FEATURES.contains(f) || ids().contains(f));
         features.sort();
         let mut have = ids();
         have.sort();

@@ -9,7 +9,8 @@ Lớp chắn cho code do AI (Claude Code) viết. Cài một lần trên máy, d
 - **Không cho AI ăn gian test**: xoá test, bớt assertion, `skip` spec.
 - **Trước khi AI báo "xong"**: chạy linter CI của dự án (ccru, rubocop, eslint...) trên dòng vừa sửa, và hỏi các câu
   review theo vùng code bị chạm (endpoint mới thì ai gọi được, migration có khoá bảng không, fallback có lý do không...).
-- **Công cụ đọc code tiết kiệm token** cho AI (MCP): xem mục lục file, đọc đúng một hàm, tìm trong repo.
+- **Công cụ đọc code tiết kiệm token** cho AI (MCP): xem mục lục file, đọc đúng một hàm, tìm trong repo, tìm mọi chỗ
+  dùng một tên theo AST (tree-sitter, không tính comment / chuỗi) trước khi đổi tên / đổi chữ ký.
 
 **Chỉ áp cho code mới.** So với commit hiện tại (HEAD): code cũ có lỗi không bị báo, kể cả khi bạn sửa dòng bên cạnh.
 
@@ -248,6 +249,7 @@ workspaces:
 | `aiguard rules [--test]` | Liệt kê luật (và luật không chạy vì version); `--test` kiểm ví dụ bad/good của luật và checkpoint |
 | `aiguard promote --id .. --pattern .. --message .. --bad ..` | Biến lỗi review thành luật (`.aiguard/rules/promoted.yml`); có `--requires 'rails=>=6.1'`, `--paths`, `--exclude`, `--files`, `--scope`, `--dry-run` |
 | `aiguard hook <session-start\|pre-tool-use\|post-tool-use\|stop>` | Hook cho Claude Code |
+| `aiguard refs <TÊN> [--path P] [--limit N]` | Mọi chỗ dùng một tên theo AST (như `aiguard_references`) |
 | `aiguard serve` | MCP server (stdio) |
 | `aiguard setup [--no-hooks\|--no-mcp\|--uninstall]` | Cắm / gỡ MCP + hook Claude Code mức người dùng (mọi dự án) |
 | `aiguard update [--check]` | Cập nhật lên bản phát hành mới nhất |
@@ -261,14 +263,18 @@ workspaces:
 | `aiguard_check_changes` | Vi phạm mới của mọi file đã đổi |
 | `aiguard_review` | Câu hỏi review theo vùng rủi ro mà diff chạm tới (tham số `base` để so như PR) |
 | `aiguard_outline` | Mục lục file / thư mục (class, hàm kèm số dòng): thay cho đọc cả file |
-| `aiguard_read_symbol` | Đọc đúng thân một hàm / class theo tên |
+| `aiguard_read_symbol` | Đọc đúng thân một hàm / class theo tên (`find`, `User.find`, `Engine::check`) |
+| `aiguard_references` | Mọi chỗ dùng một tên theo AST, chỗ định nghĩa xếp trước (`[def]`); comment / chuỗi không tính. Gọi trước khi đổi tên / đổi chữ ký |
 | `aiguard_search` | Tìm chuỗi / regex trong repo, có giới hạn số kết quả: tìm hàm có sẵn, chỗ gọi |
 | `aiguard_promote_rule` | Thêm luật MỚI từ lỗi review (bắt buộc ví dụ bad, chạy thử trên repo trước; không sửa được luật đã có) |
 
-Ba tool đọc giúp AI tốn ít token hơn: xem outline rồi đọc đúng hàm cần sửa thay vì đọc cả file lớn.
+Các tool đọc giúp AI tốn ít token hơn: xem outline rồi đọc đúng hàm cần sửa thay vì đọc cả file lớn.
+Outline / read_symbol / references dùng parser tree-sitter cho Ruby, JavaScript, TypeScript (cả TSX), Vue / Svelte
+(khối `<script>`), Python, Go, PHP, Rust: khối đọc ra đúng kể cả khi thụt lề lệch. Ngôn ngữ khác (C#, Java,
+shell) dùng regex dòng khai báo cho outline / read_symbol; references chỉ xét file có grammar.
 
 `path` tương đối tính từ thư mục Claude chạy, tuyệt đối thì dùng thẳng; tool không có `path` (`check_changes`,
-`review`, `search`, `promote_rule`) nhận `repo` để chọn repo khi Claude chạy ở thư mục cha của nhiều repo.
+`review`, `search`, `references`, `promote_rule`) nhận `repo` để chọn repo khi Claude chạy ở thư mục cha của nhiều repo.
 
 ## Viết luật
 

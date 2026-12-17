@@ -1,3 +1,4 @@
+mod ast;
 mod baseline;
 mod bash;
 mod config;
@@ -123,6 +124,18 @@ enum Cmd {
     },
     /// Thêm / sửa luật trong <rules_dir>/promoted.yml từ lỗi bắt được khi review.
     Promote(Box<PromoteArgs>),
+    /// Mọi chỗ dùng một tên (class, hàm, hằng...) theo AST, không tính comment / chuỗi; chỗ định
+    /// nghĩa xếp trước. Dùng trước khi đổi tên / đổi chữ ký.
+    Refs {
+        /// Tên cần tìm, ví dụ `find_user`, `User.find` (lấy đoạn cuối).
+        name: String,
+        /// Chỉ tìm trong thư mục / file này (tương đối từ thư mục hiện tại).
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Số dòng kết quả tối đa (1..400).
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u16).range(1..=400))]
+        limit: u16,
+    },
     /// Hook cho Claude Code (đọc JSON từ stdin).
     Hook {
         #[arg(value_enum)]
@@ -416,6 +429,22 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             let outcome = promote::promote(&engine, def, dry_run, promote::Caller::User)?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
+        }
+        Cmd::Refs { name, path, limit } => {
+            let engine = Engine::load(&root)?;
+            let scope = match path {
+                Some(p) => {
+                    let abs = std::env::current_dir()?.join(&p);
+                    Some(engine.relative(&abs.to_string_lossy()).with_context(|| {
+                        format!("`{}` nằm ngoài repo {}", p.display(), engine.root.display())
+                    })?)
+                }
+                None => None,
+            };
+            println!(
+                "{}",
+                mcp::references_text(&engine, &name, scope.as_deref(), usize::from(limit))?
+            );
         }
         Cmd::Serve => mcp::serve(&root)?,
         Cmd::Hook { .. } | Cmd::Setup { .. } | Cmd::Update { .. } => {
