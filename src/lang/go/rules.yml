@@ -34,3 +34,233 @@ rules:
     examples:
       bad: ['	fmt.Println(x)']
       good: ['	fmt.Sprintf("%d", x)']
+
+  # --- Bảo mật (gosec) ------------------------------------------------------------
+  - id: go.security.shell-exec
+    category: security
+    languages: [go]
+    files: source
+    pattern: '\bexec\.Command(Context)?\(\s*(\w+\s*,\s*)?"(sh|bash|zsh|/bin/sh|/bin/bash|cmd|cmd\.exe)"\s*,\s*"(-c|/c|/C)"\s*,\s*([^")\s]|"[^"]*"\s*\+)'
+    message: Chạy lệnh qua shell với chuỗi ghép từ biến (gosec G204, chèn lệnh).
+    fix: Gọi thẳng chương trình với từng tham số riêng `exec.Command("git", "log", ref)`, không qua `sh -c`.
+    examples:
+      bad: ['	out, err := exec.Command("sh", "-c", "git log "+ref).Output()', '	cmd := exec.CommandContext(ctx, "bash", "-c", script)']
+      good: ['	out, err := exec.Command("git", "log", ref).Output()', '	cmd := exec.Command("sh", "-c", "ls -la")']
+
+  - id: go.security.sql-concat
+    category: security
+    languages: [go]
+    files: source
+    pattern: '\.(Query|QueryRow|Exec|Prepare)(Context|x)?\(\s*(\w+\s*,\s*)?(fmt\.Sprintf\(|"[^"]*"\s*\+)'
+    message: Câu SQL dựng bằng Sprintf / ghép chuỗi (gosec G201 / G202, SQL injection).
+    fix: Dùng placeholder (`?` / `$1`) và truyền giá trị làm tham số.
+    examples:
+      bad: ['	rows, err := db.Query(fmt.Sprintf("SELECT * FROM users WHERE id = %s", id))', '	_, err = tx.ExecContext(ctx, "DELETE FROM t WHERE id = " + id)']
+      good: ['	rows, err := db.Query("SELECT * FROM users WHERE id = ?", id)', '	return p.Get("amp;" + name)']
+
+  - id: go.security.weak-crypto
+    severity: warning
+    category: security
+    languages: [go]
+    files: source
+    pattern: '^\s*(import\s+)?(\w+\s+)?"crypto/(md5|sha1|des|rc4)"'
+    message: Dùng thuật toán mã hoá / băm yếu (gosec G401 / G501 / G502 / G503 / G505).
+    fix: Băm dùng crypto/sha256 trở lên, mã hoá dùng AES-GCM; md5 chỉ dùng cho checksum không liên quan bảo mật.
+    examples:
+      bad: ['	"crypto/md5"', 'import "crypto/sha1"', '	legacy "crypto/des"']
+      good: ['	"crypto/sha256"']
+
+  - id: go.security.file-permission
+    severity: warning
+    category: security
+    languages: [go]
+    files: source
+    pattern: '\bos\.(WriteFile|OpenFile|Chmod|Mkdir|MkdirAll)\(.*\b0o?(777|776|766|666)\b'
+    message: File / thư mục cho mọi người ghi (gosec G301 / G302 / G306).
+    fix: File dùng 0600 / 0644, thư mục 0750 / 0755.
+    examples:
+      bad: ['	err := os.WriteFile(path, data, 0666)', '	os.MkdirAll(dir, 0o777)']
+      good: ['	err := os.WriteFile(path, data, 0600)']
+
+  - id: go.http.no-timeout
+    severity: warning
+    category: reliability
+    languages: [go]
+    files: source
+    pattern: '\bhttp\.(Get|Post|PostForm|Head)\(|\bhttp\.Client\{\s*\}|\bhttp\.ListenAndServe(TLS)?\('
+    message: HTTP client / server mặc định không có timeout (gosec G107 / G114, noctx); đối tác chậm giữ goroutine mãi.
+    fix: 'Client: `&http.Client{Timeout: 10 * time.Second}` + `http.NewRequestWithContext`; server: `http.Server{ReadHeaderTimeout: ...}`.'
+    examples:
+      bad: ['	resp, err := http.Get(url)', '	client := &http.Client{}', '	log.Fatal(http.ListenAndServe(":8080", mux))']
+      good: ['	client := &http.Client{Timeout: 10 * time.Second}', '	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)']
+
+  # --- Lỗi (errcheck / errorlint) ------------------------------------------------
+  - id: go.errcheck.os-call
+    category: reliability
+    languages: [go]
+    requires: {golangci-lint: ">=0"}
+    pattern: '^\s*(defer\s+)?os\.(Remove|RemoveAll|Rename|Setenv|Unsetenv|Chdir|Mkdir|MkdirAll|WriteFile|Chmod|Chown|Symlink|Link|Truncate)\(.*\)\s*$'
+    message: Bỏ qua lỗi trả về của hàm os (errcheck, golangci-lint mặc định chặn).
+    fix: Kiểm `if err := os.Remove(p); err != nil { ... }`.
+    examples:
+      bad: ['	os.Remove(tmp)', '	defer os.RemoveAll(dir)']
+      good: ['	if err := os.Remove(tmp); err != nil {', '	err = os.MkdirAll(dir, 0o755)']
+
+  - id: go.errcheck.close
+    severity: warning
+    category: reliability
+    languages: [go]
+    files: source
+    pattern: '^\s*\w+(\.\w+)*\.Close\(\)\s*$'
+    message: Bỏ qua lỗi của Close (errcheck); với file ghi, lỗi flush lúc Close làm mất dữ liệu mà không biết.
+    fix: 'Kiểm lỗi Close: `if err := f.Close(); err != nil { ... }`; file chỉ đọc thì `defer f.Close()`.'
+    examples:
+      bad: ['	f.Close()', '	resp.Body.Close()']
+      good: ['	defer f.Close()', '	if err := w.Close(); err != nil {']
+
+  - id: go.ignored-error
+    severity: warning
+    category: reliability
+    languages: [go]
+    files: source
+    pattern: '^\s*(_|\w+\s*,\s*_)\s*:?=\s*(strconv\.(Atoi|Parse\w+)|json\.(Marshal\w*|Unmarshal)|url\.(Parse|ParseRequestURI|QueryUnescape|PathUnescape)|time\.(Parse\w*|LoadLocation)|filepath\.(Abs|Rel)|io\.ReadAll|ioutil\.ReadAll|os\.\w+|base64\.\w+\.DecodeString|hex\.DecodeString)\('
+    message: Bỏ lỗi bằng `_`; giá trị trả về sẽ là giá trị rỗng khi input sai và lỗi không ai biết.
+    fix: Kiểm lỗi; chỉ bỏ khi có lý do thật (ghi comment), ví dụ input là hằng đã kiểm.
+    examples:
+      bad: ['	n, _ := strconv.Atoi(r.URL.Query().Get("page"))', '	_ = json.Unmarshal(body, &v)', '	b, _ := json.Marshal(v)']
+      good: ['	n, err := strconv.Atoi(s)', '	var _ io.Reader = (*T)(nil)', '	_, _ = fmt.Fprintln(w, "ok")', '	_ = resp.Body.Close()', '	_ = c.Error(err)']
+
+  - id: go.error-compare
+    severity: warning
+    category: reliability
+    languages: [go]
+    requires: {go: ">=1.13"}
+    pattern: '\berr\w*\s*(==|!=)\s*(io\.(EOF|ErrUnexpectedEOF)|sql\.ErrNoRows|os\.Err\w+|fs\.Err\w+|context\.(Canceled|DeadlineExceeded)|redis\.Nil|gorm\.ErrRecordNotFound|[A-Za-z]\w*\.Err[A-Z]\w*)\b'
+    message: So sánh lỗi bằng `==` hỏng khi lỗi đã được bọc bằng %w (errorlint).
+    fix: Dùng `errors.Is(err, io.EOF)` / `errors.As`.
+    examples:
+      bad: ['	if err == io.EOF {', '	if err != sql.ErrNoRows {']
+      good: ['	if errors.Is(err, io.EOF) {', '	if err != nil {']
+
+  - id: go.errorf-no-wrap
+    severity: warning
+    category: reliability
+    languages: [go]
+    requires: {go: ">=1.13"}
+    pattern: '\bfmt\.Errorf\("[^"]*%[vs][^"]*"\s*,(.*,)?\s*err\s*\)'
+    not_pattern: '%w'
+    message: Bọc lỗi bằng %v / %s làm mất chuỗi lỗi gốc (errors.Is / As không thấy nữa, errorlint).
+    fix: 'Dùng %w: `fmt.Errorf("đọc config: %w", err)`.'
+    examples:
+      bad: ['	return fmt.Errorf("read config: %v", err)', '	return fmt.Errorf("user %d: %s", id, err)']
+      good: ['	return fmt.Errorf("read config: %w", err)', '	return fmt.Errorf("user %d: %w", id, err)']
+
+  - id: go.empty-error-branch
+    severity: warning
+    category: reliability
+    languages: [go]
+    pattern: '\bif\s+(\w+\s*:?=.*;\s*)?err\s*!=\s*nil\s*\{\s*(return\s+nil\s*)?\}'
+    message: 'Kiểm lỗi rồi bỏ qua / trả nil (staticcheck SA9003, nilerr): lỗi bị nuốt.'
+    fix: Trả lỗi lên trên hoặc log kèm ngữ cảnh; nếu cố ý bỏ, ghi lý do.
+    examples:
+      bad: ['	if err != nil {}', '	if err := f(); err != nil { return nil }']
+      good: ['	if err != nil { return err }']
+
+  # --- Luồng chương trình ---------------------------------------------------------
+  - id: go.panic
+    severity: warning
+    category: reliability
+    languages: [go]
+    files: source
+    exclude: ['cmd/**', '**/cmd/**', '**/main.go']
+    pattern: '^\s*panic\('
+    message: panic trong code thư viện làm sập cả tiến trình (và mọi request đang chạy).
+    fix: Trả error; chỉ panic cho lỗi lập trình không thể xảy ra (ghi rõ), hoặc lúc khởi động trong main.
+    examples:
+      bad: ['	panic(err)']
+      good: ['	return fmt.Errorf("parse: %w", err)']
+
+  - id: go.deep-exit
+    severity: warning
+    category: reliability
+    languages: [go]
+    files: source
+    exclude: ['cmd/**', '**/cmd/**', '**/main.go']
+    pattern: '\b(log\.Fatal(f|ln)?|os\.Exit)\('
+    message: 'Thoát tiến trình ngoài main (revive deep-exit): defer không chạy, caller không xử lý được.'
+    fix: Trả error lên main rồi mới thoát.
+    examples:
+      bad: ['	log.Fatalf("load: %v", err)', '	os.Exit(1)']
+      good: ['	return fmt.Errorf("load: %w", err)']
+
+  - id: go.context-todo
+    severity: warning
+    category: reliability
+    languages: [go]
+    files: source
+    pattern: '\bcontext\.TODO\(\)'
+    message: 'context.TODO() trong code thật: request bị huỷ / hết hạn không dừng được việc bên dưới.'
+    fix: Nhận ctx từ caller (tham số đầu tiên) và truyền xuống.
+    examples:
+      bad: ['	rows, err := db.QueryContext(context.TODO(), q)']
+      good: ['	rows, err := db.QueryContext(ctx, q)']
+
+  - id: go.vet.print-directive
+    category: correctness
+    languages: [go]
+    requires: {golangci-lint: ">=0"}
+    pattern: '\b(fmt\.(Print|Println|Sprint|Sprintln|Fprint|Fprintln)|log\.(Print|Println|Fatal|Fatalln|Panic|Panicln)|errors\.New|t\.(Error|Fatal|Log|Skip))\((\w+\s*,\s*)?"[^"]*%[-+#0-9.]*[vdsfqxXtTpeg]'
+    message: Hàm không định dạng nhưng chuỗi có `%` (go vet printf, golangci-lint mặc định chặn).
+    fix: Dùng bản có `f` (Printf, Errorf, t.Errorf...) hoặc bỏ `%`.
+    examples:
+      bad: ['	log.Println("user %d not found", id)', '	t.Error("got %v", got)', '	return errors.New("bad id %d")']
+      good: ['	log.Printf("user %d not found", id)', '	t.Errorf("got %v", got)']
+
+  - id: go.test.sleep
+    severity: warning
+    category: test
+    languages: [go]
+    files: test
+    pattern: '\btime\.Sleep\('
+    message: 'Test chờ bằng time.Sleep: chậm và chập chờn (flaky) trên CI.'
+    fix: Đồng bộ bằng channel / WaitGroup / fake clock, hoặc vòng thử có hạn.
+    examples:
+      bad: ['	time.Sleep(2 * time.Second)']
+      good: ['	<-done']
+
+  # --- API cũ (staticcheck SA1019) -----------------------------------------------
+  - id: go.deprecated.ioutil
+    severity: warning
+    category: version
+    languages: [go]
+    requires: {go: ">=1.16"}
+    pattern: '"io/ioutil"|\bioutil\.(ReadAll|ReadFile|WriteFile|ReadDir|TempFile|TempDir|NopCloser|Discard)\b'
+    message: io/ioutil đã bỏ từ Go 1.16 (staticcheck SA1019).
+    fix: Dùng io.ReadAll, os.ReadFile, os.WriteFile, os.ReadDir, os.CreateTemp, os.MkdirTemp, io.NopCloser, io.Discard.
+    examples:
+      bad: ['	"io/ioutil"', '	b, err := ioutil.ReadFile(p)']
+      good: ['	b, err := os.ReadFile(p)']
+
+  - id: go.deprecated.strings-title
+    severity: warning
+    category: version
+    languages: [go]
+    requires: {go: ">=1.18"}
+    pattern: '\bstrings\.Title\('
+    message: strings.Title đã bỏ từ Go 1.18 (sai với Unicode, SA1019).
+    fix: Dùng golang.org/x/text/cases `cases.Title(language.Und).String(s)`.
+    examples:
+      bad: ['	name := strings.Title(s)']
+      good: ['	name := cases.Title(language.Und).String(s)']
+
+  - id: go.deprecated.rand-seed
+    severity: warning
+    category: version
+    languages: [go]
+    requires: {go: ">=1.20"}
+    pattern: '\brand\.Seed\('
+    message: rand.Seed đã bỏ từ Go 1.20 (generator toàn cục tự gieo ngẫu nhiên, SA1019).
+    fix: Xoá rand.Seed; cần chuỗi lặp lại được thì `rand.New(rand.NewSource(seed))`.
+    examples:
+      bad: ['	rand.Seed(time.Now().UnixNano())']
+      good: ['	r := rand.New(rand.NewSource(seed))']
