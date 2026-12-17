@@ -41,6 +41,13 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
+            "name": "codeguard_review",
+            "description": "Câu hỏi review theo vùng rủi ro mà diff chạm tới (endpoint, code dùng chung, migration, fallback, gọi ngoài, cache, test, lockfile, hạ tầng). Dùng trước khi báo hoàn thành và khi review PR (truyền base, ví dụ origin/main).",
+            "inputSchema": {"type": "object", "properties": {
+                "base": {"type": "string", "description": "Ref gốc để so như diff của PR. Bỏ trống: working tree so với HEAD."}
+            }}
+        },
+        {
             "name": "codeguard_outline",
             "description": "Mục lục của file hoặc thư mục: các dòng khai báo class / module / hàm kèm số dòng. Dùng thay cho đọc cả file để tìm chỗ cần sửa.",
             "inputSchema": {"type": "object", "required": ["path"], "properties": {
@@ -205,6 +212,7 @@ impl Server {
                     report::for_agent(&new)
                 })
             }
+            "codeguard_review" => crate::review_text(engine, str_arg(a, "base")?.as_deref()),
             "codeguard_outline" => outline(engine, &rel_of("path")?),
             "codeguard_read_symbol" => read_symbol(engine, &rel_of("path")?, &required(a, "name")?),
             "codeguard_search" => {

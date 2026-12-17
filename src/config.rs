@@ -45,6 +45,9 @@ pub struct Config {
     /// Pre-commit cảnh báo file lớn hơn mức này hoặc file nhị phân.
     pub max_commit_bytes: u64,
     pub bash_guard: BashGuard,
+    /// Hook Stop hỏi AI các câu hỏi review khi diff chạm vùng rủi ro (mỗi checkpoint / file một lần).
+    /// Tắt riêng một checkpoint: `severity: {review.cache: off}`.
+    pub review_on_stop: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +149,7 @@ impl Default for Config {
             max_file_bytes: 1_000_000,
             max_commit_bytes: 5_000_000,
             bash_guard: BashGuard::default(),
+            review_on_stop: true,
         }
     }
 }

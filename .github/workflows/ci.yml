@@ -26,5 +26,6 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       # Core phải build sạch khi không bật module ngôn ngữ nào.
       - run: cargo clippy --locked --no-default-features -- -D warnings
+      - run: cargo run --locked --quiet --no-default-features -- rules --test
       - run: cargo test --locked
       - run: cargo run --locked --quiet -- rules --test

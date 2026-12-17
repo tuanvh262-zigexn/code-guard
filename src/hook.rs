@@ -313,6 +313,8 @@ fn stop_roots(cwd: &Path) -> Result<Vec<PathBuf>> {
 
 fn stop(cwd: &Path, input: &Value) -> Result<Option<Value>> {
     let mut errors: Vec<Finding> = Vec::new();
+    let mut questions = String::new();
+    let active = input.get("stop_hook_active").and_then(Value::as_bool) == Some(true);
     for root in stop_roots(cwd)? {
         let engine = Engine::load(&root)
             .with_context(|| format!("nạp cấu hình codeguard ở {}", root.display()))?;
@@ -328,9 +330,19 @@ fn stop(cwd: &Path, input: &Value) -> Result<Option<Value>> {
                 errors.push(f);
             }
         }
+        // Đã chặn một lần trong lượt này thì không hỏi thêm (tránh vòng lặp); để lượt sau.
+        if engine.cfg.review_on_stop && !active {
+            questions.push_str(&review_questions(&engine, &root, &prefix)?);
+        }
+    }
+    if errors.is_empty() && questions.is_empty() {
+        return Ok(None);
     }
     if errors.is_empty() {
-        return Ok(None);
+        return Ok(Some(json!({
+            "decision": "block",
+            "reason": format!("codeguard review: thay đổi chạm vùng rủi ro mà máy không tự kết luận được. Trả lời từng câu dưới đây bằng cách đọc code thật (sửa code nếu phát hiện lỗi), báo ngắn kết quả cho người dùng, rồi mới kết thúc. Mỗi câu chỉ hỏi một lần cho mỗi file.\n{questions}"),
+        })));
     }
     // Đã bị chặn một lần mà vẫn còn lỗi: cho dừng để tránh vòng lặp, báo cho người dùng.
     if input.get("stop_hook_active").and_then(Value::as_bool) == Some(true) {
@@ -338,10 +350,62 @@ fn stop(cwd: &Path, input: &Value) -> Result<Option<Value>> {
             "systemMessage": format!("codeguard: AI kết thúc khi còn {} vi phạm trong file đã đổi; người dùng cần xem lại (`codeguard check`). Pre-commit / CI chặn lỗi thường, còn `codeguard-allow` mới và test bị xoá chỉ hiện cảnh báo khi commit.", errors.len()),
         })));
     }
-    Ok(Some(json!({
-        "decision": "block",
-        "reason": format!("codeguard: còn {} vi phạm mới trong các file đã đổi. Sửa trước khi kết thúc:\n{}", errors.len(), report::for_agent(&errors)),
-    })))
+    let mut reason = format!(
+        "codeguard: còn {} vi phạm mới trong các file đã đổi. Sửa trước khi kết thúc:\n{}",
+        errors.len(),
+        report::for_agent(&errors)
+    );
+    if !questions.is_empty() {
+        reason.push_str(&format!(
+            "\n\nNgoài ra, tự review các điểm sau (đọc code thật, sửa nếu cần):\n{questions}"
+        ));
+    }
+    Ok(Some(json!({ "decision": "block", "reason": reason })))
+}
+
+/// File ghi các cặp (checkpoint, file) đã hỏi, trong thư mục git (không lẫn vào working tree).
+const REVIEW_STATE: &str = "codeguard-review-asked";
+
+/// Câu hỏi review cho những cặp (checkpoint, file) chưa hỏi; ghi nhớ để lượt sau không hỏi lại.
+/// Cặp không còn trong diff thì bỏ khỏi bộ nhớ (đổi lại sau này sẽ được hỏi lại).
+fn review_questions(engine: &Engine, root: &Path, prefix: &str) -> Result<String> {
+    let changes = engine.review_changes_worktree()?;
+    let hits: Vec<crate::review::Hit> = engine
+        .review_hits(&changes)
+        .into_iter()
+        .filter(|h| h.checkpoint.def.stop)
+        .collect();
+    let state = crate::git::git_path(root, REVIEW_STATE)?;
+    let asked: std::collections::BTreeSet<String> = match std::fs::read_to_string(&state) {
+        Ok(t) => t.lines().map(String::from).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(e) => return Err(e).with_context(|| format!("đọc {}", state.display())),
+    };
+    let key = |id: &str, f: &str| format!("{id}\t{f}");
+    let current: std::collections::BTreeSet<String> = hits
+        .iter()
+        .flat_map(|h| h.files.iter().map(|f| key(&h.checkpoint.def.id, f)))
+        .collect();
+    let fresh: Vec<crate::review::Hit> = hits
+        .into_iter()
+        .filter_map(|mut h| {
+            h.files
+                .retain(|f| !asked.contains(&key(&h.checkpoint.def.id, f)));
+            (!h.files.is_empty()).then_some(h)
+        })
+        .map(|mut h| {
+            for f in &mut h.files {
+                *f = format!("{prefix}{f}");
+            }
+            h
+        })
+        .collect();
+    if current != asked {
+        let lines: Vec<&str> = current.iter().map(String::as_str).collect();
+        std::fs::write(&state, lines.join("\n"))
+            .with_context(|| format!("ghi {}", state.display()))?;
+    }
+    Ok(crate::review::report(&fresh))
 }
 
 #[cfg(test)]
@@ -574,6 +638,46 @@ mod tests {
         let out = run_at(d.path(), Event::Stop, json!({}));
         assert!(out.contains("universal.bypass.codeguard-allow"), "{out}");
         assert!(out.contains("universal.test.removed"), "{out}");
+    }
+
+    #[test]
+    fn stop_hoi_review_mot_lan_cho_moi_file() {
+        let d = repo();
+        std::fs::create_dir_all(d.path().join("app/controllers")).unwrap();
+        std::fs::write(
+            d.path().join("app/controllers/application_controller.rb"),
+            "class ApplicationController\n  def f\n    request.format.html?\n  end\nend\n",
+        )
+        .unwrap();
+        let out = run_at(d.path(), Event::Stop, json!({}));
+        assert!(out.contains("\"block\""), "{out}");
+        assert!(out.contains("favicon.ico"), "{out}");
+        assert!(
+            out.contains("app/controllers/application_controller.rb"),
+            "{out}"
+        );
+        // Lượt sau, cùng thay đổi: không hỏi lại.
+        assert_eq!(run_at(d.path(), Event::Stop, json!({})), "");
+        // Thêm fallback mới ở file khác: chỉ hỏi phần mới.
+        std::fs::write(
+            d.path().join("app/a.rb"),
+            "def f\n  x = g rescue nil\n  y = h || 0\nend\n",
+        )
+        .unwrap();
+        let out = run_at(d.path(), Event::Stop, json!({}));
+        assert!(out.contains("app/a.rb"), "{out}");
+        assert!(!out.contains("favicon.ico"), "{out}");
+        // Đã chặn một lần trong lượt (stop_hook_active) thì không hỏi thêm.
+        std::fs::write(d.path().join("config.ru"), "run App\n").unwrap();
+        std::fs::create_dir_all(d.path().join("db/migrate")).unwrap();
+        std::fs::write(d.path().join("db/migrate/1_a.rb"), "x = 1\n").unwrap();
+        assert_eq!(
+            run_at(d.path(), Event::Stop, json!({"stop_hook_active": true})),
+            ""
+        );
+        // Tắt bằng cấu hình.
+        std::fs::write(d.path().join(".codeguard.yml"), "review_on_stop: false\n").unwrap();
+        assert_eq!(run_at(d.path(), Event::Stop, json!({})), "");
     }
 
     #[test]

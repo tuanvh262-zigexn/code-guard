@@ -1,0 +1,257 @@
+# Checkpoint review: những điểm máy không tự kết luận được (danh tính người gọi, IDOR, spec, chi phí
+# hạ tầng...). Khi diff chạm đúng vùng, hook Stop đưa câu hỏi cho AI tự trả lời trước khi kết thúc;
+# `codeguard review` in cả danh sách (dùng khi review PR).
+#
+# Kích hoạt: file đổi khớp `paths` (glob) và, nếu có `pattern`, số chỗ khớp regex trong file tăng so
+# với bản trước. `files`: all | source | test. `stop: false` = chỉ hiện trong `codeguard review`.
+# Ví dụ: `hit` / `miss` là đường dẫn; checkpoint có `pattern` thì viết `đường dẫn :: dòng thêm mới`.
+# Câu hỏi rút từ quy trình review PR (lens security / correctness / fallback / performance / infra).
+checkpoints:
+  - id: review.shared-path
+    lens: correctness
+    title: Code chạy trên mọi request (controller gốc, middleware, layout, concern)
+    paths:
+      - '**/application_controller.*'
+      - '**/base_controller.*'
+      - '**/app_controller.*'
+      - '**/controllers/concerns/**'
+      - '**/middleware/**'
+      - '**/middlewares/**'
+      - '**/middleware.*'
+      - '**/layouts/**'
+      - '**/application_helper.*'
+      - '**/_app.*'
+      - '**/_document.*'
+      - '**/base_resolver*'
+      - '**/application_job.*'
+      - '**/base_job.*'
+    files: source
+    exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**']
+    questions:
+      - 'Liệt kê request "rác" đi tới đây (xem route wildcard / catch-all): /favicon.ico, đuôi lạ (.php, .ico, .json), HEAD / OPTIONS, bot xem trước link, crawler, trang 404 / lỗi, request không cookie / session, Accept / User-Agent / Referer rỗng.'
+      - 'Mỗi giá trị đọc từ framework / request (format, referer, user_agent, params, cookies, session, current_user, header, cấu hình theo môi trường, find_by / first, cache get) có trả nil (hoặc kiểu khác: Array, "") được không ở version trong lockfile? Đọc source thư viện, không đoán theo tên hàm.'
+      - 'Gọi method trên giá trị có thể nil ở đường dùng chung = lỗi 500 hàng loạt ngay sau release. Repo đã phòng đúng giá trị này ở chỗ khác chưa (grep `try(`, `&.`, `.presence`)? Code mới phải theo cùng cách. Test có stub giá trị đó bằng double luôn có giá trị không?'
+      - 'Chi phí thêm nhân với lưu lượng toàn site: có query DB / gọi ra ngoài / cache mới trên đường này không?'
+    examples:
+      hit: ['app/controllers/application_controller.rb', 'app/views/layouts/application.html.erb', 'src/middleware.ts']
+      miss: ['app/controllers/users_controller.rb', 'spec/controllers/application_controller_spec.rb']
+
+  - id: review.entry-point
+    lens: security
+    title: Endpoint / route / mutation / webhook mới hoặc sửa
+    paths:
+      - '**/routes.rb'
+      - '**/routes/**'
+      - '**/router.*'
+      - '**/urls.py'
+      - '**/*_controller.*'
+      - '**/*Controller.*'
+      - '**/controllers/**'
+      - '**/views.py'
+      - '**/handlers/**'
+      - '**/mutations/**'
+      - '**/resolvers/**'
+      - '**/webhooks/**'
+      - '**/api/**'
+    files: source
+    exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**']
+    questions:
+      - 'Ai gọi được? Bằng chứng danh tính hợp lệ: session đăng nhập / current_user, giá trị server lưu ở bước trước, token đúng mục đích. KHÔNG phải bằng chứng: X-Requested-With, Origin, Referer, User-Agent, header CSRF chỉ "có mặt", hidden field (curl đặt được hết).'
+      - 'CSRF có chặn thật không? `protect_from_forgery` mặc định (Rails 3.2, và :null_session của Rails 4+) chỉ reset session rồi VẪN chạy action: action không đọc session là không được bảo vệ. Môi trường test tắt CSRF nên test 403 không chứng minh gì.'
+      - 'Mỗi bản ghi tìm theo giá trị client gửi (id, key, token, email, tel) có giới hạn theo người gọi không (IDOR)? Key ngắn / đoán được / id tự tăng không được nhận thô; ưu tiên trạng thái lưu phía server.'
+      - 'Nếu token là lớp bảo vệ duy nhất: không giả được (≥128 bit ngẫu nhiên hoặc mã hoá có xác thực), chỉ một mục đích, có hạn, dùng một lần khi có tác dụng phụ, không lộ qua URL / log / Referer / analytics.'
+      - 'Gọi lặp N lần, bằng dữ liệu người khác thì sao: gửi PII cho bên thứ ba, gửi mail / SMS, tiền / điểm, ăn hạn mức chung, ghi đè bản ghi? Endpoint công khai có tác dụng phụ cần giới hạn tần suất.'
+      - 'Đầu vào tới chỗ nguy hiểm: SQL nội suy, query search engine chưa escape, html_safe / raw / innerHTML, redirect mở, mass assignment, upload (loại / cỡ), SSRF. Response / log có lộ PII, hay cho dò "có / không tồn tại" qua mã lỗi khác nhau?'
+      - 'Màn admin / quản lý: kiểm quyền ở MỌI action, không chỉ ẩn menu.'
+    examples:
+      hit: ['config/routes.rb', 'app/controllers/api/applies_controller.rb', 'app/graphql/mutations/create_apply.rb', 'src/pages/api/login.ts']
+      miss: ['app/models/user.rb', 'spec/requests/api/applies_spec.rb']
+
+  - id: review.migration
+    lens: db
+    title: Migration / schema / SQL
+    paths:
+      - '**/db/migrate/**'
+      - '**/migrations/**'
+      - '**/migration/**'
+      - '**/alembic/versions/**'
+      - '**/*.sql'
+      - '**/schema.rb'
+      - '**/structure.sql'
+      - '**/schema.prisma'
+    questions:
+      - 'Bảng có lớn / nóng (đọc ghi liên tục) không? ALTER, kể cả ALGORITHM=INSTANT, vẫn chờ metadata lock: một SELECT / transaction dài làm mọi query sau xếp hàng, site đứng. Chạy giờ vắng, đặt lock_wait_timeout ngắn, kiểm transaction dài trước.'
+      - 'Có TRUNCATE / DELETE hàng loạt / ghi lại cả bảng mà web đang đọc không? Dùng bảng swap hoặc xoá theo lô.'
+      - 'Cột / index mới đã đối chiếu query thật chưa; where / order mới trên dữ liệu lớn có index không?'
+      - 'Schema dump (schema.rb / structure.sql / type GraphQL) khớp migration; rollback được; thứ tự deploy an toàn khi nhiều service dùng chung DB (migration trước, hay code chịu được cả schema cũ lẫn mới)?'
+      - 'Ghi vào primary, không vào replica; đọc ngay sau khi ghi mà đọc từ replica sẽ thấy dữ liệu cũ.'
+    examples:
+      hit: ['db/migrate/20261217000000_add_memo_to_applies.rb', 'db/schema.rb', 'sql/cleanup.sql']
+      miss: ['app/models/apply.rb']
+
+  - id: review.dependency
+    lens: dependency
+    title: Đổi version thư viện (lockfile / manifest)
+    paths:
+      - '**/Gemfile'
+      - '**/Gemfile.lock'
+      - '**/*.gemspec'
+      - '**/package.json'
+      - '**/package-lock.json'
+      - '**/yarn.lock'
+      - '**/pnpm-lock.yaml'
+      - '**/go.mod'
+      - '**/go.sum'
+      - '**/requirements*.txt'
+      - '**/poetry.lock'
+      - '**/pyproject.toml'
+      - '**/Pipfile.lock'
+      - '**/composer.json'
+      - '**/composer.lock'
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+    questions:
+      - 'Version mới đổi hành vi gì mà code đang dựa vào (key session, cấu trúc dữ liệu, giá trị trả về, filter, mặc định)? Đọc CHANGELOG / source của đúng version mới, không đoán.'
+      - 'Code sửa theo hành vi mới: còn sót đường fallback sang hành vi cũ, key cũ không? Có test cho đúng trường hợp đã đổi chưa?'
+      - 'Version mới có CVE đã biết, có kéo thêm thư viện con lạ không?'
+    examples:
+      hit: ['Gemfile.lock', 'frontend/package.json', 'go.sum']
+      miss: ['Gemfile.lock.md', 'app/models/package.rb']
+
+  - id: review.tests
+    lens: test
+    title: Test mới hoặc sửa
+    paths:
+      - '**/spec/**'
+      - '**/test/**'
+      - '**/tests/**'
+      - '**/__tests__/**'
+      - '**/*_test.*'
+      - '**/*.test.*'
+      - '**/*.spec.*'
+      - '**/test_*.py'
+    questions:
+      - 'Test có gọi ra dịch vụ thật không (cloud storage, Pub/Sub, mail, chat, API đối tác, BigQuery, search engine)? Phải stub / mock hoặc emulator, không dùng credential thật.'
+      - 'Stub / double có trả được giá trị mà object thật trả (nil, rỗng, lỗi) không? Double lúc nào cũng có giá trị thì không bắt được lỗi nil.'
+      - 'Không sửa assert chỉ để khớp output mới. Có phủ trường hợp biên / bất thường đến được không? Sửa bug thì có test fail trước khi sửa không?'
+    examples:
+      hit: ['spec/models/user_spec.rb', 'src/app.test.ts', 'pkg/api/handler_test.go', 'tests/test_api.py']
+      miss: ['app/models/user.rb', 'src/testing.ts']
+
+  - id: review.fallback
+    lens: fallback
+    title: Giá trị mặc định / nuốt lỗi mới
+    files: source
+    pattern: '\brescue\b|\bexcept\b|\bcatch\s*[({]|\|\||\?\?|\.fetch\(|\.presence\b|&\.|\.try\(|\bunwrap_or|\bor_else\b|getOrDefault|\.get\(\s*[^),]+,'
+    exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**', '**/*.md', '**/*.txt', '**/*.lock', '**/*-lock.json', '**/*.min.js']
+    questions:
+      - 'Liệt kê MỌI giá trị mặc định / chỗ nuốt lỗi mới, kể cả cái cũ nằm trên dòng vừa sửa: `|| x`, `??`, `fetch(k, x)`, `&.` / `try` / `.presence`, to_i / to_s để hút nil, rescue / except / catch trả rỗng / 0 / false, nhánh else đoán giá trị.'
+      - 'Mỗi cái chỉ được giữ khi CẢ HAI đúng: (1) chỉ ra được input / trạng thái thật đi tới đó (cột nullable nào, API nào trả rỗng, bản ghi cũ nào thiếu trường); (2) spec nói khi đó phải làm gì và giá trị mặc định đúng như vậy. "Phòng khi", "cho chắc" không phải lý do.'
+      - 'Không thoả thì xoá, để lỗi nổi lên (hoặc raise lỗi rõ ngữ cảnh). Rescue thật sự cần: bắt lớp lỗi hẹp nhất, log / báo lỗi kèm ngữ cảnh, không làm caller tưởng thành công; lỗi của hệ thống ngoài không được biến thành "không có dữ liệu" mà không báo.'
+      - 'Ngược lại: trước khi bỏ một `&.` / `try`, chứng minh giá trị không thể nil (schema NOT NULL, source framework đúng version).'
+    examples:
+      hit: ['app/models/user.rb :: name = params[:name] || "guest"', 'src/api.ts :: const n = res.count ?? 0', 'app/services/a.rb :: x = call rescue nil']
+      miss: ['README.md :: a || b', 'app/models/user.rb :: name = params.require(:name)']
+
+  - id: review.external-call
+    lens: performance
+    title: Gọi HTTP / dịch vụ bên ngoài
+    files: source
+    pattern: 'Net::HTTP|Faraday|HTTParty|RestClient|Typhoeus|URI\.open|\brequests\.(get|post|put|patch|delete|request)\(|\bhttpx\.|\baxios\b|\bfetch\(|http\.(Get|Post|NewRequest)|Guzzle|curl_exec'
+    exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**', '**/*.md', '**/*.txt']
+    questions:
+      - 'Có timeout (mở kết nối và đọc) không, và nó có thực sự áp dụng ở version runtime / thư viện này không?'
+      - 'Đối tác chậm (không phải chết) thì sao: số worker bị giữ nhân thời gian chờ có làm sập site không? Retry có giới hạn và backoff không?'
+      - 'Lỗi / dữ liệu rỗng xử lý thế nào (báo lỗi, không nuốt)? Chi phí mỗi lần gọi, hạn mức dùng chung với service khác, số lần gọi mỗi request.'
+    examples:
+      hit: ['app/services/partner.rb :: res = Net::HTTP.post(uri, body)', 'src/client.ts :: const r = await fetch(url)']
+      miss: ['app/services/partner.rb :: res = cache.read(key)']
+
+  - id: review.cache
+    lens: performance
+    title: Cache mới hoặc đổi key
+    files: source
+    pattern: 'Rails\.cache|\bcache\.(get|set|fetch|write|read)\b|\bredis\.(get|set|setex|hset|incr)\b|memcache|Cache-Control|lru_cache|@cache\b'
+    exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**', '**/*.md', '**/*.txt']
+    questions:
+      - 'Key có lấy từ input người dùng không (số key không giới hạn sẽ đẩy mọi thứ khác ra khỏi cache dùng chung)? Key có đủ chiều (ngày, service, thiết bị, người dùng)?'
+      - 'Có cache lỗi / kết quả rỗng như thành công không? TTL so với độ tươi dữ liệu; nhiều request cùng tính lại khi key nóng hết hạn?'
+      - 'Trang có dữ liệu cá nhân không được để CDN / proxy cache.'
+    examples:
+      hit: ['app/models/a.rb :: Rails.cache.fetch(["count", params[:q]]) { count }']
+      miss: ['app/models/a.rb :: count = compute(params[:q])']
+
+  - id: review.db-query
+    lens: performance
+    title: Query DB mới
+    files: source
+    pattern: '\.where\(|\.find_by\b|\.joins\(|\.includes\(|\bSELECT\s|\.objects\.(filter|get|all)\(|\.find(One|Many|All)\(|\.query\('
+    exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**', '**/*.md', '**/*.txt', '**/db/migrate/**']
+    questions:
+      - 'Có query trong vòng lặp / mỗi dòng của view (N+1) không? Gom thành một query `where(id: [...])` / preload.'
+      - 'where / order mới trên bảng lớn có index không (xem schema)? `.all` / `.each` trên bảng lớn phải đi theo lô.'
+      - 'Đoạn này chạy ở đâu, bao nhiêu lần: trang danh sách, API gọi mỗi lần đổi filter, batch? Nhân chi phí với lưu lượng.'
+    examples:
+      hit: ['app/views/a.rb :: users.each { |u| Profile.find_by(user_id: u.id) }']
+      miss: ['app/views/a.rb :: users.each { |u| puts u.name }']
+
+  - id: review.batch
+    lens: performance
+    title: Batch / job / import / cron
+    paths:
+      - '**/jobs/**'
+      - '**/workers/**'
+      - '**/batch/**'
+      - '**/batches/**'
+      - '**/lib/tasks/**'
+      - '**/*.rake'
+      - '**/schedule.rb'
+      - '**/crontab*'
+      - '**/importers/**'
+    files: source
+    exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**']
+    questions:
+      - 'Batch dùng chung DB / cache / search với web: chạy lúc nào so với giờ cao điểm? Kích thước lô, nghỉ giữa lô, khoá và tải đặt lên tài nguyên chung.'
+      - 'Chạy lại / chạy trùng (job retry, cron chồng nhau, message gửi lại) có an toàn (idempotent) không?'
+      - 'Bộ nhớ: có nạp toàn bộ bản ghi / dựng mảng lớn không (đi theo lô / stream)? Lỗi giữa chừng để lại dữ liệu dở dang không?'
+    examples:
+      hit: ['app/jobs/import_job.rb', 'lib/tasks/cleanup.rake', 'config/schedule.rb']
+      miss: ['app/models/job.rb']
+
+  - id: review.infra
+    lens: infra
+    title: Hạ tầng / deploy / CI
+    paths:
+      - '**/*.tf'
+      - '**/*.tfvars'
+      - '**/Dockerfile*'
+      - '**/docker-compose*.y*ml'
+      - '**/k8s/**'
+      - '**/helm/**'
+      - '**/.github/workflows/**'
+      - '**/cloudbuild*.y*ml'
+      - '**/nginx*.conf'
+      - '**/ansible/**'
+      - '**/playbooks/**'
+      - '**/serverless.y*ml'
+      - '**/app.yaml'
+    questions:
+      - 'Quyền tối thiểu (IAM, service account, bucket ACL, firewall, security group): có gì vô tình thành công khai không?'
+      - 'Bí mật lấy từ Secret Manager / biến môi trường, không viết thẳng, không in ra log build?'
+      - 'Tài nguyên dùng chung (DB, cache, load balancer, CDN, WAF) bị ảnh hưởng thế nào, ai khác đang dùng? Có cách rollback nhanh không?'
+    examples:
+      hit: ['infra/main.tf', 'Dockerfile', '.github/workflows/ci.yml', 'deploy/nginx.conf']
+      miss: ['docs/infra.md']
+
+  - id: review.scope
+    lens: scope
+    title: Phạm vi thay đổi so với yêu cầu
+    paths: ['**']
+    stop: false
+    questions:
+      - 'Diff có làm đúng yêu cầu gốc (nguyên văn của khách / issue), không làm thêm ngoài phạm vi? Thiết kế / mô tả PR là diễn giải của người viết, có thể sai: đối chiếu lại với nguyên văn.'
+      - 'Thay đổi bị revert / bỏ giữa chừng mà mô tả PR vẫn nhắc? Có chỗ phải đổi song song (repo / service khác dùng chung bảng, API, hàng đợi) mà chưa đổi?'
+      - 'Thứ tự release an toàn chưa (bảng / migration trước code dùng nó; hai bên tương thích trong lúc deploy)?'
+    examples:
+      hit: ['app/models/user.rb', 'README.md']
+      miss: []

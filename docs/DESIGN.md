@@ -16,6 +16,7 @@ src/
   hook.rs        hook Claude Code: PreToolUse / PostToolUse / Stop
   bash.rs        chặn lệnh shell nguy hiểm (phân tích token)
   mcp.rs         MCP server stdio: tool guard + tool đọc tiết kiệm token (outline, read_symbol, search)
+  review.rs      checkpoint review: vùng rủi ro máy không kết luận được -> câu hỏi cho AI / người review
   promote.rs     lỗi review -> luật
   init.rs        cắm vào dự án: hỏi ngôn ngữ, tìm version, gộp hook / MCP
   report.rs      định dạng cho người / cho AI
@@ -24,13 +25,35 @@ src/
     ruby/        mod.rs (ngôn ngữ, tìm version) + rules.yml
     javascript/  python/  go/  php/
 rules/universal.yml   luật chung mọi ngôn ngữ
+rules/review.yml      checkpoint review chung
 ```
 
 ## Core và module ngôn ngữ
 
 - **Core** chạy cho mọi dự án: hook, baseline, chặn lệnh shell, MCP, luật chung (`rules/universal.yml`: bí mật,
-  conflict marker, code bị lược "... existing code ...", tắt lint, tắt test, tắt TLS, ký tự bidi, đường dẫn home)
-  và kiểm tra của engine (bảng dưới).
+  conflict marker, code bị lược "... existing code ...", tắt lint, tắt test, tắt TLS, ký tự bidi, đường dẫn home,
+  token sinh bằng random yếu, băm bí mật bằng MD5/SHA1, so token bằng `==`, CORS `*`, cookie thiếu secure, cờ bỏ
+  qua xác thực, TRUNCATE / DELETE / UPDATE không WHERE, ALTER TABLE, test gọi dịch vụ thật, comment "phòng khi",
+  comment kể lịch sử sửa / cách làm tạm / code bị comment lại), kiểm tra của engine (bảng dưới) và checkpoint
+  review (`rules/review.yml`).
+
+### Luật và checkpoint review
+
+Luật bắt cái nhận ra được từ một dòng. Phần lớn lỗi thật lại nằm ở chỗ máy không kết luận được: endpoint mới có
+kiểm danh tính người gọi không, giá trị framework có thể nil trên request rác không, fallback có input thật và spec
+không, ALTER có khoá bảng nóng không. Những chỗ đó thành **checkpoint**: vùng (glob `paths`, tuỳ chọn regex
+`pattern` chỉ tính chỗ thêm mới) + câu hỏi của lens tương ứng. Diff chạm vùng thì:
+
+- hook Stop chặn một lần, đưa câu hỏi để AI đọc lại code thật và sửa trước khi báo xong. Các cặp (checkpoint, file)
+  đã hỏi ghi ở `.git/codeguard-review-asked`, không hỏi lại; cặp không còn trong diff thì quên (đổi lại sẽ hỏi lại).
+  `stop_hook_active` (đã chặn trong lượt) thì không hỏi thêm, nên không có vòng lặp. Có vi phạm error thì câu hỏi đi
+  kèm danh sách lỗi.
+- `codeguard review --base <ref>` / MCP `codeguard_review` in cả danh sách (kể cả checkpoint `stop: false` như phạm
+  vi thay đổi) để dùng khi review PR.
+
+Câu hỏi chung lấy từ quy trình review PR thực tế (security 13 điểm, đường dùng chung / request rác / giá trị nil,
+fallback 2 điều kiện, performance, DB, infra). Thứ riêng của một hệ thống (bảng nóng cụ thể, search engine, WAF)
+viết ở checkpoint của dự án, không đưa vào core.
 - **Module ngôn ngữ** (`src/lang/<id>/`) gồm: bảng ngôn ngữ (đuôi file, comment, file test, regex khai báo cho
   outline), bộ luật riêng (id bắt đầu bằng `rule_prefix` của module, có test kiểm), hàm tìm version.
 

@@ -164,3 +164,29 @@ fn hook_pre_tool_use_loi_thi_chan() {
     let o = child.wait_with_output().unwrap();
     assert_eq!(o.status.code(), Some(2));
 }
+
+#[test]
+fn review_theo_nhanh_nhu_diff_cua_pr() {
+    let d = repo();
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-qm", "init"]);
+    git(d.path(), &["branch", "-M", "main"]);
+    git(d.path(), &["checkout", "-qb", "feature"]);
+    write(d.path(), "config/routes.rb", "get '/x', to: 'x#show'\n");
+    write(
+        d.path(),
+        "app/models/u.rb",
+        "def n\n  name || 'guest'\nend\n",
+    );
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-qm", "feature"]);
+    let o = codeguard(d.path(), &["review", "--base", "main"]);
+    let t = text(&o);
+    assert!(o.status.success(), "{t}");
+    assert!(t.contains("config/routes.rb"), "{t}");
+    assert!(t.contains("IDOR"), "{t}");
+    assert!(t.contains("app/models/u.rb"), "{t}");
+    // Không có thay đổi so với chính nó.
+    let t = text(&codeguard(d.path(), &["review", "--base", "HEAD"]));
+    assert!(t.contains("0 file đổi"), "{t}");
+}

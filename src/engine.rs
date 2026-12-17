@@ -2,6 +2,7 @@
 
 use crate::config::{Config, Level, inside_repo};
 use crate::finding::{Finding, Severity, fingerprint, subtract};
+use crate::review::{self, Checkpoint, Hit};
 use crate::rule::{self, Rule, Stage};
 use crate::workspace::{self, Workspace};
 use crate::{baseline::Baseline, git, lang};
@@ -26,6 +27,15 @@ pub struct Engine {
     sensitive_allow: GlobSet,
     pub bash_allow: Vec<Regex>,
     pub bash_deny: Vec<(Regex, String)>,
+    /// Checkpoint review (chung + module + dự án), đã bỏ cái bị tắt bằng `severity: off`.
+    pub checkpoints: Vec<Checkpoint>,
+}
+
+/// Một file đổi để xét checkpoint: đường dẫn, nội dung mới, nội dung cũ (`None` = không có / không đọc).
+pub struct ReviewChange {
+    pub path: String,
+    pub new: Option<String>,
+    pub old: Option<String>,
 }
 
 /// Nội dung file trên đĩa.
@@ -216,8 +226,10 @@ impl Engine {
             }
         }
         let mut rules = rule::parse_file(lang::UNIVERSAL_RULES, "universal")?;
+        let mut checkpoints = review::parse_file(lang::REVIEW_CHECKPOINTS, "review")?;
         for m in &used {
             rules.extend(rule::parse_file(m.rules, m.id)?);
+            checkpoints.extend(review::parse_file(m.rules, m.id)?);
         }
         let rules_dir = inside_repo(&cfg.rules_dir, "rules_dir")?;
         let dir = root.join(&rules_dir);
@@ -233,7 +245,9 @@ impl Engine {
             for f in files {
                 let name = f.file_name().map(|n| n.to_string_lossy().into_owned());
                 let origin = format!("{rules_dir}/{}", name.unwrap_or_default());
-                rules.extend(rule::parse_file(&std::fs::read_to_string(&f)?, &origin)?);
+                let text = std::fs::read_to_string(&f)?;
+                rules.extend(rule::parse_file(&text, &origin)?);
+                checkpoints.extend(review::parse_file(&text, &origin)?);
             }
         }
         let mut seen = std::collections::HashMap::new();
@@ -242,6 +256,18 @@ impl Engine {
                 bail!("trùng id luật `{}` ở {} và {}", r.def.id, prev, r.origin);
             }
         }
+        let mut seen_cp = std::collections::HashMap::new();
+        for c in &checkpoints {
+            if let Some(prev) = seen_cp.insert(c.def.id.clone(), c.origin.clone()) {
+                bail!(
+                    "trùng id checkpoint `{}` ở {} và {}",
+                    c.def.id,
+                    prev,
+                    c.origin
+                );
+            }
+        }
+        checkpoints.retain(|c| cfg.level_for(&c.def.id) != Some(Level::Off));
         // Áp mức trong config: off bỏ luật, warning/error ghi đè.
         rules.retain(|r| cfg.level_for(&r.def.id) != Some(Level::Off));
         for r in &mut rules {
@@ -281,7 +307,104 @@ impl Engine {
             cfg,
             rules,
             workspaces,
+            checkpoints,
         })
+    }
+
+    /// Checkpoint review bị kích hoạt bởi các thay đổi (bỏ file trong `ignore`).
+    pub fn review_hits(&self, changes: &[ReviewChange]) -> Vec<Hit<'_>> {
+        self.checkpoints
+            .iter()
+            .filter_map(|c| {
+                let files: Vec<String> = changes
+                    .iter()
+                    .filter(|ch| !self.is_ignored(&ch.path))
+                    .filter(|ch| c.hits(&ch.path, ch.new.as_deref(), ch.old.as_deref()))
+                    .map(|ch| ch.path.clone())
+                    .collect();
+                (!files.is_empty()).then_some(Hit {
+                    checkpoint: c,
+                    files,
+                })
+            })
+            .collect()
+    }
+
+    /// File cần đọc nội dung để xét `pattern` (có checkpoint dùng regex phủ đường dẫn này).
+    fn review_needs_text(&self, rel: &str) -> bool {
+        !self.is_ignored(rel)
+            && self
+                .checkpoints
+                .iter()
+                .any(|c| c.needs_text() && c.covers(rel))
+    }
+
+    /// Thay đổi trong working tree so với HEAD, để xét checkpoint.
+    pub fn review_changes_worktree(&self) -> Result<Vec<ReviewChange>> {
+        let changes = git::changed_files(&self.root)?;
+        let bases: Vec<Option<String>> = changes
+            .iter()
+            .map(|c| c.base.clone().filter(|_| self.review_needs_text(&c.path)))
+            .collect();
+        let olds = self.head_blobs(&bases)?;
+        let mut out = Vec::new();
+        for (c, old) in changes.into_iter().zip(olds) {
+            let new = if c.deleted || !self.review_needs_text(&c.path) {
+                None
+            } else {
+                match self.read_source(&c.path)? {
+                    Source::Text(t) => Some(t),
+                    _ => None,
+                }
+            };
+            out.push(ReviewChange {
+                path: c.path,
+                new,
+                old,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Thay đổi của nhánh hiện tại so với điểm rẽ nhánh từ `base` (như diff của PR).
+    pub fn review_changes_range(&self, base: &str) -> Result<Vec<ReviewChange>> {
+        let (mb, changes) = git::range_changes(&self.root, base)?;
+        let mut specs = Vec::new();
+        for c in &changes {
+            if self.review_needs_text(&c.path) {
+                if !c.deleted {
+                    specs.push(format!("HEAD:{}", c.path));
+                }
+                if let Some(b) = &c.base {
+                    specs.push(format!("{mb}:{b}"));
+                }
+            }
+        }
+        let mut blobs = git::blobs(&self.root, &specs)?.into_iter();
+        let mut out = Vec::new();
+        for c in changes {
+            let (mut new, mut old) = (None, None);
+            if self.review_needs_text(&c.path) {
+                if !c.deleted {
+                    new = blobs
+                        .next()
+                        .context("git cat-file thiếu kết quả")?
+                        .map(decode);
+                }
+                if c.base.is_some() {
+                    old = blobs
+                        .next()
+                        .context("git cat-file thiếu kết quả")?
+                        .map(decode);
+                }
+            }
+            out.push(ReviewChange {
+                path: c.path,
+                new,
+                old,
+            });
+        }
+        Ok(out)
     }
 
     /// Workspace sâu nhất chứa file.

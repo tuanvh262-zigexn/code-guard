@@ -101,6 +101,9 @@ fn all_stages() -> Vec<Stage> {
 pub struct RuleFile {
     #[serde(default)]
     pub rules: Vec<RuleDef>,
+    /// Checkpoint review (xem `review.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpoints: Vec<crate::review::CheckpointDef>,
 }
 
 pub struct Rule {
@@ -131,7 +134,7 @@ impl Rule {
             bail!("luật trong {origin} thiếu id hoặc message");
         }
         for l in &def.languages {
-            if l != "*" && crate::lang::by_id(l).is_none() {
+            if l != "*" && !crate::lang::is_known_language(l) {
                 bail!("{}: ngôn ngữ không tồn tại `{l}`", ctx());
             }
         }

@@ -13,6 +13,11 @@ Guardrail cho code do AI viết. Một binary Rust, cắm vào **Claude Code** (
   được khoá vào baseline.
 - **Chống gian lận test**: bớt test case / assertion hoặc xoá file test bị chặn khi AI sửa, cảnh báo khi commit.
 - **Chỉ chặn vi phạm mới**: so với `HEAD` của git (không cần cấu hình), hoặc với baseline cho CI. Nợ cũ không làm phiền.
+- **Checkpoint review**: diff chạm vùng mà máy không tự kết luận được (endpoint, code chạy trên mọi request, migration,
+  fallback mới, gọi dịch vụ ngoài, cache, query, batch, lockfile, hạ tầng, test) thì trước khi AI báo xong, hook Stop
+  đưa câu hỏi review của vùng đó (ai gọi được, IDOR, giá trị framework có thể nil, khoá bảng, fallback có lý do không...)
+  để AI tự kiểm lại code thật. Mỗi file chỉ hỏi một lần. `codeguard review --base origin/main` in cùng danh sách khi
+  review PR.
 - **Module theo ngôn ngữ + luật theo version**: dự án Ruby 2.1 bị chặn `&.`, dự án Rails 6.1+ bị chặn `update_attributes`.
 
 ## Cài đặt
@@ -79,7 +84,8 @@ workspaces:
 | `codeguard check --all` | Toàn repo trừ baseline (CI) |
 | `codeguard audit` | Toàn bộ vi phạm kể cả nợ cũ, tóm tắt theo luật |
 | `codeguard baseline` | Ghi baseline. Chỉ cho co lại; thêm nợ phải có `--allow-grow`. Bí mật không vào baseline |
-| `codeguard rules [--test]` | Liệt kê luật (và luật không chạy vì version); `--test` kiểm ví dụ bad/good |
+| `codeguard review [--base REF]` | Câu hỏi review cho file đã đổi (mặc định so HEAD; `--base origin/main`: như diff của PR) |
+| `codeguard rules [--test]` | Liệt kê luật (và luật không chạy vì version); `--test` kiểm ví dụ bad/good của luật và checkpoint |
 | `codeguard promote --id .. --pattern .. --message .. --bad ..` | Biến lỗi review thành luật (`.codeguard/rules/promoted.yml`); có `--requires 'rails=>=6.1'`, `--paths`, `--exclude`, `--files`, `--scope`, `--dry-run` |
 | `codeguard hook <pre-tool-use\|post-tool-use\|stop>` | Hook cho Claude Code |
 | `codeguard serve` | MCP server (stdio) |
@@ -91,6 +97,7 @@ workspaces:
 | `codeguard_rules` | Luật áp cho một file/ngôn ngữ: AI đọc trước khi viết |
 | `codeguard_check_file` | Vi phạm mới của một file so với HEAD |
 | `codeguard_check_changes` | Vi phạm mới của mọi file đã đổi |
+| `codeguard_review` | Câu hỏi review theo vùng rủi ro mà diff chạm tới (tham số `base` để so như PR) |
 | `codeguard_outline` | Mục lục file / thư mục (class, hàm kèm số dòng): thay cho đọc cả file |
 | `codeguard_read_symbol` | Đọc đúng thân một hàm / class theo tên |
 | `codeguard_search` | Tìm chuỗi / regex trong repo, có giới hạn số kết quả: tìm hàm có sẵn, chỗ gọi |
@@ -128,6 +135,26 @@ luật hoặc nhóm `ruby.*`; không có dạng tắt hết:
 # codeguard-allow ruby.rescue-nil -- API cũ trả chuỗi rỗng, đã có ticket #123
 value = Integer(raw) rescue nil
 ```
+
+Checkpoint review của dự án viết cùng file luật, dưới khoá `checkpoints:` (mẫu đầy đủ: `rules/review.yml`):
+
+```yaml
+checkpoints:
+  - id: review.payment
+    lens: security
+    title: Thanh toán
+    paths: ['app/services/payment/**']
+    pattern: 'charge|refund'     # tuỳ chọn: chỉ hỏi khi số chỗ khớp trong file tăng
+    files: source
+    stop: true                   # false = chỉ hiện trong `codeguard review`
+    questions:
+      - 'Gọi lặp hai lần có trừ tiền hai lần không (idempotency key)?'
+    examples:
+      hit: ['app/services/payment/charge.rb :: gateway.charge(amount)']
+      miss: ['app/models/user.rb']
+```
+
+Tắt hẳn câu hỏi ở hook Stop: `review_on_stop: false`; tắt một checkpoint: `severity: {review.cache: off}`.
 
 Đổi mức luật trong `.codeguard.yml`:
 

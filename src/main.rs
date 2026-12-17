@@ -10,6 +10,7 @@ mod lang;
 mod mcp;
 mod promote;
 mod report;
+mod review;
 mod rule;
 mod version;
 mod workspace;
@@ -83,6 +84,13 @@ enum Cmd {
     Rules {
         #[arg(long)]
         test: bool,
+    },
+    /// Câu hỏi review (lens security / correctness / fallback / performance / db / infra) cho các
+    /// file đã đổi. Mặc định: working tree so với HEAD; --base: nhánh hiện tại so với điểm rẽ từ ref.
+    Review {
+        /// Ref gốc của PR, ví dụ `origin/main`.
+        #[arg(long)]
+        base: Option<String>,
     },
     /// Thêm / sửa luật trong <rules_dir>/promoted.yml từ lỗi bắt được khi review.
     Promote(Box<PromoteArgs>),
@@ -247,6 +255,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 );
             }
         }
+        Cmd::Review { base } => {
+            let engine = Engine::load(&root)?;
+            println!("{}", review_text(&engine, base.as_deref())?);
+        }
         Cmd::Rules { test } => {
             let engine = Engine::load(&root)?;
             if test {
@@ -257,7 +269,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         failed += 1;
                     }
                 }
-                println!("{} luật, {} lỗi ví dụ.", engine.rules.len(), failed);
+                for c in &engine.checkpoints {
+                    if let Err(e) = c.verify_examples() {
+                        eprintln!("✗ {e:#}");
+                        failed += 1;
+                    }
+                }
+                println!(
+                    "{} luật, {} checkpoint review, {} lỗi ví dụ.",
+                    engine.rules.len(),
+                    engine.checkpoints.len(),
+                    failed
+                );
                 if failed > 0 {
                     return Ok(ExitCode::from(1));
                 }
@@ -355,4 +378,25 @@ fn main() -> ExitCode {
             ExitCode::from(if is_pre_hook { 2 } else { 1 })
         }
     }
+}
+
+/// Danh sách câu hỏi review cho thay đổi (working tree, hoặc so với điểm rẽ nhánh từ `base`).
+pub fn review_text(engine: &Engine, base: Option<&str>) -> anyhow::Result<String> {
+    let changes = match base {
+        Some(b) => engine.review_changes_range(b)?,
+        None => engine.review_changes_worktree()?,
+    };
+    let hits = engine.review_hits(&changes);
+    Ok(if hits.is_empty() {
+        format!(
+            "{} file đổi, không chạm vùng nào cần câu hỏi review.",
+            changes.len()
+        )
+    } else {
+        format!(
+            "{} file đổi. Trả lời từng câu bằng cách đọc code thật; câu nào phát hiện lỗi thì sửa / báo:\n{}",
+            changes.len(),
+            review::report(&hits)
+        )
+    })
 }

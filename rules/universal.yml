@@ -239,3 +239,170 @@ rules:
     examples:
       bad: ['requests.get(url, verify=False)', 'http.verify_mode = OpenSSL::SSL::VERIFY_NONE', 'InsecureSkipVerify: true,']
       good: ['requests.get(url, verify=True)']
+
+  - id: universal.security.insecure-random-token
+    category: security
+    pattern: '(?i)(token|secret|password|passwd|nonce|otp|salt|api_?key)\w*\s*(=|:=|:)[^=].*(\brand\(|Math\.random\(|\brandom\.(random|randint|choice|getrandbits)\(|\bmt_rand\(|\brand\.(Int|Intn)\(|\buniqid\()'
+    message: Token / mật khẩu / OTP sinh bằng hàm ngẫu nhiên không an toàn (đoán được).
+    fix: Dùng nguồn ngẫu nhiên mật mã (SecureRandom, crypto.randomBytes, secrets, crypto/rand), ít nhất 128 bit.
+    examples:
+      bad: ['token = rand(10**9).to_s', 'const resetToken = Math.random().toString(36)', 'otp = random.randint(100000, 999999)', '$token = uniqid();']
+      good: ['token = SecureRandom.urlsafe_base64(32)', 'const resetToken = crypto.randomBytes(32).toString("hex")', 'otp = secrets.randbelow(10**6)']
+
+  - id: universal.security.weak-hash-secret
+    severity: warning
+    category: security
+    files: source
+    pattern: '(?i)\b(md5|sha1)\b.*(password|passwd|secret|token|api_?key)|(password|passwd|secret|token|api_?key).*\b(md5|sha1)\b'
+    message: Băm mật khẩu / token / khoá bằng MD5 hoặc SHA1 (dò ngược được).
+    fix: Mật khẩu dùng bcrypt / argon2 / scrypt; token so bằng HMAC-SHA256 hoặc lưu bản băm SHA256 trở lên.
+    examples:
+      bad: ['digest = Digest::MD5.hexdigest(password)', 'hashed = hashlib.sha1(token.encode()).hexdigest()']
+      good: ['digest = BCrypt::Password.create(password)', 'etag = Digest::MD5.hexdigest(body)']
+
+  - id: universal.security.secret-compare
+    severity: warning
+    category: security
+    files: source
+    pattern: '(?i)(token|secret|signature|hmac|api_?key)[''"\]\)]*\s*(===?|!==?)\s*[\w@$]'
+    not_pattern: '(?i)(===?|!==?)\s*(nil|null|none|undefined|true|false)\b'
+    message: So sánh token / chữ ký bằng `==` (lộ thông tin qua thời gian so sánh).
+    fix: Dùng so sánh thời gian hằng (secure_compare, crypto.timingSafeEqual, hmac.compare_digest, subtle.ConstantTimeCompare).
+    examples:
+      bad: ['return head(:forbidden) unless params[:token] == user.reset_token', 'if (req.headers.signature === expected) {', 'if api_key != settings.API_KEY:']
+      good: ['ActiveSupport::SecurityUtils.secure_compare(params[:token], user.reset_token)', 'return if token == nil', 'if token_count == 3']
+
+  - id: universal.security.cors-wildcard
+    severity: warning
+    category: security
+    pattern: '(?i)Access-Control-Allow-Origin[''"]?\]?\s*(,|:|=>|=)\s*[''"]\*[''"]|\borigins\s*\(?\s*[''"]\*[''"]|allow_origins\s*=\s*\[\s*[''"]\*[''"]|cors\(\s*\{\s*origin:\s*([''"]\*[''"]|true)\b'
+    message: 'CORS cho mọi origin (`*`): trang web bất kỳ gọi được API này (kèm cookie nếu bật credentials).'
+    fix: 'Liệt kê origin được phép; không dùng `*` / `origin: true` với credentials.'
+    examples:
+      bad: ['headers["Access-Control-Allow-Origin"] = "*"', '    origins "*"', 'app.use(cors({ origin: true, credentials: true }))', 'allow_origins=["*"],']
+      good: ['    origins "https://example.com"', 'app.use(cors({ origin: ["https://example.com"] }))']
+
+  - id: universal.security.cookie-insecure
+    severity: warning
+    category: security
+    pattern: '(?i)\b(\w*_)?(httponly|http_only|secure)\s*(:|=>|=)\s*false\b'
+    message: Cookie tắt `HttpOnly` / `Secure` (JS đọc được, hoặc gửi qua HTTP thường).
+    fix: Bật `httponly` và `secure` cho cookie phiên / đăng nhập; chỉ tắt cho môi trường dev qua cấu hình riêng.
+    examples:
+      bad: ['cookies[:sid] = { value: sid, httponly: false }', 'res.cookie("sid", sid, { secure: false })', 'SESSION_COOKIE_SECURE = False']
+      good: ['cookies[:sid] = { value: sid, httponly: true, secure: true }']
+
+  - id: universal.security.auth-bypass-flag
+    severity: warning
+    category: security
+    pattern: '(?i)\b(skip|bypass|disable|no)_?(auth|authentication|authorization|login|csrf|captcha|recaptcha|verify|verification|signature_check)\b[''"]?\s*(=|:|=>)\s*(true|1|[''"](1|true|yes)[''"])'
+    message: Cờ bỏ qua xác thực / CSRF / captcha / kiểm chữ ký. Cờ kiểu này hay lọt lên production.
+    fix: Bỏ cờ; test thì stub ở tầng test, không thêm đường tắt vào code chạy thật.
+    examples:
+      bad: ['SKIP_AUTH = true', 'config.bypass_captcha = true', 'process.env.DISABLE_CSRF = "1"']
+      good: ['SKIP_AUTH = false', 'config.bypass_captcha = false']
+
+  # --- Test gọi dịch vụ thật ----------------------------------------------------
+  - id: universal.test.real-external-host
+    severity: warning
+    category: test-gaming
+    files: test
+    scope: any
+    pattern: '(?i)(endpoint|\.new\(|\bfetch\(|\b(get|post|put|patch|delete|request|open|urlopen)\s*\(|Net::HTTP|Faraday|HTTParty|RestClient|axios|requests\.)[^#]*https?://[a-z0-9.-]*\b(amazonaws\.com|storage\.googleapis\.com|pubsub\.googleapis\.com|bigquery\.googleapis\.com|sendgrid\.(com|net)|hooks\.slack\.com|slack\.com/api|api\.stripe\.com|api\.twilio\.com|graph\.facebook\.com|api\.line\.me)'
+    not_pattern: '(?i)stub|mock|fake|vcr|cassette|nock|webmock|responses\.add|httpretty|intercept|msw|respx'
+    message: Test trỏ tới dịch vụ thật (cloud storage, mail, chat, thanh toán...). Test có thể gửi mail / ghi bucket thật, tốn tiền, chập chờn.
+    fix: Stub / mock (WebMock, nock, responses, respx...) hoặc dùng emulator; không dùng credential thật trong test.
+    examples:
+      bad: ['  client = Aws::S3::Client.new(endpoint: "https://s3.ap-northeast-1.amazonaws.com")', '    fetch("https://hooks.slack.com/services/T000/B000/XXX")']
+      good: ['  let(:s3_base) { "https://example-bucket.s3.ap-northeast-1.amazonaws.com/sitemaps" }', '  stub_request(:post, "https://api.sendgrid.com/v3/mail/send")', '    nock("https://api.stripe.com").post("/v1/charges").reply(200)']
+
+  # --- DB: thao tác khoá / xoá cả bảng --------------------------------------------
+  - id: universal.db.truncate
+    category: db
+    files: source
+    exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**', '**/fixtures/**']
+    pattern: '(?i)\bTRUNCATE\s+(TABLE\s+)?[`"\w.]+'
+    message: TRUNCATE xoá cả bảng và khoá bảng; web đang đọc bảng đó sẽ chậm / lỗi.
+    fix: Ghi vào bảng mới rồi đổi tên (swap), hoặc xoá theo lô có giới hạn.
+    examples:
+      bad: ['execute("TRUNCATE TABLE bukken_counts")', 'conn.exec("truncate users")']
+      good: ['rename_table :bukken_counts_new, :bukken_counts', 'title.truncate(30)']
+
+  - id: universal.db.delete-without-where
+    category: db
+    files: source
+    exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**', '**/fixtures/**']
+    pattern: '(?i)\bDELETE\s+FROM\s+[`"\w.]+\s*([''"`;)]|$)'
+    message: DELETE không có WHERE xoá toàn bộ bảng.
+    fix: Thêm điều kiện WHERE, xoá theo lô; muốn làm rỗng bảng thì dùng bảng swap.
+    examples:
+      bad: ['execute("DELETE FROM applies")', 'db.exec("delete from users;")']
+      good: ['execute("DELETE FROM applies WHERE created_at < ?", cutoff)']
+
+  - id: universal.db.update-without-where
+    severity: warning
+    category: db
+    files: source
+    exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**', '**/fixtures/**']
+    pattern: '(?i)\bUPDATE\s+[`"\w.]+\s+SET\b'
+    not_pattern: '(?i)\bWHERE\b'
+    message: UPDATE không có WHERE trên cùng dòng (sửa toàn bộ bảng nếu thật sự thiếu).
+    fix: Thêm điều kiện WHERE; câu SQL nhiều dòng thì đặt WHERE rõ ràng và cập nhật theo lô.
+    examples:
+      bad: ['execute("UPDATE users SET point = 0")']
+      good: ['execute("UPDATE users SET point = 0 WHERE id = ?", id)']
+
+  - id: universal.db.alter-table
+    severity: warning
+    category: db
+    pattern: '(?i)\bALTER\s+TABLE\b'
+    message: ALTER TABLE chờ metadata lock (kể cả ALGORITHM=INSTANT); một query / transaction dài làm mọi query sau xếp hàng, site đứng.
+    fix: Chạy giờ vắng, đặt lock_wait_timeout ngắn, kiểm transaction đang chạy trước; bảng lớn dùng công cụ online (gh-ost / pt-osc).
+    examples:
+      bad: ['execute("ALTER TABLE applies ADD COLUMN memo TEXT")', 'ALTER TABLE users ADD INDEX idx_email (email);']
+      good: ['execute("SET SESSION lock_wait_timeout = 5")']
+
+  # --- Fallback mù / comment ------------------------------------------------------
+  - id: universal.fallback.just-in-case
+    severity: warning
+    category: fallback
+    scope: comment
+    pattern: '(?i)(just in case|to be safe|for safety|phòng khi|phòng trường hợp|cho chắc|để chắc|念のため|一応)'
+    message: Comment cho thấy giá trị mặc định / nuốt lỗi "phòng khi". Fallback chỉ giữ khi có input thật đi tới đó và spec nói phải làm vậy.
+    fix: Xoá fallback để lỗi nổi lên (hoặc raise lỗi rõ ngữ cảnh); nếu cần thật, comment phải nêu trường hợp thật và nguồn spec.
+    examples:
+      bad: ['# 念のため nil を許容する', '// phòng khi API trả rỗng', '    # just in case']
+      good: ['# 外部APIは該当なしの時 404 を返す（API仕様 3.2）', '// fallback: API trả 404 khi không có dữ liệu (spec 3.2)']
+
+  - id: universal.comment.change-history
+    severity: warning
+    category: design
+    scope: comment
+    pattern: '(?i)(ここから(追加|修正|変更)|(追加|修正|変更)ここまで|変更前|旧コード|^\s*(#|//|/\*|\*|--)\s*(added|modified|changed|fixed) (by|on)\b|[0-9]{4}[/.-][0-9]{1,2}[/.-][0-9]{1,2}\s*(追加|修正|変更|add|fix|update)|thêm bởi|sửa bởi|sửa ngày)'
+    message: Comment kể lịch sử sửa (ai / khi nào / trước đây ra sao). Việc đó là của git.
+    fix: Xoá comment; nếu có lý do không hiển nhiên thì viết lý do (vì sao), không viết lịch sử.
+    examples:
+      bad: ['# 2026/10/01 追加', '// added by tuan', '# ここから追加', '# 変更前: limit 10']
+      good: ['# 税込価格を返す', '# 外部仕様で 3 回までしか再試行できない', '# Whether to treat the record as changed on save', '# Store not in the company core (fixed by id order)']
+
+  - id: universal.comment.temporary
+    severity: warning
+    category: design
+    scope: comment
+    pattern: '(?i)(一旦|とりあえず|暫定|tạm thời|làm tạm|\bquick ?hack\b|\btemporary (fix|hack|workaround)\b)'
+    message: Comment đánh dấu cách làm tạm mà không nêu lý do / điều kiện gỡ.
+    fix: Làm cho đúng, hoặc ghi rõ ràng buộc thật và khi nào gỡ (link ticket).
+    examples:
+      bad: ['# とりあえず固定値', '// temporary fix', '# tạm thời bỏ qua lỗi']
+      good: ['# 外部APIの上限が 100 件のため分割する']
+
+  - id: universal.comment.commented-out-code
+    severity: warning
+    category: design
+    scope: comment
+    pattern: '^\s*(#|//)\s*((def|class) \w|return\b.*;\s*$|puts\b|console\.log\(|print\(|import \w|require[ (][''"]|function \w*\(|(const|let|var) \w+\s*=|\w+\s*=\s*\w+[.(])'
+    message: Code bị comment lại. Code không dùng thì xoá (git đã giữ lịch sử).
+    fix: Xoá dòng; cần ví dụ trong tài liệu thì để ở tài liệu.
+    examples:
+      bad: ['# puts user.inspect', '  // console.log(data)', '# result = calc(x)', '// const old = load();']
+      good: ['# 税込価格を返す', '// see https://example.com/spec', '// return to current speed (e.g. when dragging from slide #0 to #-1)']

@@ -184,6 +184,21 @@ pub fn changed_files(root: &Path) -> Result<Vec<Change>> {
     parse_raw(&run_with_stdin(diff, Vec::new(), "git diff HEAD")?)
 }
 
+/// File đổi trên nhánh hiện tại so với điểm rẽ nhánh từ `base` (như diff của PR).
+/// Trả (commit điểm rẽ nhánh, các thay đổi).
+pub fn range_changes(root: &Path, base: &str) -> Result<(String, Vec<Change>)> {
+    if base.starts_with('-') {
+        bail!("ref gốc không hợp lệ: {base}");
+    }
+    let mb = git_ok(root, &["merge-base", base, "HEAD"])
+        .with_context(|| format!("không tìm được điểm rẽ nhánh với `{base}`"))?;
+    let mb = String::from_utf8_lossy(&mb).trim().to_string();
+    let mut args = vec!["diff", mb.as_str(), "HEAD"];
+    args.extend(DIFF_RAW);
+    let changes = parse_raw(&git_ok(root, &args)?)?;
+    Ok((mb, changes))
+}
+
 /// Bản sao index nằm cạnh index thật (trong thư mục git, không ở /tmp dùng chung), tự xoá khi xong.
 struct TempIndex(PathBuf);
 

@@ -156,6 +156,8 @@ pub fn json_dep(v: &serde_json::Value, sections: &[&str], name: &str) -> Option<
 }
 
 pub const UNIVERSAL_RULES: &str = include_str!("../../rules/universal.yml");
+/// Checkpoint review chung cho mọi ngôn ngữ.
+pub const REVIEW_CHECKPOINTS: &str = include_str!("../../rules/review.yml");
 
 /// Ngôn ngữ chưa có module riêng: core vẫn nhận diện để chạy luật chung (bí mật, conflict...).
 static GENERIC: &[Language] = &[
@@ -266,6 +268,24 @@ pub fn module_of(lang_id: &str) -> Option<&'static Module> {
         .find(|m| m.languages.iter().any(|l| l.id == lang_id))
 }
 
+/// Id ngôn ngữ của mọi module, kể cả module không được build (feature tắt): luật chung nhắc tới
+/// chúng vẫn hợp lệ, chỉ không chạy vì không có file nào được nhận là ngôn ngữ đó.
+const MODULE_LANGUAGE_IDS: &[&str] = &[
+    "ruby",
+    "erb",
+    "javascript",
+    "typescript",
+    "vue",
+    "python",
+    "go",
+    "php",
+];
+
+/// Id ngôn ngữ hợp lệ trong `languages:` của luật.
+pub fn is_known_language(id: &str) -> bool {
+    by_id(id).is_some() || MODULE_LANGUAGE_IDS.contains(&id)
+}
+
 fn all_languages() -> impl Iterator<Item = &'static Language> {
     modules()
         .iter()
@@ -338,6 +358,30 @@ impl Language {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn danh_sach_id_ngon_ngu_module_day_du() {
+        for m in modules() {
+            for l in m.languages {
+                assert!(
+                    MODULE_LANGUAGE_IDS.contains(&l.id),
+                    "thiếu `{}` trong MODULE_LANGUAGE_IDS",
+                    l.id
+                );
+            }
+        }
+        #[cfg(all(
+            feature = "ruby",
+            feature = "javascript",
+            feature = "python",
+            feature = "go",
+            feature = "php"
+        ))]
+        for id in MODULE_LANGUAGE_IDS {
+            assert!(by_id(id).is_some(), "`{id}` không thuộc module nào");
+        }
+        assert!(!is_known_language("cobol"));
+    }
 
     #[test]
     fn nhan_dien_ngon_ngu() {
