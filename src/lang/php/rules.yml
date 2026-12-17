@@ -3,12 +3,25 @@ rules:
   - id: php.debug
     category: debug
     languages: [php]
-    pattern: '(^|[^>\w$])(var_dump|dd|dump)\s*\('
+    pattern: '(^|[^>\w$:])(var_dump|dd|dump)\s*\('
+    not_pattern: '\bfunction\s+(var_dump|dd|dump)\b'
     message: Còn lệnh debug.
     fix: Xoá trước khi commit.
     examples:
       bad: ['var_dump($x);', 'dd($user);']
-      good: ['$logger->debug($x);']
+      good: ['$logger->debug($x);', 'public function dump()', '$d = parent::dump();']
+
+  - id: php.debug-print-r
+    severity: warning
+    category: debug
+    languages: [php]
+    pattern: '(^|[^>\w$])(print_r|var_export|debug_zval_dump|debug_print_backtrace)\s*\('
+    not_pattern: ',\s*(true|TRUE)\s*\)'
+    message: Còn lệnh in debug (PHPCS Generic.PHP.ForbiddenFunctions).
+    fix: Xoá, hoặc ghi log qua logger (print_r($x, true) để lấy chuỗi).
+    examples:
+      bad: ['print_r($data);', 'debug_print_backtrace();']
+      good: ['$logger->info(print_r($data, true));']
 
   - id: php.eval
     category: security
@@ -30,3 +43,311 @@ rules:
     examples:
       bad: ['exec("ls " . $dir);', 'shell_exec($cmd);']
       good: ['$pdo->exec($sql);']
+
+  # --- Bảo mật: dữ liệu người dùng đi thẳng vào chỗ nguy hiểm (phpcs-security-audit, Psalm taint) ----------
+  - id: php.shell-user-input
+    category: security
+    languages: [php]
+    pattern: '(^|[^>\w$])(shell_exec|system|passthru|popen|proc_open|exec)\s*\(.*(\$_(GET|POST|REQUEST|COOKIE|SERVER|FILES)\b|\$request->)'
+    message: Lệnh shell ghép từ dữ liệu người dùng (command injection).
+    fix: Không đưa input vào shell; nếu bắt buộc, kiểm theo danh sách cho phép và escapeshellarg từng đối số.
+    examples:
+      bad: ['exec("convert " . $_GET["file"]);', 'system("ping " . $request->input("host"));']
+      good: ['exec("convert " . escapeshellarg($path));']
+
+  - id: php.backtick-shell
+    severity: warning
+    category: security
+    languages: [php]
+    pattern: '^[^''"]*`[^`]*\$\w[^`]*`'
+    not_pattern: '^\s*(/\*|\*)'
+    message: Toán tử backtick chạy lệnh shell có biến.
+    fix: Dùng Symfony Process / proc_open với mảng đối số, không ghép chuỗi.
+    examples:
+      bad: ['$out = `ls $dir`;']
+      good: ['$out = shell_exec("ls");', '$sql = "SELECT `id` FROM t";', '    /** @return array The collation of `$table.path_hash`. */']
+
+  - id: php.extract-superglobal
+    category: security
+    languages: [php]
+    pattern: '\bextract\s*\(\s*\$_(GET|POST|REQUEST|COOKIE|SERVER|FILES)\b'
+    message: extract() trên dữ liệu người dùng cho phép ghi đè biến bất kỳ.
+    fix: Đọc từng khoá cần dùng.
+    examples:
+      bad: ['extract($_POST);']
+      good: ['$name = $_POST["name"] ?? null;']
+
+  - id: php.parse-str-one-arg
+    category: correctness
+    languages: [php]
+    pattern: '\bparse_str\s*\(\s*[^,()]+\)'
+    message: parse_str một đối số ghi biến vào scope hiện tại (đã bỏ ở PHP 8, lỗi fatal).
+    fix: 'Truyền mảng kết quả: parse_str($query, $params).'
+    examples:
+      bad: ['parse_str($query);']
+      good: ['parse_str($query, $params);']
+
+  - id: php.unserialize-input
+    category: security
+    languages: [php]
+    pattern: '\bunserialize\s*\(\s*(base64_decode\s*\(\s*|urldecode\s*\(\s*)?(\$_(GET|POST|REQUEST|COOKIE)\b|\$request->)'
+    message: unserialize dữ liệu người dùng (object injection, có thể dẫn tới chạy code).
+    fix: Dùng json_decode; nếu bắt buộc thì unserialize($s, ['allowed_classes' => false]) với dữ liệu tin cậy.
+    examples:
+      bad: ['$cart = unserialize($_COOKIE["cart"]);', '$d = unserialize(base64_decode($request->input("d")));']
+      good: ['$cart = json_decode($_COOKIE["cart"], true);']
+
+  - id: php.include-user-input
+    category: security
+    languages: [php]
+    pattern: '\b(include|require)(_once)?\b\s*\(?[^;]*(\$_(GET|POST|REQUEST|COOKIE)\b|\$request->)'
+    message: include / require đường dẫn lấy từ người dùng (LFI / RFI).
+    fix: Ánh xạ input sang danh sách file cố định.
+    examples:
+      bad: ['include $_GET["page"] . ".php";', 'require_once("views/" . $request->query("v"));']
+      good: ['require __DIR__ . "/views/" . $pages[$key];']
+
+  - id: php.file-user-input
+    category: security
+    languages: [php]
+    pattern: '\b(file_get_contents|fopen|readfile|file|unlink|copy|rename|file_put_contents|curl_init|simplexml_load_file)\s*\(\s*(\$_(GET|POST|REQUEST|COOKIE)\b|\$request->)'
+    message: Đường dẫn / URL lấy thẳng từ người dùng (path traversal, SSRF).
+    fix: Kiểm theo danh sách cho phép; chuẩn hoá đường dẫn bằng realpath và chặn ra ngoài thư mục gốc.
+    examples:
+      bad: ['echo file_get_contents($_GET["url"]);', 'unlink($request->input("path"));']
+      good: ['echo file_get_contents($allowed[$key]);']
+
+  - id: php.echo-user-input
+    category: security
+    languages: [php]
+    pattern: '\b(echo|print)\b[^;]*\$_(GET|POST|REQUEST|COOKIE|SERVER)\['
+    not_pattern: 'htmlspecialchars|htmlentities|esc_html|esc_attr|\be\(|intval|\(int\)|json_encode'
+    message: In thẳng dữ liệu người dùng ra HTML (XSS).
+    fix: htmlspecialchars($v, ENT_QUOTES, 'UTF-8') hoặc dùng template tự escape.
+    examples:
+      bad: ['echo "Xin chào " . $_GET["name"];', 'print $_SERVER["PHP_SELF"];']
+      good: ['echo htmlspecialchars($_GET["name"], ENT_QUOTES, "UTF-8");']
+
+  - id: php.open-redirect
+    category: security
+    languages: [php]
+    pattern: '(header\s*\(\s*[''"]Location:[^;]*|\bredirect\s*\(\s*|->away\s*\(\s*)(\$_(GET|POST|REQUEST)\b|\$request->(input|get|query|post)\b)'
+    message: Chuyển hướng tới URL người dùng gửi (open redirect, dùng cho phishing).
+    fix: Chỉ cho đường dẫn nội bộ hoặc host trong danh sách cho phép.
+    examples:
+      bad: ['header("Location: " . $_GET["next"]);', 'return redirect($request->input("back"));']
+      good: ['return redirect()->route("home");']
+
+  - id: php.sql-superglobal
+    category: security
+    languages: [php]
+    pattern: '(?i)\b(SELECT|INSERT|UPDATE|DELETE|WHERE)\b.*\$_(GET|POST|REQUEST|COOKIE)\['
+    message: Câu SQL ghép thẳng dữ liệu người dùng (SQL injection).
+    fix: Dùng prepared statement / query builder với tham số bind.
+    examples:
+      bad: ['$sql = "SELECT * FROM users WHERE id = " . $_GET["id"];', '$db->query("DELETE FROM t WHERE id = {$_POST[''id'']}");']
+      good: ['$stmt = $pdo->prepare("SELECT * FROM users WHERE id = ?");']
+
+  - id: php.sql-interpolation
+    severity: warning
+    category: security
+    languages: [php]
+    pattern: '(->(query|exec|prepare)|\bmysqli_query|\bpg_query|DB::(select|statement|insert|update|delete|unprepared|raw)|->(whereRaw|orWhereRaw|orderByRaw|havingRaw|selectRaw|groupByRaw))\s*\(([^,()"]*,\s*)?("[^"]*\$\w|[^,]*\.\s*\$\w+(\[[^\]]*\])*\s*(\.|\)|$))'
+    message: Câu SQL / biểu thức raw ghép biến vào chuỗi (dễ SQL injection).
+    fix: Dùng tham số bind (?, :name); tên cột / bảng động phải lấy từ danh sách cho phép.
+    examples:
+      bad: ['$pdo->query("SELECT * FROM t WHERE id = $id");', 'DB::raw("count(" . $col . ")")', '->whereRaw("name = ''" . $name . "''")', 'mysqli_query($conn, "SELECT * FROM t WHERE a = " . $a);']
+      good: ['$db->query("SELECT * FROM t WHERE a = ''" . $this->db->escape($a) . "''");', '$db->query("SELECT * FROM t WHERE id = ''" . (int)$id . "''");', '$pdo->prepare("SELECT * FROM t WHERE id = ?");', '->whereRaw("name = ?", [$name])', 'DB::raw("count(*)")']
+
+  - id: php.preg-replace-e
+    category: security
+    languages: [php]
+    pattern: '\bpreg_replace\s*\(\s*[''"]/[^''"]*/[a-zA-Z]*e[a-zA-Z]*[''"]'
+    message: Cờ /e của preg_replace chạy phần thay thế như code (đã bỏ ở PHP 7).
+    fix: Dùng preg_replace_callback.
+    examples:
+      bad: ['preg_replace("/(\w+)/e", "strtoupper(''$1'')", $s);']
+      good: ['preg_replace_callback("/(\w+)/", fn($m) => strtoupper($m[1]), $s);', 'preg_replace("/a/i", "b", $s);']
+
+  - id: php.mass-assignment-all
+    severity: warning
+    category: security
+    languages: [php]
+    pattern: '(->|::)(create|update|fill|forceFill|forceCreate|insert|updateOrCreate|firstOrCreate)\s*\([^;]*\$request->all\(\)'
+    message: Gán hàng loạt toàn bộ input (người dùng tự thêm cột như is_admin, user_id).
+    fix: 'Dùng $request->validated() hoặc $request->only([...]).'
+    examples:
+      bad: ['User::create($request->all());', '$post->update($request->all());']
+      good: ['User::create($request->validated());']
+
+  - id: php.blade-raw-output
+    severity: warning
+    category: security
+    languages: [php]
+    paths: ['**/*.blade.php']
+    scope: any
+    pattern: '\{!!.*!!\}'
+    message: Blade {!! !!} in HTML không escape (XSS nếu dữ liệu có phần từ người dùng).
+    fix: 'Dùng {{ }}; chỉ dùng {!! !!} với HTML đã làm sạch (vd. qua HTMLPurifier).'
+    examples:
+      bad: ['<div>{!! $post->body !!}</div>']
+      good: ['<div>{{ $post->body }}</div>']
+
+  # --- Đúng / sai ---------------------------------------------------------------------------------------
+  - id: php.strpos-loose
+    severity: warning
+    category: correctness
+    languages: [php]
+    pattern: '\b(strpos|stripos|strrpos|strripos|array_search)\s*\(.*\)\s*(==|!=|<>)\s*(0|false|FALSE)\b|\b(0|false|FALSE)\s*(==|!=|<>)\s*(strpos|stripos|strrpos|strripos|array_search)\s*\('
+    message: strpos / array_search trả 0 khi khớp ở đầu; so lỏng với 0 / false cho kết quả sai.
+    fix: So nghiêm (=== false / !== false), hoặc dùng str_contains / str_starts_with (PHP 8).
+    examples:
+      bad: ['if (strpos($s, "a") == false) {', 'if (array_search($id, $ids) != false) {']
+      good: ['if (strpos($s, "a") === false) {']
+
+  - id: php.in-array-loose
+    severity: warning
+    category: correctness
+    languages: [php]
+    pattern: '\bin_array\s*\([^;]*\)'
+    not_pattern: 'true\s*\)'
+    message: in_array mặc định so lỏng ("abc" == 0 đúng ở PHP 7, "1e1" == "10").
+    fix: Truyền true ở đối số thứ ba.
+    examples:
+      bad: ['if (in_array($role, $allowed)) {']
+      good: ['if (in_array($role, $allowed, true)) {']
+
+  - id: php.error-suppression
+    severity: warning
+    category: correctness
+    languages: [php]
+    exclude: ['**/*.blade.php']
+    pattern: '(^|[\s=(,!.?:])@\$?[A-Za-z_]\w*(::|->|\(|\[)'
+    message: Toán tử @ nuốt lỗi (PHPCS Generic.PHP.NoSilencedErrors); lỗi thật bị ẩn.
+    fix: Kiểm điều kiện trước (file_exists, isset) hoặc bắt exception và xử lý / log.
+    examples:
+      bad: ['$data = @file_get_contents($path);', '$v = @$arr["k"];', 'if (!@unlink($f)) {']
+      good: ['$data = file_get_contents($path);', ' * @param string $path', '     * @param (Closure(): T)|null $fallback', '$email = "a@b.c";']
+
+  - id: php.exit-in-code
+    severity: warning
+    category: correctness
+    languages: [php]
+    files: source
+    exclude: ['**/bin/**', '**/scripts/**', '**/cli/**', '**/Console/**', '**/Commands/**', '**/public/index.php', '**/artisan']
+    pattern: '(^|[^>\w$:])(exit|die)\s*(\(|;)'
+    message: exit / die giữa code ứng dụng (bỏ qua finally, middleware, log; không test được).
+    fix: Ném exception hoặc trả response.
+    examples:
+      bad: ['die("not found");', 'exit;']
+      good: ['throw new NotFoundHttpException();', '$this->exitCode = 1;']
+
+  - id: php.removed-php7
+    category: compat
+    languages: [php]
+    requires: {php: ">=7"}
+    pattern: '(^|[^>\w$:])(mysql_[a-z_]+|ereg|eregi|ereg_replace|eregi_replace|split|spliti|sql_regcase|call_user_method|call_user_method_array)\s*\('
+    not_pattern: '\bfunction\s+\w+\s*\('
+    message: Hàm đã bị bỏ ở PHP 7 (lỗi fatal khi chạy).
+    fix: mysql_* -> PDO / mysqli; ereg* -> preg_*; split -> explode / preg_split.
+    examples:
+      bad: ['$r = mysql_query($sql);', 'if (ereg("^a", $s)) {', '$parts = split(",", $s);']
+      good: ['$r = $pdo->query($sql);', '$parts = $str->split(",");']
+
+  - id: php.removed-php8
+    category: compat
+    languages: [php]
+    requires: {php: ">=8"}
+    pattern: '(^|[^>\w$:])(create_function|money_format|each|restore_include_path|get_magic_quotes_gpc|get_magic_quotes_runtime|image2wbmp|png2wbmp|jpeg2wbmp|fgetss|gzgetss)\s*\('
+    not_pattern: '\bfunction\s+\w+\s*\('
+    message: Hàm đã bị bỏ ở PHP 8 (lỗi fatal khi chạy).
+    fix: create_function -> closure; each -> foreach; money_format -> NumberFormatter.
+    examples:
+      bad: ['$f = create_function("$a", "return $a;");', 'while (list($k, $v) = each($arr)) {']
+      good: ['$f = fn($a) => $a;', '$c->each(function ($v) {});']
+
+  - id: php.laravel.env-outside-config
+    severity: warning
+    category: correctness
+    languages: [php]
+    requires: {laravel: ">=5"}
+    files: source
+    exclude: ['**/config/**', '**/bootstrap/**', '**/database/**', '**/*.blade.php']
+    pattern: '(^|[^>\w$:])env\s*\('
+    message: env() ngoài thư mục config trả null khi đã chạy config:cache (production).
+    fix: Khai báo trong config/*.php rồi đọc bằng config("...").
+    examples:
+      bad: ['$key = env("STRIPE_KEY");']
+      good: ['$key = config("services.stripe.key");', '$this->env("x");']
+
+  # --- PSR-12: chỉ chạy khi dự án có PHP_CodeSniffer / PHP-CS-Fixer / Pint (CI sẽ chặn) --------------
+  - id: php.psr12.short-open-tag
+    category: style
+    languages: [php]
+    requires: {php-style: ">=0"}
+    exclude: ['**/*.blade.php']
+    scope: any
+    pattern: '<\?(\s|$)'
+    message: PSR-1 cấm thẻ mở ngắn `<?`.
+    fix: Dùng `<?php` (hoặc `<?=` để in).
+    examples:
+      bad: ['<? echo $x; ?>']
+      good: ['<?php echo $x; ?>', '<?= $x ?>']
+
+  - id: php.psr12.var-property
+    category: style
+    languages: [php]
+    requires: {php-style: ">=0"}
+    pattern: '^\s*var\s+\$\w+'
+    message: PSR-12 cấm khai báo thuộc tính bằng `var`.
+    fix: Khai báo phạm vi (public / protected / private).
+    examples:
+      bad: ['    var $name;']
+      good: ['    private $name;', '    $var = 1;']
+
+  - id: php.psr12.constant-case
+    category: style
+    languages: [php]
+    requires: {php-style: ">=0"}
+    pattern: '(=|==|===|!=|!==|return|\(|,|\?|:)\s*(TRUE|FALSE|NULL|True|False|Null)\s*[;,)]'
+    message: PSR-12 yêu cầu true / false / null viết thường.
+    fix: Viết thường.
+    examples:
+      bad: ['$a = NULL;', 'return TRUE;', 'foo($x, FALSE);']
+      good: ['$a = null;', 'return true;']
+
+  - id: php.psr12.else-if
+    severity: warning
+    category: style
+    languages: [php]
+    requires: {php-style: ">=0"}
+    pattern: '\belse\s+if\s*\('
+    message: PSR-12 dùng `elseif` thay cho `else if`.
+    fix: Đổi thành elseif.
+    examples:
+      bad: ['} else if ($a) {']
+      good: ['} elseif ($a) {']
+
+  - id: php.psr12.tab-indent
+    category: style
+    languages: [php]
+    requires: {php-style: ">=0"}
+    scope: any
+    pattern: '^ *\t'
+    message: PSR-12 thụt lề bằng 4 dấu cách, không dùng tab.
+    fix: Đổi tab thành 4 dấu cách.
+    examples:
+      bad: ["\treturn $x;"]
+      good: ['    return $x;']
+
+  - id: php.psr12.trailing-whitespace
+    category: style
+    languages: [php]
+    requires: {php-style: ">=0"}
+    scope: any
+    pattern: '\S[ \t]+$'
+    message: PSR-12 cấm khoảng trắng cuối dòng.
+    fix: Xoá khoảng trắng cuối dòng.
+    examples:
+      bad: ['return $x;  ']
+      good: ['return $x;']
