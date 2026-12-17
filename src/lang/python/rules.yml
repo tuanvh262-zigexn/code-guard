@@ -177,6 +177,7 @@ rules:
 
   # --- Mặc định của Ruff (E / F): chỉ chạy khi dự án dùng ruff ----------------
   - id: py.ruff.none-comparison
+    severity: warning
     category: lint
     languages: [python]
     requires: {ruff: ">=0"}
@@ -188,6 +189,7 @@ rules:
       good: ['if x is None:', 'if x is not None:']
 
   - id: py.ruff.bool-comparison
+    severity: warning
     category: lint
     languages: [python]
     requires: {ruff: ">=0"}
@@ -199,6 +201,7 @@ rules:
       good: ['if ok:', 'if flag is True:']
 
   - id: py.ruff.type-comparison
+    severity: warning
     category: lint
     languages: [python]
     requires: {ruff: ">=0"}
@@ -210,6 +213,7 @@ rules:
       good: ['if isinstance(x, int):', 'if type(x) is int:']
 
   - id: py.ruff.star-import
+    severity: warning
     category: lint
     languages: [python]
     requires: {ruff: ">=0"}
@@ -222,6 +226,7 @@ rules:
       good: ['from os.path import join, exists']
 
   - id: py.ruff.lambda-assignment
+    severity: warning
     category: lint
     languages: [python]
     requires: {ruff: ">=0"}
@@ -234,6 +239,7 @@ rules:
       good: ['rows.sort(key=lambda r: r.id)', 'def square(x): return x * x', '    view_func=lambda **kw: send(**kw),  # type: ignore']
 
   - id: py.ruff.ambiguous-name
+    severity: warning
     category: lint
     languages: [python]
     requires: {ruff: ">=0"}

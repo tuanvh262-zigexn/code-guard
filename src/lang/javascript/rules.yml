@@ -89,8 +89,10 @@ rules:
       bad: ['el.innerHTML = html', '<div v-html="body"></div>']
       good: ['el.textContent = text']
 
-  # --- Rút từ eslint:recommended (error khi dự án có eslint: CI lint sẽ fail) ---------
+  # --- Rút từ eslint:recommended (chạy khi dự án có eslint). Lỗi chắc chắn là bug thì error; luật
+  # kiểu cách dự án có thể tắt thì warning, chặn đúng như CI là việc của `linters` chạy eslint thật.
   - id: js.eslint.no-with
+    severity: warning
     category: correctness
     languages: [javascript, typescript, vue]
     requires: {eslint: ">=0"}
@@ -102,6 +104,7 @@ rules:
       good: ['const { a, b } = obj', 'expect(fn).toBeCalled().with(1)']
 
   - id: js.eslint.no-prototype-builtins
+    severity: warning
     category: correctness
     languages: [javascript, typescript, vue]
     requires: {eslint: ">=0"}
@@ -171,6 +174,7 @@ rules:
       good: ['return new Promise((resolve) => setTimeout(resolve, ms))']
 
   - id: js.eslint.no-empty-pattern
+    severity: warning
     category: correctness
     languages: [javascript, typescript, vue]
     requires: {eslint: ">=0"}
@@ -194,6 +198,7 @@ rules:
 
   # --- typescript-eslint recommended ------------------------------------------------
   - id: js.ts.require-import
+    severity: warning
     category: convention
     languages: [typescript]
     requires: {typescript-eslint: ">=0"}
