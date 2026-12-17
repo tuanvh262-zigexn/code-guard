@@ -3513,7 +3513,10 @@ mod tests {
                 "rm -rf ../../../../../../../../../usr/share",
                 "fs.rm-recursive-outside",
             ),
-            ("rm -rf {ROOT}/../../etc", "fs.rm-recursive-outside"),
+            (
+                "rm -rf {ROOT}/../../../../../../../../../../etc",
+                "fs.rm-recursive-outside",
+            ),
             ("rm -rf .git", "fs.rm-git"),
             ("rm -rf .git/", "fs.rm-git"),
             ("rm -rf ./sub/../.git", "fs.rm-git"),
