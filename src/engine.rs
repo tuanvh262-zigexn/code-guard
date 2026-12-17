@@ -359,9 +359,43 @@ impl Engine {
             .collect();
         let mut out = Vec::new();
         for l in active {
-            out.extend(l.run(&self.root, &targets)?);
+            // Linter hỏng (thiếu tool, Docker chưa chạy, quá giờ) là một vi phạm error riêng, không
+            // làm mất kết quả của luật khác và không bị coi là sạch.
+            match l.run(&self.root, &targets) {
+                Ok(f) => out.extend(f),
+                Err(e) => {
+                    let rule_id = format!("linter.{}", l.cfg.name);
+                    let message = format!("{e:#}");
+                    out.push(Finding {
+                        fingerprint: fingerprint(&rule_id, crate::config::CONFIG_FILE, &message),
+                        rule_id,
+                        severity: Severity::Error,
+                        category: "lint".into(),
+                        file: crate::config::CONFIG_FILE.into(),
+                        line: 0,
+                        snippet: String::new(),
+                        message,
+                        fix: Some(
+                            "Sửa `linters` trong .codeguard.yml (lệnh, Docker) hoặc tắt: severity: {linter.<tên>: off}"
+                                .into(),
+                        ),
+                    });
+                }
+            }
         }
-        Ok(out)
+        // `severity:` trong cấu hình áp cho cả lỗi linter (`linter.<tên>`).
+        Ok(out
+            .into_iter()
+            .filter_map(|mut f| {
+                match self.cfg.level_for(&f.rule_id) {
+                    Some(Level::Off) => return None,
+                    Some(Level::Warning) => f.severity = Severity::Warning,
+                    Some(Level::Error) => f.severity = Severity::Error,
+                    None => {}
+                }
+                Some(f)
+            })
+            .collect())
     }
 
     /// Checkpoint review bị kích hoạt bởi các thay đổi (bỏ file trong `ignore`).

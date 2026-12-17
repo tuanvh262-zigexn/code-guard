@@ -233,6 +233,16 @@ fn linter_that_chi_giu_loi_o_dong_moi_va_bao_loi_khi_hong() {
     let t = text(&o);
     assert!(!o.status.success(), "{t}");
     assert!(t.contains("command not found"), "{t}");
+    assert!(t.contains("linter.hong"), "{t}");
+
+    // Tắt được bằng severity như luật thường.
+    write(
+        d.path(),
+        ".codeguard.yml",
+        "version: 1\nlanguages: [ruby]\nseverity: {linter.hong: off}\nlinters:\n  - name: hong\n    run: [sh, -c, 'exit 127']\n    files: ['**/*.rb']\n    append_files: false\n",
+    );
+    let t = text(&codeguard(d.path(), &["check"]));
+    assert!(!t.contains("linter.hong"), "{t}");
 
     // Quá thời gian thì dừng và báo lỗi.
     write(
