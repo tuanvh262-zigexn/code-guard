@@ -207,9 +207,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("- {line}");
         }
         if !uninstall && !refresh {
-            println!(
-                "Xong. Mở lại Claude Code; gõ /mcp để thấy codeguard. Trong từng dự án: `codeguard init --git-hook --no-claude`."
-            );
+            println!("Xong. Thoát hẳn Claude Code rồi mở lại; gõ /mcp để thấy codeguard.");
         }
         return Ok(ExitCode::SUCCESS);
     }

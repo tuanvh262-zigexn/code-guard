@@ -175,7 +175,7 @@ pub fn setup(opts: &Options) -> Result<Vec<String>> {
         }
         log.push(if hooks {
             format!(
-                "thêm hook PreToolUse / PostToolUse / Stop vào {}",
+                "thêm hook SessionStart / PreToolUse / PostToolUse / Stop vào {}",
                 settings_path.display()
             )
         } else {
