@@ -396,3 +396,90 @@ fn linter_cwd_files_giua_lenh_va_file_doi_ten() {
     assert!(!t.contains("web/app/new.rb:1"), "{t}");
     assert!(!t.contains("other/b.rb") && !t.contains("bad args"), "{t}");
 }
+
+/// `setup` trên máy mới: đăng ký MCP qua `claude` (giả), thêm hook vào ~/.claude/settings.json
+/// (giữ cấu hình đang có), chạy lại không đổi gì, `--uninstall` gỡ sạch phần của codeguard.
+#[cfg(unix)]
+#[test]
+fn setup_cam_mcp_va_hook_muc_user_va_go_duoc() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    // `claude` giả: ghi lại lệnh; `mcp get` trả theo file trạng thái.
+    write(
+        bin.path(),
+        "claude",
+        "#!/bin/sh\necho \"$*\" >> \"$HOME/claude.log\"\ncase \"$1 $2\" in\n  'mcp get') [ -f \"$HOME/mcp\" ] && { cat \"$HOME/mcp\"; exit 0; }; exit 1;;\n  'mcp add') echo \"$*\" > \"$HOME/mcp\";;\n  'mcp remove') rm -f \"$HOME/mcp\";;\nesac\n",
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            bin.path().join("claude"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    write(
+        home.path(),
+        ".claude/settings.json",
+        r#"{"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "other"}]}]}}"#,
+    );
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_codeguard"))
+            .args(args)
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", text(&o));
+        text(&o)
+    };
+    let settings = || -> serde_json::Value {
+        serde_json::from_str(
+            &std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_codeguard"))
+        .canonicalize()
+        .unwrap();
+    let exe = exe.to_str().unwrap();
+
+    let t = run(&["setup"]);
+    assert!(t.contains("đăng ký MCP"), "{t}");
+    let mcp = std::fs::read_to_string(home.path().join("mcp")).unwrap();
+    assert!(
+        mcp.contains("--scope user codeguard --") && mcp.contains(exe),
+        "{mcp}"
+    );
+    let s = settings();
+    assert_eq!(s["model"], "x");
+    assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        s["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+        format!("{exe} hook pre-tool-use")
+    );
+    assert!(
+        home.path()
+            .join(".claude/settings.json.codeguard-bak")
+            .exists()
+    );
+
+    // Chạy lại: không đăng ký lại, không ghi lại settings.
+    let t = run(&["setup"]);
+    assert!(t.contains("giữ nguyên"), "{t}");
+    let log = std::fs::read_to_string(home.path().join("claude.log")).unwrap();
+    assert_eq!(log.matches("mcp add").count(), 1, "{log}");
+
+    let t = run(&["setup", "--uninstall"]);
+    assert!(t.contains("bỏ MCP") && t.contains("bỏ hook"), "{t}");
+    assert!(!home.path().join("mcp").exists());
+    let s = settings();
+    assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 1);
+    assert!(s["hooks"]["PreToolUse"].as_array().unwrap().is_empty());
+}

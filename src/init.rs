@@ -62,7 +62,7 @@ rules: []
 const PRE_COMMIT: &str = "#!/bin/sh\n# codeguard: chặn vi phạm mới trong file đã stage\nif ! command -v codeguard >/dev/null 2>&1; then\n  echo 'codeguard: không thấy lệnh codeguard trong PATH; cài lại hoặc tự gỡ hook này.' >&2\n  exit 1\nfi\nexec codeguard check --staged\n";
 
 /// Tool MCP ghi file luật: Claude Code luôn hỏi người dùng trước khi chạy.
-const ASK_TOOLS: &[&str] = &["mcp__codeguard__codeguard_promote_rule"];
+pub(crate) const ASK_TOOLS: &[&str] = &["mcp__codeguard__codeguard_promote_rule"];
 
 fn write_if_missing(root: &Path, rel: &str, body: &str, log: &mut Vec<String>) -> Result<()> {
     let path = root.join(rel);
@@ -78,7 +78,7 @@ fn write_if_missing(root: &Path, rel: &str, body: &str, log: &mut Vec<String>) -
     Ok(())
 }
 
-fn read_json(path: &Path) -> Result<Value> {
+pub(crate) fn read_json(path: &Path) -> Result<Value> {
     if !path.exists() {
         return Ok(json!({}));
     }
@@ -118,21 +118,44 @@ pub fn merge_ask_permissions(settings: &mut Value) -> Result<bool> {
     Ok(changed)
 }
 
-/// Gộp hook codeguard vào settings của Claude Code; hook đã có thì bỏ qua.
-pub fn merge_claude_hooks(settings: &mut Value) -> Result<bool> {
-    let entries = [
-        (
-            "PreToolUse",
-            Some("Bash|Write|Edit|MultiEdit|NotebookEdit"),
-            "codeguard hook pre-tool-use",
-        ),
-        (
-            "PostToolUse",
-            Some("Write|Edit|MultiEdit|NotebookEdit"),
-            "codeguard hook post-tool-use",
-        ),
-        ("Stop", None, "codeguard hook stop"),
-    ];
+/// Hook của codeguard: (sự kiện, matcher, đối số sau tên chương trình).
+const HOOKS: &[(&str, Option<&str>, &str)] = &[
+    (
+        "PreToolUse",
+        Some("Bash|Write|Edit|MultiEdit|NotebookEdit"),
+        "hook pre-tool-use",
+    ),
+    (
+        "PostToolUse",
+        Some("Write|Edit|MultiEdit|NotebookEdit"),
+        "hook post-tool-use",
+    ),
+    ("Stop", None, "hook stop"),
+];
+
+/// Lệnh hook có phải của codeguard cho sự kiện này không (`codeguard hook stop`,
+/// `/abs/codeguard hook stop`, `"/có dấu cách/codeguard" hook stop`).
+fn is_codeguard_hook(command: &str, args: &str) -> bool {
+    let Some(prog) = command.strip_suffix(args).map(str::trim_end) else {
+        return false;
+    };
+    let prog = prog.trim_matches('"').trim_matches('\'');
+    prog == "codeguard" || prog.ends_with("/codeguard")
+}
+
+/// Tên chương trình trong lệnh hook; đường dẫn có khoảng trắng thì đặt trong ngoặc kép.
+pub fn hook_program(program: &str) -> String {
+    if program.contains(char::is_whitespace) {
+        format!("\"{program}\"")
+    } else {
+        program.to_string()
+    }
+}
+
+/// Gộp hook codeguard vào settings của Claude Code. `program` là `codeguard` (settings của dự án,
+/// dùng chung qua git) hoặc đường dẫn tuyệt đối (settings của người dùng). Hook codeguard đã có
+/// với chương trình khác (cài lại ở chỗ khác) thì cập nhật, không thêm bản thứ hai.
+pub fn merge_claude_hooks(settings: &mut Value, program: &str) -> Result<bool> {
     // Hook Stop chạy cả linter của dự án (timeout mặc định 300s): đặt thời hạn hook dài hơn.
     let timeout = |event: &str| (event == "Stop").then_some(600);
     let obj = settings
@@ -141,17 +164,29 @@ pub fn merge_claude_hooks(settings: &mut Value) -> Result<bool> {
     let hooks = obj.entry("hooks").or_insert_with(|| json!({}));
     let hooks = hooks.as_object_mut().context("`hooks` phải là object")?;
     let mut changed = false;
-    for (event, matcher, command) in entries {
-        let list = hooks.entry(event).or_insert_with(|| json!([]));
+    for (event, matcher, args) in HOOKS {
+        let command = format!("{} {args}", hook_program(program));
+        let list = hooks.entry(*event).or_insert_with(|| json!([]));
         let list = list
             .as_array_mut()
             .with_context(|| format!("hooks.{event} phải là mảng"))?;
-        let present = list.iter().any(|e| {
-            e.get("hooks").and_then(Value::as_array).is_some_and(|hs| {
-                hs.iter()
-                    .any(|h| h.get("command").and_then(Value::as_str) == Some(command))
-            })
-        });
+        let mut present = false;
+        for h in list
+            .iter_mut()
+            .filter_map(|e| e.get_mut("hooks").and_then(Value::as_array_mut))
+            .flatten()
+        {
+            let Some(c) = h.get("command").and_then(Value::as_str) else {
+                continue;
+            };
+            if is_codeguard_hook(c, args) {
+                present = true;
+                if c != command {
+                    h["command"] = json!(command);
+                    changed = true;
+                }
+            }
+        }
         if present {
             continue;
         }
@@ -167,6 +202,36 @@ pub fn merge_claude_hooks(settings: &mut Value) -> Result<bool> {
         changed = true;
     }
     Ok(changed)
+}
+
+/// Bỏ hook codeguard khỏi settings (gỡ cài đặt); nhóm hook rỗng sau khi bỏ thì xoá luôn.
+pub fn remove_claude_hooks(settings: &mut Value) -> bool {
+    let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for (event, _, args) in HOOKS {
+        let Some(list) = hooks.get_mut(*event).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for e in list.iter_mut() {
+            if let Some(hs) = e.get_mut("hooks").and_then(Value::as_array_mut) {
+                let before = hs.len();
+                hs.retain(|h| {
+                    !h.get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| is_codeguard_hook(c, args))
+                });
+                changed |= hs.len() != before;
+            }
+        }
+        list.retain(|e| {
+            e.get("hooks")
+                .and_then(Value::as_array)
+                .is_none_or(|hs| !hs.is_empty())
+        });
+    }
+    changed
 }
 
 /// Module ngôn ngữ có file trong repo, xếp theo số file giảm dần.
@@ -608,7 +673,7 @@ pub fn init(
         }
         let settings_path = root.join(".claude/settings.json");
         let mut settings = read_json(&settings_path)?;
-        let hooks = merge_claude_hooks(&mut settings)?;
+        let hooks = merge_claude_hooks(&mut settings, "codeguard")?;
         let ask = merge_ask_permissions(&mut settings)?;
         if hooks || ask {
             write_json(&settings_path, &settings)?;
@@ -701,8 +766,8 @@ mod tests {
     #[test]
     fn gop_hook_khong_trung_va_giu_cau_hinh_cu() {
         let mut s = json!({"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "other"}]}]}});
-        assert!(merge_claude_hooks(&mut s).unwrap());
-        assert!(!merge_claude_hooks(&mut s).unwrap());
+        assert!(merge_claude_hooks(&mut s, "codeguard").unwrap());
+        assert!(!merge_claude_hooks(&mut s, "codeguard").unwrap());
         assert_eq!(s["model"], "x");
         assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 2);
         assert_eq!(s["hooks"]["Stop"][1]["hooks"][0]["timeout"], 600);
@@ -710,6 +775,23 @@ mod tests {
             s["hooks"]["PreToolUse"][0]["matcher"],
             "Bash|Write|Edit|MultiEdit|NotebookEdit"
         );
+        // Cài lại ở chỗ khác: cập nhật đường dẫn, không thêm hook thứ hai.
+        assert!(merge_claude_hooks(&mut s, "/opt/my tools/codeguard").unwrap());
+        assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            s["hooks"]["Stop"][1]["hooks"][0]["command"],
+            "\"/opt/my tools/codeguard\" hook stop"
+        );
+        assert!(!merge_claude_hooks(&mut s, "/opt/my tools/codeguard").unwrap());
+        // Gỡ: chỉ bỏ hook codeguard, giữ hook khác.
+        assert!(remove_claude_hooks(&mut s));
+        assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        assert_eq!(s["hooks"]["Stop"][0]["hooks"][0]["command"], "other");
+        assert!(s["hooks"]["PreToolUse"].as_array().unwrap().is_empty());
+        assert!(!remove_claude_hooks(&mut s));
+        // Lệnh khác có chữ codeguard không bị nhầm là hook codeguard.
+        assert!(!is_codeguard_hook("mycodeguard hook stop", "hook stop"));
+        assert!(!is_codeguard_hook("codeguard hook stopx", "hook stop"));
     }
 
     #[test]

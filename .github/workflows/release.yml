@@ -46,7 +46,8 @@ jobs:
       - name: Đóng gói
         shell: bash
         run: |
-          name=codeguard-${{ github.ref_name }}-${{ matrix.target }}
+          # Tên không kèm tag: link releases/latest/download/codeguard-<target>.tar.gz luôn trỏ bản mới nhất.
+          name=codeguard-${{ matrix.target }}
           mkdir "$name"
           cp target/${{ matrix.target }}/release/codeguard README.md LICENSE "$name"/
           tar czf "$name.tar.gz" "$name"

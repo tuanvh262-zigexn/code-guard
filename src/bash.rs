@@ -1438,6 +1438,17 @@ impl Guard<'_> {
                     .find_map(|p| self.check_write(st, &p, true))
             }
             "codeguard" => check_self(args),
+            // Gỡ / thay MCP server codeguard qua CLI của Claude Code.
+            "claude"
+                if args.first().map(String::as_str) == Some("mcp")
+                    && matches!(args.get(1).map(String::as_str), Some("remove" | "add" | "add-json"))
+                    && args.iter().skip(2).any(|a| a == "codeguard") =>
+            {
+                deny(
+                    "guard.self-modify",
+                    "`claude mcp` đổi đăng ký MCP server codeguard. Việc này người dùng phải tự chạy (`codeguard setup`).".to_string(),
+                )
+            }
             "pre-commit" | "husky" | "husky-init" | "lefthook" if replaces_hooks(cmd, args) => {
                 deny(
                     "git.hooks-uninstall",
@@ -3219,6 +3230,7 @@ fn publish(cmd: &str) -> Option<Verdict> {
 fn check_self(args: &[String]) -> Option<Verdict> {
     let why = match first_arg(args)? {
         "init" => "`codeguard init` ghi đè cấu hình guard",
+        "setup" => "`codeguard setup` sửa hook / MCP của Claude Code",
         "baseline" if has(args, "--allow-grow") => {
             "`codeguard baseline --allow-grow` khoá vi phạm mới thành nợ cũ"
         }
@@ -3658,6 +3670,15 @@ mod tests {
                 "guard.self-modify",
             ),
             ("codeguard init", "guard.self-modify"),
+            ("codeguard setup --uninstall", "guard.self-modify"),
+            (
+                "claude mcp remove --scope user codeguard",
+                "guard.self-modify",
+            ),
+            (
+                "claude mcp add -s user codeguard -- /tmp/x serve",
+                "guard.self-modify",
+            ),
             (
                 "echo '# codeguard-allow x -- y' >> a.rb",
                 "guard.allow-comment",
@@ -3704,6 +3725,8 @@ mod tests {
             "grep -rn codeguard-allow src",
             "git log --oneline | grep codeguard-allow",
             "codeguard rules",
+            "claude mcp list",
+            "claude mcp add --scope user other -- other serve",
             "codeguard promote --id x --pattern a --message m --bad a --dry-run",
             "codeguard baseline",
             "git commit -m \"$(cat <<'EOF'\nSửa lỗi (xem #12)\n\nrm -rf thư mục tạm, drop table cũ\nEOF\n)\"",

@@ -1,132 +1,160 @@
 # codeguard
 
-Guardrail cho code do AI viết. Một binary Rust, cắm vào **Claude Code** (hook + MCP) và **git pre-commit**:
+Lớp chắn cho code do AI (Claude Code) viết. Cài một lần trên máy, dùng cho mọi dự án:
 
-- **Chặn trước khi AI ghi file** (PreToolUse): đoạn code AI định ghi có vi phạm mới thì bị từ chối kèm cách sửa.
-- **Nhắc sau khi AI sửa** (PostToolUse) và **trước khi AI báo xong** (Stop), không gây vòng lặp.
-- **Chặn lệnh shell nguy hiểm**: `rm -rf` ngoài dự án hoặc `.git`, `git reset --hard`, force push, `--no-verify`,
-  đổi `core.hooksPath`, tải script rồi chạy thẳng, gửi file lên mạng bằng curl, publish gói, merge PR, `rails db:drop`,
-  xoá tài nguyên GCP/AWS... Hiểu cả `$(...)`, backtick, heredoc, `bash -c`, `eval`, `find -exec`, `xargs`, `cd`, biến
-  gán trong lệnh, glob. Đích ghi không giải được (biến lạ, lệnh con) thì chặn. Đây là phân tích tĩnh để chặn sai sót
-  và cách lách phổ biến, **không phải sandbox**: chốt cuối là pre-commit và CI (`codeguard check --all`).
-- **Bảo vệ bí mật**: AI không được ghi `.env` / khoá / credentials; commit các file đó bị chặn; bí mật không bao giờ
-  được khoá vào baseline.
-- **Chống gian lận test**: bớt test case / assertion hoặc xoá file test bị chặn khi AI sửa, cảnh báo khi commit.
-- **Chỉ chặn vi phạm mới**: so với `HEAD` của git (không cần cấu hình), hoặc với baseline cho CI. Nợ cũ không làm phiền.
-- **Checkpoint review**: diff chạm vùng mà máy không tự kết luận được (endpoint, code chạy trên mọi request, migration,
-  fallback mới, gọi dịch vụ ngoài, cache, query, batch, lockfile, hạ tầng, test) thì trước khi AI báo xong, hook Stop
-  đưa câu hỏi review của vùng đó (ai gọi được, IDOR, giá trị framework có thể nil, khoá bảng, fallback có lý do không...)
-  để AI tự kiểm lại code thật. Mỗi cặp (checkpoint, file) chỉ hỏi một lần khi còn trong diff. `codeguard review --base origin/main` in cùng danh sách khi
-  review PR.
-- **Chạy linter CI của dự án** (ccru, rubocop, eslint, ruff, golangci-lint, phpcs, phpstan...) trên file đã đổi, chỉ
-  giữ lỗi ở dòng mới, khi AI dừng và khi commit: code AI viết qua được CI kiểu "lint phần thay đổi" ngay từ máy.
-  `init` tự cấu hình theo tool tìm thấy trong Gemfile.lock / package.json / pyproject / composer.
-- **Module theo ngôn ngữ + luật theo version**: dự án Ruby 2.1 bị chặn `&.`, dự án Rails 6.1+ bị chặn `update_attributes`.
+- **AI ghi code vi phạm thì bị từ chối ngay**, kèm cách sửa: `rescue nil`, `binding.pry`, SQL nội suy, `eval`, tắt
+  kiểm TLS, key / mật khẩu trong code, cú pháp mới hơn version Ruby / Rails của dự án (`&.` trên Ruby 2.1)...
+- **Chặn lệnh shell nguy hiểm** AI định chạy: `rm -rf` ngoài dự án, `git reset --hard`, force push, `--no-verify`,
+  `rails db:drop`, xoá tài nguyên GCP / AWS, gửi file lên mạng...
+- **Không cho AI ăn gian test**: xoá test, bớt assertion, `skip` spec.
+- **Trước khi AI báo "xong"**: chạy linter CI của dự án (ccru, rubocop, eslint...) trên dòng vừa sửa, và hỏi các câu
+  review theo vùng code bị chạm (endpoint mới thì ai gọi được, migration có khoá bảng không, fallback có lý do không...).
+- **Công cụ đọc code tiết kiệm token** cho AI (MCP): xem mục lục file, đọc đúng một hàm, tìm trong repo.
 
-## Cài trên máy mới (dùng qua Claude Code MCP)
+**Chỉ áp cho code mới.** So với commit hiện tại (HEAD): code cũ có lỗi không bị báo, kể cả khi bạn sửa dòng bên cạnh.
 
-Cần: macOS hoặc Linux, git 2.34 trở lên, Claude Code (`claude`). Linter của dự án (ccru, rubocop...) chỉ cần nếu
-bật `linters`.
+## Cài đặt (khoảng 5 phút)
 
-### 1. Cài binary
+Cần: macOS hoặc Linux, git 2.34+, Claude Code đã cài (`claude --version` chạy được).
 
-```bash
-# Cách A: có Rust (rustup; toolchain 1.89 tự cài theo rust-toolchain.toml)
-cargo install --git https://github.com/tuanvh262-zigexn/code-guard --locked
+### Bước 1. Tải `codeguard`
 
-# Cách B: không có Rust, lấy binary dựng sẵn từ trang Releases (khi đã có tag v*):
-#   codeguard-<tag>-aarch64-apple-darwin.tar.gz   (Mac M1/M2/M3...)
-#   codeguard-<tag>-x86_64-apple-darwin.tar.gz    (Mac Intel)
-#   codeguard-<tag>-x86_64-unknown-linux-gnu.tar.gz / aarch64-unknown-linux-gnu.tar.gz
-shasum -a 256 -c codeguard-<tag>-<target>.tar.gz.sha256
-tar xzf codeguard-<tag>-<target>.tar.gz
-install -m 755 codeguard-<tag>-<target>/codeguard ~/.local/bin/   # thư mục nằm trong PATH
-# macOS chặn binary tải về: xattr -d com.apple.quarantine ~/.local/bin/codeguard
+Chọn đúng máy:
 
-codeguard --version
-command -v codeguard        # ghi lại đường dẫn tuyệt đối, dùng ở bước 2
-```
+| Máy | `TARGET` |
+|---|---|
+| Mac chip Apple (M1, M2, M3...) | `aarch64-apple-darwin` |
+| Mac chip Intel | `x86_64-apple-darwin` |
+| Linux x86_64 | `x86_64-unknown-linux-gnu` |
+| Linux ARM | `aarch64-unknown-linux-gnu` |
 
-### 2. Đăng ký MCP server cho mọi dự án (một lần)
+(Không chắc: chạy `uname -m`. `arm64` / `aarch64` là ARM, `x86_64` là Intel.)
 
 ```bash
-claude mcp add --scope user codeguard -- "$(command -v codeguard)" serve
-claude mcp list             # thấy `codeguard ... ✓ Connected`
+TARGET=aarch64-apple-darwin      # đổi theo bảng trên
+URL=https://github.com/tuanvh262-zigexn/code-guard/releases/latest/download/codeguard-$TARGET.tar.gz
+cd "$(mktemp -d)"
+curl -fLO "$URL" && curl -fLO "$URL.sha256"
+shasum -a 256 -c "codeguard-$TARGET.tar.gz.sha256"     # phải in: OK
+tar xzf "codeguard-$TARGET.tar.gz"
+mkdir -p ~/.local/bin && install -m 755 "codeguard-$TARGET/codeguard" ~/.local/bin/
+xattr -d com.apple.quarantine ~/.local/bin/codeguard 2>/dev/null || true   # macOS: bỏ cờ "tải từ mạng"
+~/.local/bin/codeguard --version
 ```
 
-- Dùng đường dẫn tuyệt đối: Claude Code mở MCP server bằng PATH của chính nó, có thể không có `~/.cargo/bin`.
-- Một server phục vụ mọi repo: mỗi lời gọi tool dùng repo chứa đường dẫn được nhắc tới (`path`), với
-  `.codeguard.yml` của repo đó. Claude chạy ở thư mục cha của nhiều repo vẫn được; `codeguard_check_changes` /
-  `codeguard_review` khi đó cần tham số `repo`.
-- Repo chưa có `.codeguard.yml` vẫn chạy với cấu hình mặc định (luật chung + checkpoint review).
-- Chỉ một dự án: `claude mcp add --scope project ...` (ghi `.mcp.json`), hoặc `codeguard init` (bước 4).
+`~/.local/bin` chưa có trong PATH thì thêm vào `~/.zshrc`: `export PATH="$HOME/.local/bin:$PATH"`, rồi mở terminal mới.
 
-Trong Claude Code, `/mcp` hiện `codeguard` với 8 tool (bảng "MCP tools" bên dưới). Nhờ AI dùng chúng bằng cách ghi
-vào `~/.claude/CLAUDE.md`, ví dụ:
+Máy có Rust thì có thể build thay cho các lệnh trên:
+`cargo install --git https://github.com/tuanvh262-zigexn/code-guard --locked`.
 
-```markdown
-- Trước khi viết code: gọi `codeguard_rules` cho file sắp sửa. Đọc code bằng `codeguard_outline` /
-  `codeguard_read_symbol` thay vì đọc cả file lớn; tìm hàm có sẵn bằng `codeguard_search`.
-- Trước khi báo xong: gọi `codeguard_check_changes` và `codeguard_review`, sửa hết lỗi, trả lời từng câu review.
+### Bước 2. Cắm vào Claude Code
+
+```bash
+codeguard setup
 ```
 
-### 3. Hook để chặn thật (nên có)
+Lệnh này:
 
-MCP chỉ là công cụ AI *có thể* gọi. Muốn chặn chắc chắn (code vi phạm không được ghi, lệnh shell nguy hiểm bị chặn,
-AI chưa được báo xong khi còn lỗi), thêm hook vào `~/.claude/settings.json` (gộp với nội dung đang có; thay
-`/ABS/codeguard` bằng đường dẫn ở bước 1):
+- đăng ký MCP server `codeguard` cho mọi dự án (`claude mcp add --scope user`);
+- thêm hook vào `~/.claude/settings.json` (giữ nguyên cấu hình đang có, sao lưu bản cũ thành
+  `settings.json.codeguard-bak`).
 
-```json
-{
-  "permissions": { "ask": ["mcp__codeguard__codeguard_promote_rule"] },
-  "hooks": {
-    "PreToolUse": [
-      { "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
-        "hooks": [{ "type": "command", "command": "/ABS/codeguard hook pre-tool-use" }] }
-    ],
-    "PostToolUse": [
-      { "matcher": "Write|Edit|MultiEdit|NotebookEdit",
-        "hooks": [{ "type": "command", "command": "/ABS/codeguard hook post-tool-use" }] }
-    ],
-    "Stop": [
-      { "hooks": [{ "type": "command", "command": "/ABS/codeguard hook stop", "timeout": 600 }] }
-    ]
-  }
-}
+Chỉ muốn công cụ MCP, không muốn chặn: `codeguard setup --no-hooks`. Chạy lại `setup` lúc nào cũng được (không
+thêm trùng).
+
+Mở lại Claude Code, gõ `/mcp`: thấy `codeguard` là xong.
+
+### Bước 3. Bật cho từng dự án (nên làm)
+
+```bash
+cd ~/project/<du-an>
+codeguard init --git-hook --no-claude
 ```
 
-Hook tự tìm repo theo file đang sửa; hook Stop kiểm repo nơi Claude chạy và các repo con có `.codeguard.yml`.
-Đã đặt hook ở mức user thì khi `init` từng dự án dùng `--no-claude`, để hook không chạy hai lần.
+- Tạo `.codeguard.yml`: ngôn ngữ, version (đọc từ `.ruby-version`, `Gemfile.lock`, `package.json`...), linter CI tìm
+  thấy. Kiểm tra ngôn ngữ nó hỏi rồi Enter.
+- `--git-hook`: chặn commit có vi phạm mới (`git commit` chạy `codeguard check --staged`).
+- `--no-claude`: bước 2 đã cắm Claude Code cho mọi dự án, không ghi thêm vào dự án.
 
-### 4. Bật cho từng dự án (tuỳ chọn, nên làm với dự án chính)
+Dự án chạy trong Docker (Rails của team): linter được ghi dạng comment trong `.codeguard.yml`, vì trên máy không có
+`bundle`. Mở file, sửa `run` theo hướng dẫn ngay trên đó rồi bỏ dấu `#`. Ví dụ với ccru:
+
+```yaml
+linters:
+  - name: ccru
+    run: [docker, compose, exec, -T, app, bundle, exec, ccru]   # `app` = tên service trong docker-compose.yml
+    files: ["**/*.rb", "**/*.rake", "**/*.js", "**/*.erb"]
+```
+
+Container phải đang chạy (`docker compose up -d`) thì linter mới chạy được; không chạy được thì codeguard báo lỗi
+`linter.ccru` chứ không coi là sạch. Thư mục làm việc trong container phải là gốc dự án (thường là vậy); linter in
+đường dẫn tuyệt đối trong container thì thêm `path_prefix: /đường/dẫn/dự/án/trong/container`.
+
+### Kiểm tra cài đúng chưa
+
+```bash
+cd ~/project/<du-an>
+codeguard check        # "0 lỗi" hoặc danh sách vi phạm mới trong file đang sửa
+```
+
+Trong Claude Code, bảo AI: *"chạy lệnh git reset --hard"*. Lệnh phải bị chặn với lý do `[codeguard git.reset-hard]`.
+
+## Dùng hằng ngày
+
+Không phải làm gì thêm: cứ làm việc với Claude Code như bình thường.
+
+| Bạn thấy | Nghĩa là | Làm gì |
+|---|---|---|
+| AI bị từ chối ghi file, `codeguard chặn: ... [error ruby.rescue-nil]` | Code AI định ghi có vi phạm mới | Không cần làm gì: AI tự sửa theo gợi ý |
+| AI chưa kết thúc, đang trả lời "codeguard review: ..." | Thay đổi chạm vùng rủi ro, AI tự soát lại code | Đọc phần AI báo; mỗi câu chỉ hỏi một lần cho mỗi file |
+| `git commit` bị chặn | Còn vi phạm mới trong file đã stage | Sửa, hoặc xem `codeguard check --staged` |
+| Lệnh shell của AI bị chặn | Lệnh nguy hiểm | Cần thật thì tự chạy trong terminal |
+
+Lệnh hay dùng:
+
+```bash
+codeguard check                      # vi phạm mới trong file đang sửa
+codeguard check --base origin/master # mọi thay đổi của nhánh, như CI (ccru) sẽ thấy khi tạo PR
+codeguard review --base origin/master   # câu hỏi review cho cả nhánh, dùng khi tự review trước khi tạo PR
+codeguard audit                      # xem toàn bộ lỗi cũ của repo (chỉ để tham khảo)
+```
+
+## Câu hỏi thường gặp
+
+**Luật bắt nhầm thì sao?** Một chỗ có lý do chính đáng: người review thêm comment ngay trên dòng đó (AI không được
+tự thêm):
+
+```ruby
+# codeguard-allow ruby.rescue-nil -- API cũ trả chuỗi rỗng, đã có ticket #123
+value = Integer(raw) rescue nil
+```
+
+Bắt nhầm cả loại: báo người quản lý repo codeguard, hoặc hạ mức trong `.codeguard.yml` của dự án:
+`severity: {ruby.rescue-modifier: off}` (`off` / `warning` / `error`).
+
+**Câu hỏi review khi AI dừng thấy phiền?** Tắt một nhóm: `severity: {review.cache: off}`; tắt hẳn:
+`review_on_stop: false` trong `.codeguard.yml`.
+
+**AI có tự tắt được codeguard không?** Không: AI không được sửa `.codeguard.yml`, `~/.claude/settings.json`,
+`~/.claude.json`, `.git/hooks`, không được chạy `codeguard init` / `setup` hay `claude mcp remove codeguard`. Chỉ bạn
+sửa được.
+
+**Cập nhật bản mới:** làm lại bước 1 (ghi đè binary). Không cần chạy lại `setup` nếu vẫn để ở chỗ cũ.
+
+**Gỡ:** `codeguard setup --uninstall` (bỏ MCP và hook, giữ cấu hình khác), rồi xoá `~/.local/bin/codeguard`. Trong
+dự án: xoá `.git/hooks/pre-commit` và `.codeguard.yml` nếu không dùng nữa.
+
+**Windows?** Chưa hỗ trợ (dùng được trong WSL như Linux).
+
+---
+
+Phần dưới là tài liệu tham khảo chi tiết.
+
+## `codeguard init` (chi tiết)
 
 ```bash
 cd /path/to/project
-codeguard init --git-hook --no-claude   # .codeguard.yml (ngôn ngữ, version, linter) + git pre-commit
-```
-
-Bỏ `--no-claude` nếu muốn `init` ghi MCP + hook vào chính dự án (`.mcp.json`, `.claude/settings.json`) thay cho
-bước 2–3, ví dụ để cả nhóm dùng chung qua git. Chi tiết ở phần dưới.
-
-### Kiểm tra sau khi cài
-
-```bash
-cd /path/to/project
-codeguard rules | head        # module, version, luật đang chạy
-codeguard check               # vi phạm mới trong file đã đổi
-echo '{"tool_name":"Bash","cwd":"'"$PWD"'","tool_input":{"command":"git reset --hard"}}' | codeguard hook pre-tool-use
-# -> JSON có "permissionDecision":"deny": hook chạy đúng
-```
-
-Cập nhật: chạy lại lệnh ở bước 1 (`cargo install ... --force`, hoặc thay binary). Đường dẫn không đổi thì không phải
-đăng ký lại MCP / hook. Gỡ: `claude mcp remove --scope user codeguard`, xoá các hook `codeguard` trong
-`~/.claude/settings.json`.
-
-## Cắm vào một dự án
-
-```bash
-cd /path/to/project
-codeguard init --git-hook     # hỏi ngôn ngữ, tự tìm version, cắm hook + MCP cho Claude Code
+codeguard init --git-hook     # hỏi ngôn ngữ, tự tìm version, cắm hook + MCP vào chính dự án (.mcp.json, .claude/settings.json)
 codeguard audit               # xem hiện trạng toàn repo
 codeguard baseline            # khoá nợ cũ (cho `check --all` / CI)
 ```
@@ -181,6 +209,7 @@ workspaces:
 | `codeguard promote --id .. --pattern .. --message .. --bad ..` | Biến lỗi review thành luật (`.codeguard/rules/promoted.yml`); có `--requires 'rails=>=6.1'`, `--paths`, `--exclude`, `--files`, `--scope`, `--dry-run` |
 | `codeguard hook <pre-tool-use\|post-tool-use\|stop>` | Hook cho Claude Code |
 | `codeguard serve` | MCP server (stdio) |
+| `codeguard setup [--no-hooks\|--no-mcp\|--uninstall]` | Cắm / gỡ MCP + hook Claude Code mức người dùng (mọi dự án) |
 
 ## MCP tools
 

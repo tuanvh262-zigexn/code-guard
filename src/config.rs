@@ -146,6 +146,8 @@ impl Default for Config {
                 "**/.claude/settings.json",
                 "**/.claude/settings.local.json",
                 "**/.mcp.json",
+                // Đăng ký MCP server mức người dùng của Claude Code.
+                "**/.claude.json",
                 "**/.git/hooks/**",
                 "**/.git/config",
                 // File trạng thái của codeguard trong thư mục git (câu hỏi review đã hỏi, cache linter).

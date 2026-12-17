@@ -13,6 +13,7 @@ mod promote;
 mod report;
 mod review;
 mod rule;
+mod setup;
 mod version;
 mod workspace;
 
@@ -42,6 +43,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Cắm codeguard vào Claude Code cho mọi dự án trên máy: MCP server (mức user) + hook trong
+    /// ~/.claude/settings.json. Chạy lại sau khi cài bản mới / đổi chỗ cài.
+    Setup {
+        /// Chỉ đăng ký MCP server, không thêm hook.
+        #[arg(long, conflicts_with = "no_mcp")]
+        no_hooks: bool,
+        /// Chỉ thêm hook, không đăng ký MCP server.
+        #[arg(long)]
+        no_mcp: bool,
+        /// Gỡ: bỏ MCP server và hook codeguard (giữ cấu hình khác).
+        #[arg(long)]
+        uninstall: bool,
+    },
     /// Tạo .codeguard.yml, luật dự án, cắm hook + MCP vào Claude Code.
     Init {
         /// Tạo thêm git pre-commit hook.
@@ -162,6 +176,28 @@ fn run(cli: Cli) -> Result<ExitCode> {
         let out = hook::run(event, &input)?;
         if !out.is_empty() {
             println!("{out}");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if let Cmd::Setup {
+        no_hooks,
+        no_mcp,
+        uninstall,
+    } = cli.cmd
+    {
+        let opts = setup::Options {
+            mcp: !no_mcp,
+            hooks: !no_hooks,
+            uninstall,
+        };
+        for line in setup::setup(&opts)? {
+            println!("- {line}");
+        }
+        if !uninstall {
+            println!(
+                "Xong. Mở lại Claude Code; gõ /mcp để thấy codeguard. Trong từng dự án: `codeguard init --git-hook --no-claude`."
+            );
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -365,7 +401,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
         Cmd::Serve => mcp::serve(&root)?,
-        Cmd::Hook { .. } => unreachable!("đã xử lý ở trên"),
+        Cmd::Hook { .. } | Cmd::Setup { .. } => unreachable!("đã xử lý ở trên"),
     }
     Ok(ExitCode::SUCCESS)
 }
