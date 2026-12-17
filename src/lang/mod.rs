@@ -201,6 +201,23 @@ static GENERIC: &[Language] = &[
         test_globs: &[],
         symbols: "",
     },
+    // Họ cú pháp C (comment `//`): luật chung áp như mọi ngôn ngữ code.
+    Language {
+        id: "c-like",
+        extensions: &[
+            "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "m", "mm", "swift", "dart", "scala",
+            "groovy", "gradle", "zig", "sol", "proto",
+        ],
+        filenames: &["Jenkinsfile"],
+        line_comments: &["//"],
+        test_globs: &[
+            "**/test/**",
+            "**/tests/**",
+            "**/*Tests.swift",
+            "**/*_test.dart",
+        ],
+        symbols: "",
+    },
     // File cấu hình: chỉ cho luật bí mật và luật áp mọi ngôn ngữ.
     Language {
         id: "config",
@@ -239,6 +256,28 @@ static GENERIC: &[Language] = &[
         test_globs: &[],
         symbols: "",
     },
+];
+
+/// Mọi file văn bản chưa có ngôn ngữ nào nhận (đuôi lạ, không đuôi như `Makefile`, `bin/deploy`):
+/// vẫn chạy luật chung (bí mật, bypass, AI bỏ dở code...), để dự án ngôn ngữ chưa có module không bị bỏ trống.
+/// Comment `#` và `//` là hai kiểu phổ biến nhất; file nhị phân bị loại khi đọc (có byte NUL).
+static OTHER: Language = Language {
+    id: "other",
+    extensions: &[],
+    filenames: &[],
+    line_comments: &["#", "//"],
+    test_globs: &["**/test/**", "**/tests/**", "**/spec/**"],
+    symbols: "",
+};
+
+/// Đuôi không bao giờ quét: nhị phân, hoặc sinh tự động (lockfile, source map) toàn chuỗi băm dễ trùng luật bí mật.
+const SKIP_EXTENSIONS: &[&str] = &[
+    "lock", "sum", "map", "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "icns", "tif", "tiff",
+    "psd", "ai", "sketch", "fig", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "zip", "gz",
+    "tgz", "bz2", "xz", "7z", "rar", "tar", "jar", "war", "ear", "class", "so", "dylib", "dll",
+    "exe", "bin", "o", "a", "lib", "obj", "pyc", "pyo", "wasm", "woff", "woff2", "ttf", "otf",
+    "eot", "mp3", "mp4", "m4a", "mov", "avi", "wav", "ogg", "webm", "flac", "sqlite", "sqlite3",
+    "db", "dump", "keystore", "jks", "p12", "pfx", "der", "pdb", "nupkg", "snk",
 ];
 
 pub fn module(id: &str) -> Option<&'static Module> {
@@ -283,7 +322,7 @@ const MODULE_LANGUAGE_IDS: &[&str] = &[
 
 /// Id ngôn ngữ hợp lệ trong `languages:` của luật.
 pub fn is_known_language(id: &str) -> bool {
-    by_id(id).is_some() || MODULE_LANGUAGE_IDS.contains(&id)
+    by_id(id).is_some() || id == OTHER.id || MODULE_LANGUAGE_IDS.contains(&id)
 }
 
 fn all_languages() -> impl Iterator<Item = &'static Language> {
@@ -303,8 +342,21 @@ pub fn detect(rel_path: &str) -> Option<&'static Language> {
     if name.starts_with(".env") {
         return by_id("config");
     }
-    let ext = name.rsplit_once('.')?.1;
-    all_languages().find(|l| l.extensions.contains(&ext))
+    let ext = name.rsplit_once('.').map(|(_, e)| e);
+    if let Some(ext) = ext {
+        if let Some(lang) = all_languages().find(|l| l.extensions.contains(&ext)) {
+            return Some(lang);
+        }
+        if SKIP_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
+            return None;
+        }
+    }
+    Some(&OTHER)
+}
+
+/// Ngôn ngữ dành cho file chưa ngôn ngữ nào nhận (xem `OTHER`).
+pub fn is_other(lang: &Language) -> bool {
+    std::ptr::eq(lang, &OTHER)
 }
 
 pub fn by_id(id: &str) -> Option<&'static Language> {
@@ -388,7 +440,11 @@ mod tests {
         assert_eq!(detect("config/.env.production").unwrap().id, "config");
         assert_eq!(detect("src/main.rs").unwrap().id, "rust");
         assert_eq!(detect("README.md").unwrap().id, "text");
-        assert!(detect("bin/noext").is_none());
+        // Đuôi lạ / không đuôi vẫn được quét bằng luật chung; lockfile, nhị phân thì không.
+        assert_eq!(detect("bin/noext").unwrap().id, "other");
+        assert_eq!(detect("App/Main.swift").unwrap().id, "c-like");
+        assert!(detect("yarn.lock").is_none());
+        assert!(detect("img/a.JPG").is_none());
     }
 
     #[cfg(feature = "ruby")]

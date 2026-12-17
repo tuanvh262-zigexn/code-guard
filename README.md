@@ -338,7 +338,10 @@ lỗi mà không in dòng nào thuộc file đang lint thì là lỗi `linter.<t
 của chính dự án (`.rubocop.yml`, `.eslintrc.js`...) như CI. `aiguard check --base origin/master` lint mọi thay đổi
 của nhánh so với điểm rẽ nhánh, như CI chỉ lint phần mới của PR.
 
-Ngôn ngữ chưa có module (Rust, Java...) vẫn có luật chung, checkpoint review và `linters` tự khai báo.
+Ngôn ngữ chưa có module vẫn được bảo vệ bằng phần core: luật chung (bí mật, bypass, AI bỏ dở code, test bị
+xoá / bỏ qua, SQL nguy hiểm...), checkpoint review, chặn lệnh nguy hiểm, bảo vệ file cấu hình và `linters` tự khai báo.
+Mọi file văn bản đều được quét, kể cả đuôi lạ (Swift, Dart, C/C++, Elixir...) và file không đuôi (`Makefile`,
+`bin/deploy`, `id_rsa`); chỉ bỏ qua file nhị phân (có byte NUL, hoặc đuôi ảnh / nén / font...) và lockfile.
 
 Tắt hẳn câu hỏi ở hook Stop: `review_on_stop: false`; tắt một checkpoint: `severity: {review.cache: off}`.
 

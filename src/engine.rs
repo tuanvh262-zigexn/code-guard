@@ -859,6 +859,10 @@ impl Engine {
             return Ok(Source::TooLarge);
         }
         let bytes = std::fs::read(&path).with_context(|| format!("đọc {}", path.display()))?;
+        // File đuôi lạ có thể là nhị phân (file chạy không đuôi...): byte NUL = không phải văn bản.
+        if lang::detect(rel).is_some_and(lang::is_other) && bytes.contains(&0) {
+            return Ok(Source::Unsupported);
+        }
         Ok(Source::Text(decode(bytes)))
     }
 
@@ -1143,6 +1147,53 @@ mod tests {
         let ids: Vec<_> = f.iter().map(|f| f.rule_id.as_str()).collect();
         assert_eq!(ids, vec!["ruby.rescue-nil"]);
         assert_eq!(f[0].line, 1);
+    }
+
+    #[test]
+    fn ngon_ngu_chua_co_module_van_chay_luat_chung() {
+        let (d, e) = engine();
+        let ids = |rel: &str, text: &str| -> Vec<String> {
+            e.scan_text(rel, text, Stage::Ci)
+                .into_iter()
+                .map(|f| f.rule_id)
+                .collect()
+        };
+        // Ghép lúc chạy để chính file này không chứa chuỗi khoá.
+        let key = &format!("-----BEGIN RSA {}-----\n", "PRIVATE KEY");
+        for rel in [
+            "App/Main.swift",
+            "lib/main.dart",
+            "src/a.cpp",
+            "Makefile",
+            "bin/deploy",
+            "x.ex",
+        ] {
+            assert!(
+                ids(rel, key).contains(&"universal.secret.private-key".to_string()),
+                "{rel} không chạy luật bí mật"
+            );
+        }
+        // Comment theo kiểu của từng họ ngôn ngữ: luật comment chạy, luật code không bắt nhầm comment.
+        assert!(
+            ids("a.swift", "// TODO: implement this\n")
+                .iter()
+                .any(|i| i == "universal.ai.todo-implement")
+        );
+        // Lockfile, nhị phân: không quét.
+        assert!(ids("Gemfile.lock", key).is_empty());
+        assert!(ids("logo.PNG", key).is_empty());
+        // File không đuôi nhưng là nhị phân trên đĩa: bỏ qua khi đọc.
+        std::fs::write(
+            d.path().join("tool"),
+            [b"\x7fELF\0\0".as_slice(), key.as_bytes()].concat(),
+        )
+        .unwrap();
+        assert!(matches!(
+            e.read_source("tool").unwrap(),
+            Source::Unsupported
+        ));
+        std::fs::write(d.path().join("deploy"), key).unwrap();
+        assert!(matches!(e.read_source("deploy").unwrap(), Source::Text(_)));
     }
 
     #[test]

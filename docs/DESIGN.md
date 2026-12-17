@@ -68,7 +68,10 @@ warning, vì regex không biết dự án đã tắt nó hay chưa. Linter thậ
 
 `init` gợi ý linter theo tool tìm thấy; lệnh không có trên máy (dự án chạy trong Docker) hay cần thêm gói (ESLint 9
 bỏ formatter `unix`) thì ghi dạng comment kèm cách bật, vì bật một linter không chạy được sẽ chặn mọi lần kiểm tra.
-Ngôn ngữ chưa có module (Rust, Java...) vẫn dùng được luật chung, checkpoint review và `linters` tự khai báo.
+Ngôn ngữ chưa có module vẫn được bảo vệ bằng phần core: luật chung (bí mật, bypass, AI bỏ dở code, test bị
+xoá / bỏ qua, SQL nguy hiểm...), checkpoint review, chặn lệnh nguy hiểm, bảo vệ file cấu hình và `linters` tự khai báo.
+Mọi file văn bản đều được quét, kể cả đuôi lạ (Swift, Dart, C/C++, Elixir...) và file không đuôi (`Makefile`,
+`bin/deploy`, `id_rsa`); chỉ bỏ qua file nhị phân (có byte NUL, hoặc đuôi ảnh / nén / font...) và lockfile.
 
 ### Luật và checkpoint review
 
