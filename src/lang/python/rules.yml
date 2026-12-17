@@ -63,3 +63,324 @@ rules:
     examples:
       bad: ['subprocess.run(cmd, shell=True)']
       good: ['subprocess.run(["ls", path])']
+
+  # --- Bảo mật (Bandit S) -----------------------------------------------------
+  - id: py.security.yaml-load
+    category: security
+    languages: [python]
+    pattern: '\byaml\.(load|load_all)\s*\('
+    not_pattern: 'Loader\s*=\s*(yaml\.)?(C?SafeLoader|BaseLoader)\b'
+    message: 'yaml.load không dùng SafeLoader: YAML độc tạo được object tuỳ ý (Bandit S506).'
+    fix: Dùng yaml.safe_load(...) hoặc Loader=yaml.SafeLoader.
+    examples:
+      bad: ['cfg = yaml.load(f)', 'data = yaml.load(text, Loader=yaml.FullLoader)', 'docs = yaml.load_all(s, Loader=yaml.Loader)']
+      good: ['cfg = yaml.safe_load(f)', 'cfg = yaml.load(f, Loader=yaml.SafeLoader)', 'cfg = yaml.load(f, Loader=CSafeLoader)']
+
+  - id: py.security.pickle-load
+    severity: warning
+    category: security
+    languages: [python]
+    files: source
+    pattern: '\b(pickle|cPickle|_pickle|dill|marshal|jsonpickle)\.(loads?|Unpickler|decode)\s*\(|\bshelve\.open\s*\('
+    not_pattern: '\.loads\(\s*\w+\.dumps\('
+    message: 'Giải tuần tự pickle / marshal chạy được code tuỳ ý nếu dữ liệu không tin cậy (Bandit S301 / S302).'
+    fix: Dữ liệu từ ngoài (request, file người dùng, cache dùng chung) dùng JSON; pickle chỉ cho dữ liệu chính mình ghi.
+    examples:
+      bad: ['obj = pickle.loads(request.body)', 'm = marshal.load(f)', 'db = shelve.open(path)']
+      good: ['obj = json.loads(request.body)', 'blob = pickle.dumps(obj)', 'r = pickle.loads(pickle.dumps(req))']
+
+  - id: py.security.os-system-dynamic
+    severity: warning
+    category: security
+    languages: [python]
+    pattern: '\bos\.(system|popen)\s*\(\s*(f["'']|[A-Za-z_]|["''][^"'']*["'']\s*(%|\+|\.format\b))'
+    message: 'os.system / os.popen với chuỗi ghép động: chèn lệnh shell (Bandit S605).'
+    fix: Dùng subprocess.run([...]) với list tham số, không qua shell.
+    examples:
+      bad: ['os.system(f"rm {path}")', 'os.system("ls " + d)', 'os.popen(cmd)']
+      good: ['os.system("clear")', 'subprocess.run(["rm", path], check=True)']
+
+  - id: py.security.mktemp
+    category: security
+    languages: [python]
+    pattern: '\btempfile\.mktemp\s*\(|^\s*from\s+tempfile\s+import\b.*\bmktemp\b'
+    message: 'tempfile.mktemp tạo tên rồi mới mở file: race condition, đã deprecated (Bandit S306).'
+    fix: Dùng tempfile.mkstemp() / NamedTemporaryFile() / TemporaryDirectory().
+    examples:
+      bad: ['path = tempfile.mktemp(suffix=".csv")', 'from tempfile import mktemp']
+      good: ['fd, path = tempfile.mkstemp(suffix=".csv")', 'from tempfile import mkstemp']
+
+  - id: py.security.hashlib-weak
+    severity: warning
+    category: security
+    languages: [python]
+    files: source
+    pattern: '\bhashlib\.(md5|sha1)\s*\(|\bhashlib\.new\(\s*["''](md5|sha1)["'']'
+    not_pattern: 'usedforsecurity\s*=\s*False'
+    message: 'MD5 / SHA1 không dùng được cho bảo mật (Bandit S324).'
+    fix: 'Bảo mật: sha256 / blake2 / hmac; chỉ để checksum / cache key: thêm usedforsecurity=False cho rõ ý.'
+    examples:
+      bad: ['h = hashlib.md5(data).hexdigest()', 'h = hashlib.new("sha1", data)']
+      good: ['h = hashlib.sha256(data).hexdigest()', 'etag = hashlib.md5(body, usedforsecurity=False).hexdigest()']
+
+  - id: py.requests-no-timeout
+    severity: warning
+    category: reliability
+    languages: [python]
+    files: source
+    pattern: '\brequests\.(get|post|put|patch|delete|head|options|request)\s*\(.*\)\s*(#.*)?$'
+    not_pattern: '\btimeout\s*=|>>>'
+    message: 'requests không có timeout: đối tác treo là worker treo theo, mặc định chờ vô hạn (Bandit S113).'
+    fix: Thêm timeout=(kết nối, đọc), ví dụ timeout=(3, 10).
+    examples:
+      bad: ['r = requests.get(url)', 'resp = requests.post(API, json=payload, headers=h)']
+      good: ['r = requests.get(url, timeout=10)', 'r = requests.post(', 'r = httpx.get(url)']
+
+  - id: py.assert-runtime
+    severity: warning
+    category: reliability
+    languages: [python]
+    files: source
+    requires: {bandit: ">=0"}
+    exclude: ['**/conftest.py', '**/tests/**', '**/test/**', '**/testing/**']
+    pattern: '^\s*assert\b'
+    message: 'assert bị bỏ khi chạy python -O: không dùng để kiểm tra quyền / đầu vào lúc chạy (Bandit S101).'
+    fix: 'Dùng if ...: raise ValueError / PermissionError(...).'
+    examples:
+      bad: ['    assert user.is_admin', 'assert amount > 0, "amount"']
+      good: ['    if not user.is_admin: raise PermissionError("admin only")']
+
+  # --- Lỗi hay gặp (flake8-bugbear B) ------------------------------------------
+  - id: py.mutable-default-arg
+    severity: warning
+    category: reliability
+    languages: [python]
+    pattern: '^\s*(async\s+)?def\s+\w+\s*\(.*\b\w+\s*(:\s*[^=,()]+)?=\s*(\[\]|\{\}|\[\s*[^\]\s]|\{\s*[^}\s]|list\(\)|dict\(\)|set\(\)|(collections\.)?(defaultdict|OrderedDict|deque|Counter)\()'
+    message: 'Tham số mặc định là list / dict / set dùng chung giữa mọi lần gọi (bugbear B006).'
+    fix: 'Mặc định None, tạo mới trong thân hàm: `items = [] if items is None else items`.'
+    examples:
+      bad: ['def add(item, items=[]):', 'def f(a, opts: dict = {}):', '    async def g(x, seen=set()):']
+      good: ['def add(item, items=None):', 'def f(a, opts: dict | None = None):', 'def g(x=(1, 2)):']
+
+  - id: py.print
+    severity: warning
+    category: debug
+    languages: [python]
+    files: source
+    exclude: ['**/scripts/**', '**/bin/**', '**/manage.py', '**/__main__.py', '**/cli.py', '**/cli/**', '**/examples/**', '**/docs/**', '**/setup.py', '**/noxfile.py', '**/conftest.py']
+    pattern: '^\s*print\s*\('
+    message: 'print() trong code thư viện / ứng dụng: không vào log, không tắt được (flake8-print T201).'
+    fix: Dùng logging (logger = logging.getLogger(__name__)).
+    examples:
+      bad: ['    print(user)', 'print("debug", x)']
+      good: ['    logger.info("user %s", user.id)', 'blueprint(app)']
+
+  # --- Mặc định của Ruff (E / F): chỉ chạy khi dự án dùng ruff ----------------
+  - id: py.ruff.none-comparison
+    category: lint
+    languages: [python]
+    requires: {ruff: ">=0"}
+    pattern: '(==|!=)\s*None\b|\bNone\s*(==|!=)'
+    message: 'So sánh với None bằng == / != (Ruff E711, CI ruff sẽ fail).'
+    fix: Dùng `is None` / `is not None`.
+    examples:
+      bad: ['if x == None:', 'return y != None']
+      good: ['if x is None:', 'if x is not None:']
+
+  - id: py.ruff.bool-comparison
+    category: lint
+    languages: [python]
+    requires: {ruff: ">=0"}
+    pattern: '(==|!=)\s*(True|False)\b|\b(True|False)\s*(==|!=)'
+    message: 'So sánh với True / False bằng == (Ruff E712, CI ruff sẽ fail).'
+    fix: Dùng `if cond:` / `if not cond:` (hoặc `is True` khi cần đúng giá trị bool).
+    examples:
+      bad: ['if ok == True:', 'while done != False:']
+      good: ['if ok:', 'if flag is True:']
+
+  - id: py.ruff.type-comparison
+    category: lint
+    languages: [python]
+    requires: {ruff: ">=0"}
+    pattern: '\btype\([^()]*\)\s*(==|!=)|(==|!=)\s*type\('
+    message: 'So kiểu bằng type(x) == (Ruff E721, CI ruff sẽ fail).'
+    fix: Dùng isinstance(x, T), hoặc `type(x) is T` khi cần đúng kiểu.
+    examples:
+      bad: ['if type(x) == int:', 'ok = type(a) != type(b)']
+      good: ['if isinstance(x, int):', 'if type(x) is int:']
+
+  - id: py.ruff.star-import
+    category: lint
+    languages: [python]
+    requires: {ruff: ">=0"}
+    exclude: ['**/__init__.py']
+    pattern: '^\s*from\s+[\w.]+\s+import\s+\*'
+    message: 'import * làm mờ tên đang dùng (Ruff F403, CI ruff sẽ fail).'
+    fix: Import đúng các tên cần dùng.
+    examples:
+      bad: ['from os.path import *', 'from .models import *']
+      good: ['from os.path import join, exists']
+
+  - id: py.ruff.lambda-assignment
+    category: lint
+    languages: [python]
+    requires: {ruff: ">=0"}
+    pattern: '^\s*[A-Za-z_]\w*\s*(:\s*[^=]+)?=\s*lambda\b'
+    not_pattern: ',\s*(#.*)?$'
+    message: 'Gán lambda vào biến (Ruff E731, CI ruff sẽ fail).'
+    fix: Viết `def`.
+    examples:
+      bad: ['square = lambda x: x * x', '    key: Callable = lambda r: r.id']
+      good: ['rows.sort(key=lambda r: r.id)', 'def square(x): return x * x', '    view_func=lambda **kw: send(**kw),  # type: ignore']
+
+  - id: py.ruff.ambiguous-name
+    category: lint
+    languages: [python]
+    requires: {ruff: ">=0"}
+    pattern: '^\s*(l|O|I)\s*(:\s*[^=]+)?=[^=]|\bfor\s+(l|O|I)\s+in\b|\blambda\s+(l|O|I)\s*:'
+    message: 'Tên biến l / O / I dễ nhầm với 1 / 0 (Ruff E741, CI ruff sẽ fail).'
+    fix: Đặt tên có nghĩa.
+    examples:
+      bad: ['l = []', 'for l in lines:', 'O = 0']
+      good: ['lines = []', 'for line in lines:', 'if l == 1:']
+
+  # --- Cú pháp mới hơn version Python của dự án (lỗi khi chạy) -----------------
+  - id: py.compat.walrus
+    category: compat
+    languages: [python]
+    requires: {python: "<3.8"}
+    pattern: '\(\s*[A-Za-z_]\w*\s*:='
+    message: 'Python < 3.8 chưa có toán tử := (lỗi cú pháp).'
+    fix: Gán ra biến ở dòng trước.
+    examples:
+      bad: ['if (n := len(a)) > 10:', 'while (line := f.readline()):']
+      good: ['n = len(a)']
+
+  - id: py.compat.fstring-debug
+    category: compat
+    languages: [python]
+    requires: {python: "<3.8"}
+    pattern: '\bf["''][^"'']*\{[^{}]*[^=!<>]=\}'
+    message: 'Python < 3.8 chưa có f-string dạng {x=} (lỗi cú pháp).'
+    fix: 'Viết rõ: f"x={x}".'
+    examples:
+      bad: ['print(f"{x=}")', 'log(f"total {a+b=}")']
+      good: ['print(f"x={x}")', 'f"{a == b}"']
+
+  - id: py.compat.str-removeprefix
+    category: compat
+    languages: [python]
+    requires: {python: "<3.9"}
+    pattern: '\.(removeprefix|removesuffix)\('
+    message: 'Python < 3.9 chưa có str.removeprefix / removesuffix.'
+    fix: 'Dùng `s[len(p):] if s.startswith(p) else s`.'
+    examples:
+      bad: ['name = path.removeprefix("/")']
+      good: ['name = path[1:] if path.startswith("/") else path']
+
+  - id: py.compat.builtin-generic
+    category: compat
+    languages: [python]
+    requires: {python: "<3.9"}
+    pattern: '(:|->)\s*(list|dict|set|tuple|frozenset|type)\['
+    not_pattern: '^\s*#'
+    message: 'Python < 3.9: list[int] / dict[str, X] trong annotation lỗi khi chạy (trừ khi có from __future__ import annotations).'
+    fix: Dùng typing.List / typing.Dict, hoặc thêm `from __future__ import annotations` đầu file.
+    examples:
+      bad: ['def f(xs: list[int]) -> dict[str, int]:', 'names: set[str] = set()']
+      good: ['def f(xs: List[int]) -> Dict[str, int]:']
+
+  - id: py.compat.match-statement
+    category: compat
+    languages: [python]
+    requires: {python: "<3.10"}
+    pattern: '^\s*match\s+[^=()]+:\s*$|^\s*match\s*\(.*\)\s*:\s*$'
+    message: 'Python < 3.10 chưa có match / case (lỗi cú pháp).'
+    fix: Dùng if / elif hoặc dict tra hàm.
+    examples:
+      bad: ['    match command:', 'match (a, b):']
+      good: ['m = match(pattern, s)', 're.match(p, s)']
+
+  - id: py.compat.union-operator
+    category: compat
+    languages: [python]
+    requires: {python: "<3.10"}
+    pattern: '(:|->)\s*[A-Za-z_][\w.\[\], ]*\s\|\s*(None|[A-Za-z_][\w.]*)\b'
+    message: 'Python < 3.10: kiểu `X | None` trong annotation lỗi khi chạy (trừ khi có from __future__ import annotations).'
+    fix: Dùng Optional[X] / Union[X, Y].
+    examples:
+      bad: ['def f(x: int | None) -> str | None:', 'name: str | None = None']
+      good: ['def f(x: Optional[int]) -> Optional[str]:', 'flags = a | b']
+
+  - id: py.compat.zip-strict
+    category: compat
+    languages: [python]
+    requires: {python: "<3.10"}
+    pattern: '\bzip\(.*\bstrict\s*='
+    message: 'Python < 3.10: zip() chưa có tham số strict (TypeError khi chạy).'
+    fix: Kiểm độ dài bằng tay trước khi zip.
+    examples:
+      bad: ['for a, b in zip(xs, ys, strict=True):']
+      good: ['for a, b in zip(xs, ys):']
+
+  - id: py.compat.except-star
+    category: compat
+    languages: [python]
+    requires: {python: "<3.11"}
+    pattern: '^\s*except\s*\*'
+    message: 'Python < 3.11 chưa có except* (lỗi cú pháp).'
+    fix: Bắt ExceptionGroup bằng except thường (thư viện exceptiongroup).
+    examples:
+      bad: ['    except* ValueError:']
+      good: ['    except ValueError:']
+
+  # --- Cách viết cũ khi version đã đủ mới (pyupgrade UP) -------------------------
+  - id: py.upgrade.typing-alias
+    severity: warning
+    category: style
+    languages: [python]
+    requires: {python: ">=3.9"}
+    pattern: '(:|->|\[|,)\s*(typing\.)?(List|Dict|Set|FrozenSet|Tuple|Type)\['
+    not_pattern: '#\s*type:'
+    message: 'Python >= 3.9 dùng list[...] / dict[...] thay cho typing.List / Dict (pyupgrade UP006).'
+    fix: Đổi sang kiểu builtin.
+    examples:
+      bad: ['def f(xs: List[int]) -> Dict[str, int]:', 'x: typing.Tuple[int, int] = (1, 2)']
+      good: ['def f(xs: list[int]) -> dict[str, int]:']
+
+  - id: py.upgrade.optional
+    severity: warning
+    category: style
+    languages: [python]
+    requires: {python: ">=3.10"}
+    pattern: '(:|->|\[|,)\s*(typing\.)?(Optional|Union)\['
+    not_pattern: '#\s*type:'
+    message: 'Python >= 3.10 dùng X | None / X | Y thay cho Optional / Union (pyupgrade UP007).'
+    fix: Đổi sang toán tử |.
+    examples:
+      bad: ['def f(x: Optional[int]) -> Union[int, str]:']
+      good: ['def f(x: int | None) -> int | str:']
+
+  - id: py.upgrade.super-args
+    severity: warning
+    category: style
+    languages: [python]
+    requires: {python: ">=3"}
+    pattern: '\bsuper\(\s*[A-Za-z_]\w*\s*,\s*(self|cls)\s*\)'
+    message: 'Python 3 viết super() không cần tham số (pyupgrade UP008).'
+    fix: Dùng super().
+    examples:
+      bad: ['super(MyView, self).__init__()']
+      good: ['super().__init__()']
+
+  - id: py.upgrade.object-base
+    severity: warning
+    category: style
+    languages: [python]
+    requires: {python: ">=3"}
+    pattern: '^\s*class\s+\w+\s*\(\s*object\s*\)\s*:'
+    message: 'Python 3 không cần kế thừa object (pyupgrade UP004).'
+    fix: 'Viết `class X:`.'
+    examples:
+      bad: ['class Config(object):']
+      good: ['class Config:', 'class Config(Base):']
