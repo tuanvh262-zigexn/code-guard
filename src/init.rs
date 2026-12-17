@@ -1,4 +1,4 @@
-//! `codeguard init`: tạo cấu hình và cắm hook / MCP vào Claude Code (gộp, không ghi đè cấu hình cũ).
+//! `aiguard init`: tạo cấu hình và cắm hook / MCP vào Claude Code (gộp, không ghi đè cấu hình cũ).
 
 use crate::config::{CONFIG_FILE, Config};
 use crate::engine::Engine;
@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-const CONFIG_TEMPLATE: &str = r#"# Cấu hình codeguard. Bỏ trống mục nào thì dùng mặc định.
+const CONFIG_TEMPLATE: &str = r#"# Cấu hình aiguard. Bỏ trống mục nào thì dùng mặc định.
 version: 1
 
 # Module ngôn ngữ của dự án (luật chung universal luôn chạy). Có: {available}
@@ -27,7 +27,7 @@ versions:{versions}
 # ignore: ['**/vendor/**', '**/node_modules/**', '**/tmp/**', '**/log/**']
 
 # File AI không được sửa (mặc định đã gồm cấu hình guard, .claude/settings*.json, .mcp.json, .git/hooks, .git/config)
-# protected_paths: ['**/.codeguard.yml', '**/.codeguard/**']
+# protected_paths: ['**/.aiguard.yml', '**/.aiguard/**']
 
 # File chứa bí mật: AI không được ghi, không được commit (mặc định: .env, *.pem, *.key, id_rsa, credentials.json...)
 # sensitive_paths: ['**/.env', '**/.env.*']
@@ -43,7 +43,7 @@ versions:{versions}
 
 const LINTERS_HINT: &str = "\n# Linter CI chạy trên file đã đổi, chỉ giữ lỗi ở dòng mới (khi AI dừng, pre-commit, `check`).\n# Đầu ra phải có dạng `file:dòng[:cột]: thông báo`. `{files}` trong run = chỗ đặt danh sách file.\n# linters:\n#   - name: rubocop\n#     run: [bundle, exec, rubocop, --format, emacs, --force-exclusion]\n#     files: ['**/*.rb']\n#     cwd: backend            # workspace con (tuỳ chọn)\n#     timeout_secs: 300\n";
 
-const PROJECT_RULES_TEMPLATE: &str = r#"# Luật riêng của dự án. Mỗi luật nên có ví dụ bad/good; kiểm tra bằng `codeguard rules --test`.
+const PROJECT_RULES_TEMPLATE: &str = r#"# Luật riêng của dự án. Mỗi luật nên có ví dụ bad/good; kiểm tra bằng `aiguard rules --test`.
 rules: []
 #  - id: project.no-raw-axios
 #    severity: error            # error chặn, warning chỉ nhắc
@@ -58,11 +58,11 @@ rules: []
 #      good: ['apiClient.get(url)']
 "#;
 
-/// Không tìm thấy codeguard thì chặn commit (thiếu guard không được coi là "không có lỗi").
-const PRE_COMMIT: &str = "#!/bin/sh\n# codeguard: chặn vi phạm mới trong file đã stage\nif ! command -v codeguard >/dev/null 2>&1; then\n  echo 'codeguard: không thấy lệnh codeguard trong PATH; cài lại hoặc tự gỡ hook này.' >&2\n  exit 1\nfi\nexec codeguard check --staged\n";
+/// Không tìm thấy aiguard thì chặn commit (thiếu guard không được coi là "không có lỗi").
+const PRE_COMMIT: &str = "#!/bin/sh\n# aiguard: chặn vi phạm mới trong file đã stage\nif ! command -v aiguard >/dev/null 2>&1; then\n  echo 'aiguard: không thấy lệnh aiguard trong PATH; cài lại hoặc tự gỡ hook này.' >&2\n  exit 1\nfi\nexec aiguard check --staged\n";
 
 /// Tool MCP ghi file luật: Claude Code luôn hỏi người dùng trước khi chạy.
-pub(crate) const ASK_TOOLS: &[&str] = &["mcp__codeguard__codeguard_promote_rule"];
+pub(crate) const ASK_TOOLS: &[&str] = &["mcp__aiguard__aiguard_promote_rule"];
 
 fn write_if_missing(root: &Path, rel: &str, body: &str, log: &mut Vec<String>) -> Result<()> {
     let path = root.join(rel);
@@ -118,7 +118,7 @@ pub fn merge_ask_permissions(settings: &mut Value) -> Result<bool> {
     Ok(changed)
 }
 
-/// Hook của codeguard: (sự kiện, matcher, đối số sau tên chương trình).
+/// Hook của aiguard: (sự kiện, matcher, đối số sau tên chương trình).
 const HOOKS: &[(&str, Option<&str>, &str)] = &[
     ("SessionStart", None, "hook session-start"),
     (
@@ -134,14 +134,14 @@ const HOOKS: &[(&str, Option<&str>, &str)] = &[
     ("Stop", None, "hook stop"),
 ];
 
-/// Lệnh hook có phải của codeguard cho sự kiện này không (`codeguard hook stop`,
-/// `/abs/codeguard hook stop`, `"/có dấu cách/codeguard" hook stop`).
-fn is_codeguard_hook(command: &str, args: &str) -> bool {
+/// Lệnh hook có phải của aiguard cho sự kiện này không (`aiguard hook stop`,
+/// `/abs/aiguard hook stop`, `"/có dấu cách/aiguard" hook stop`).
+fn is_aiguard_hook(command: &str, args: &str) -> bool {
     let Some(prog) = command.strip_suffix(args).map(str::trim_end) else {
         return false;
     };
     let prog = prog.trim_matches('"').trim_matches('\'');
-    prog == "codeguard" || prog.ends_with("/codeguard")
+    prog == "aiguard" || prog.ends_with("/aiguard")
 }
 
 /// Tên chương trình trong lệnh hook; đường dẫn có khoảng trắng thì đặt trong ngoặc kép.
@@ -153,8 +153,8 @@ pub fn hook_program(program: &str) -> String {
     }
 }
 
-/// Gộp hook codeguard vào settings của Claude Code. `program` là `codeguard` (settings của dự án,
-/// dùng chung qua git) hoặc đường dẫn tuyệt đối (settings của người dùng). Hook codeguard đã có
+/// Gộp hook aiguard vào settings của Claude Code. `program` là `aiguard` (settings của dự án,
+/// dùng chung qua git) hoặc đường dẫn tuyệt đối (settings của người dùng). Hook aiguard đã có
 /// với chương trình khác (cài lại ở chỗ khác) thì cập nhật, không thêm bản thứ hai.
 pub fn merge_claude_hooks(settings: &mut Value, program: &str) -> Result<bool> {
     // Hook Stop chạy cả linter của dự án (timeout mặc định 300s): đặt thời hạn hook dài hơn.
@@ -179,7 +179,7 @@ pub fn merge_claude_hooks(settings: &mut Value, program: &str) -> Result<bool> {
                     let Some(c) = h.get("command").and_then(Value::as_str) else {
                         continue;
                     };
-                    if is_codeguard_hook(c, args) {
+                    if is_aiguard_hook(c, args) {
                         mine = true;
                         if c != command {
                             h["command"] = json!(command);
@@ -188,7 +188,7 @@ pub fn merge_claude_hooks(settings: &mut Value, program: &str) -> Result<bool> {
                     }
                 }
             }
-            // Bản mới thêm tool vào matcher (Read): cập nhật nhóm hook của codeguard.
+            // Bản mới thêm tool vào matcher (Read): cập nhật nhóm hook của aiguard.
             if mine {
                 present = true;
                 if let Some(m) = matcher
@@ -216,7 +216,7 @@ pub fn merge_claude_hooks(settings: &mut Value, program: &str) -> Result<bool> {
     Ok(changed)
 }
 
-/// Bỏ hook codeguard khỏi settings (gỡ cài đặt); nhóm hook rỗng sau khi bỏ thì xoá luôn.
+/// Bỏ hook aiguard khỏi settings (gỡ cài đặt); nhóm hook rỗng sau khi bỏ thì xoá luôn.
 pub fn remove_claude_hooks(settings: &mut Value) -> bool {
     let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut) else {
         return false;
@@ -232,7 +232,7 @@ pub fn remove_claude_hooks(settings: &mut Value) -> bool {
                 hs.retain(|h| {
                     !h.get("command")
                         .and_then(Value::as_str)
-                        .is_some_and(|c| is_codeguard_hook(c, args))
+                        .is_some_and(|c| is_aiguard_hook(c, args))
                 });
                 changed |= hs.len() != before;
             }
@@ -439,7 +439,7 @@ fn suggest_linters(versions: &BTreeMap<String, String>) -> Vec<SuggestedLinter> 
     let mut out = Vec::new();
     if has("ccru") {
         // ccru = RuboCop của dự án + luật JS / ERB riêng; truyền file thì nó lint cả file,
-        // codeguard lọc lại chỉ dòng mới (giống ccru chạy trên diff ở CI).
+        // aiguard lọc lại chỉ dòng mới (giống ccru chạy trên diff ở CI).
         out.push(s(
             "ccru",
             &["bundle", "exec", "ccru"],
@@ -665,7 +665,7 @@ pub fn init(
     }
     write_if_missing(
         root,
-        ".codeguard/rules/project.yml",
+        ".aiguard/rules/project.yml",
         PROJECT_RULES_TEMPLATE,
         &mut log,
     )?;
@@ -678,14 +678,14 @@ pub fn init(
             .context(".mcp.json phải là object")?
             .entry("mcpServers")
             .or_insert_with(|| json!({}));
-        if servers.get("codeguard").is_none() {
-            servers["codeguard"] = json!({"command": "codeguard", "args": ["serve"]});
+        if servers.get("aiguard").is_none() {
+            servers["aiguard"] = json!({"command": "aiguard", "args": ["serve"]});
             write_json(&mcp_path, &mcp)?;
-            log.push("thêm MCP server codeguard vào .mcp.json".into());
+            log.push("thêm MCP server aiguard vào .mcp.json".into());
         }
         let settings_path = root.join(".claude/settings.json");
         let mut settings = read_json(&settings_path)?;
-        let hooks = merge_claude_hooks(&mut settings, "codeguard")?;
+        let hooks = merge_claude_hooks(&mut settings, "aiguard")?;
         let ask = merge_ask_permissions(&mut settings)?;
         if hooks || ask {
             write_json(&settings_path, &settings)?;
@@ -695,7 +695,7 @@ pub fn init(
         }
         if ask {
             log.push(
-                "thêm codeguard_promote_rule vào permissions.ask (luôn hỏi trước khi ghi luật)"
+                "thêm aiguard_promote_rule vào permissions.ask (luôn hỏi trước khi ghi luật)"
                     .into(),
             );
         }
@@ -706,11 +706,11 @@ pub fn init(
         if hook.exists() {
             let body = std::fs::read_to_string(&hook)
                 .with_context(|| format!("đọc {}", hook.display()))?;
-            if body.contains("codeguard check --staged") {
-                log.push(format!("giữ nguyên {} (đã gọi codeguard)", hook.display()));
+            if body.contains("aiguard check --staged") {
+                log.push(format!("giữ nguyên {} (đã gọi aiguard)", hook.display()));
             } else {
                 log.push(format!(
-                    "đã có {} (không phải của codeguard): tự thêm dòng `codeguard check --staged || exit 1` vào đó",
+                    "đã có {} (không phải của aiguard): tự thêm dòng `aiguard check --staged || exit 1` vào đó",
                     hook.display()
                 ));
             }
@@ -778,8 +778,8 @@ mod tests {
     #[test]
     fn gop_hook_khong_trung_va_giu_cau_hinh_cu() {
         let mut s = json!({"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "other"}]}]}});
-        assert!(merge_claude_hooks(&mut s, "codeguard").unwrap());
-        assert!(!merge_claude_hooks(&mut s, "codeguard").unwrap());
+        assert!(merge_claude_hooks(&mut s, "aiguard").unwrap());
+        assert!(!merge_claude_hooks(&mut s, "aiguard").unwrap());
         assert_eq!(s["model"], "x");
         assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 2);
         assert_eq!(s["hooks"]["Stop"][1]["hooks"][0]["timeout"], 600);
@@ -789,28 +789,28 @@ mod tests {
         );
         // Bản cũ thiếu Read trong matcher: cập nhật.
         s["hooks"]["PreToolUse"][0]["matcher"] = json!("Bash|Write|Edit|MultiEdit|NotebookEdit");
-        assert!(merge_claude_hooks(&mut s, "codeguard").unwrap());
+        assert!(merge_claude_hooks(&mut s, "aiguard").unwrap());
         assert_eq!(
             s["hooks"]["PreToolUse"][0]["matcher"],
             "Bash|Read|Write|Edit|MultiEdit|NotebookEdit"
         );
         // Cài lại ở chỗ khác: cập nhật đường dẫn, không thêm hook thứ hai.
-        assert!(merge_claude_hooks(&mut s, "/opt/my tools/codeguard").unwrap());
+        assert!(merge_claude_hooks(&mut s, "/opt/my tools/aiguard").unwrap());
         assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 2);
         assert_eq!(
             s["hooks"]["Stop"][1]["hooks"][0]["command"],
-            "\"/opt/my tools/codeguard\" hook stop"
+            "\"/opt/my tools/aiguard\" hook stop"
         );
-        assert!(!merge_claude_hooks(&mut s, "/opt/my tools/codeguard").unwrap());
-        // Gỡ: chỉ bỏ hook codeguard, giữ hook khác.
+        assert!(!merge_claude_hooks(&mut s, "/opt/my tools/aiguard").unwrap());
+        // Gỡ: chỉ bỏ hook aiguard, giữ hook khác.
         assert!(remove_claude_hooks(&mut s));
         assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 1);
         assert_eq!(s["hooks"]["Stop"][0]["hooks"][0]["command"], "other");
         assert!(s["hooks"]["PreToolUse"].as_array().unwrap().is_empty());
         assert!(!remove_claude_hooks(&mut s));
-        // Lệnh khác có chữ codeguard không bị nhầm là hook codeguard.
-        assert!(!is_codeguard_hook("mycodeguard hook stop", "hook stop"));
-        assert!(!is_codeguard_hook("codeguard hook stopx", "hook stop"));
+        // Lệnh khác có chữ aiguard không bị nhầm là hook aiguard.
+        assert!(!is_aiguard_hook("myaiguard hook stop", "hook stop"));
+        assert!(!is_aiguard_hook("aiguard hook stopx", "hook stop"));
     }
 
     #[test]
@@ -834,14 +834,14 @@ mod tests {
                 .any(|l| l.contains("chưa tìm thấy version rails")),
             "{log:?}"
         );
-        let cfg = std::fs::read_to_string(d.path().join(".codeguard.yml")).unwrap();
+        let cfg = std::fs::read_to_string(d.path().join(".aiguard.yml")).unwrap();
         assert!(cfg.contains("languages: [ruby, javascript]"), "{cfg}");
         let mcp = read_json(&d.path().join(".mcp.json")).unwrap();
-        assert_eq!(mcp["mcpServers"]["codeguard"]["args"][0], "serve");
+        assert_eq!(mcp["mcpServers"]["aiguard"]["args"][0], "serve");
         let settings = read_json(&d.path().join(".claude/settings.json")).unwrap();
         assert_eq!(
             settings["permissions"]["ask"][0],
-            "mcp__codeguard__codeguard_promote_rule"
+            "mcp__aiguard__aiguard_promote_rule"
         );
         let log = init(d.path(), &opts, &mut no_ask).unwrap();
         assert!(log.iter().all(|l| l.starts_with("giữ nguyên")), "{log:?}");
@@ -908,7 +908,7 @@ mod tests {
         };
         let mut no_ask = |_: &str| -> Result<String> { panic!("không được hỏi") };
         init(d.path(), &opts, &mut no_ask).unwrap();
-        let cfg = std::fs::read_to_string(d.path().join(".codeguard.yml")).unwrap();
+        let cfg = std::fs::read_to_string(d.path().join(".aiguard.yml")).unwrap();
         assert!(cfg.contains("  - path: \"legacy\"\n    languages: [ruby]\n    versions: {rails: \"3.2.22\", ruby: \"2.1.5\"}"), "{cfg}");
         assert!(
             cfg.contains("versions: {node: \"20\", vue: \"3.4.0\"}"),
@@ -949,7 +949,7 @@ mod tests {
             "{}",
             asked.borrow()
         );
-        let cfg = std::fs::read_to_string(d.path().join(".codeguard.yml")).unwrap();
+        let cfg = std::fs::read_to_string(d.path().join(".aiguard.yml")).unwrap();
         assert!(cfg.contains("languages: [python]"));
         let bad = Options {
             languages: Some(vec!["cobol".into()]),
@@ -986,7 +986,7 @@ mod tests {
     }
 
     #[test]
-    fn git_hook_chan_khi_thieu_codeguard() {
+    fn git_hook_chan_khi_thieu_aiguard() {
         let d = crate::git::testutil::repo();
         let opts = Options {
             git_hook: true,

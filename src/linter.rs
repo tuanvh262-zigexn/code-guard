@@ -1,6 +1,6 @@
 //! Chạy linter thật của dự án (ccru, rubocop, eslint, ruff, golangci-lint, phpcs...) trên các file đã
 //! đổi và chỉ giữ lỗi nằm trên dòng thêm / sửa, giống CI kiểu "chỉ lint phần mới". Luật regex của
-//! codeguard bắt sớm lúc AI ghi file; linter thật bảo đảm đúng y như CI (cấu hình, version của dự án).
+//! aiguard bắt sớm lúc AI ghi file; linter thật bảo đảm đúng y như CI (cấu hình, version của dự án).
 //!
 //! Đầu ra được đọc theo dạng `đường/dẫn:dòng[:cột]: thông báo` (định dạng emacs / unix / concise của
 //! hầu hết linter; đường dẫn không chứa khoảng trắng). Linter không chạy được, quá thời gian, hoặc thoát lỗi mà không in dòng nào đọc
@@ -166,7 +166,7 @@ impl Linter {
                 )
             };
             bail!(
-                "linter `{}` thoát lỗi mà không báo dòng nào thuộc file đang lint (lệnh sai, thiếu tool, Docker chưa chạy, linter crash?).{hint} Sửa `linters` trong .codeguard.yml.\n{}",
+                "linter `{}` thoát lỗi mà không báo dòng nào thuộc file đang lint (lệnh sai, thiếu tool, Docker chưa chạy, linter crash?).{hint} Sửa `linters` trong .aiguard.yml.\n{}",
                 self.cfg.name,
                 tail.join("\n")
             );

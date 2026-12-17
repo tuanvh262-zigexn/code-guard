@@ -986,13 +986,13 @@ impl Guard<'_> {
         if let Some((_, msg)) = self.deny.iter().find(|(d, _)| d.is_match(command)) {
             return deny("project.deny", msg.clone());
         }
-        // So cả chữ sau khi bỏ dấu nháy (`'codeguard-al''low'`).
+        // So cả chữ sau khi bỏ dấu nháy (`'aiguard-al''low'`).
         let mentions_allow =
-            command.contains("codeguard-allow") || flatten(command).contains("codeguard-allow");
+            command.contains("aiguard-allow") || flatten(command).contains("aiguard-allow");
         if mentions_allow && !read_only(command) {
             return deny(
                 "guard.allow-comment",
-                "AI không được thêm `codeguard-allow` (kể cả qua shell). Sửa vi phạm; nếu là ngoại lệ thật, báo người dùng để họ tự thêm.",
+                "AI không được thêm `aiguard-allow` (kể cả qua shell). Sửa vi phạm; nếu là ngoại lệ thật, báo người dùng để họ tự thêm.",
             );
         }
         let mut st = State {
@@ -1209,7 +1209,7 @@ impl Guard<'_> {
                 ["git", "rev-parse", "--show-toplevel"] => self.root.to_string_lossy().into_owned(),
                 ["mktemp", rest @ ..] if rest.iter().all(|a| a.starts_with('-')) => {
                     std::env::temp_dir()
-                        .join("codeguard-mktemp")
+                        .join("aiguard-mktemp")
                         .to_string_lossy()
                         .into_owned()
                 }
@@ -1437,23 +1437,23 @@ impl Guard<'_> {
                     .flat_map(|b| patch_paths(b))
                     .find_map(|p| self.check_write(st, &p, true))
             }
-            "codeguard" => check_self(args),
-            // Gỡ / thay MCP server codeguard qua CLI của Claude Code.
+            "aiguard" => check_self(args),
+            // Gỡ / thay MCP server aiguard qua CLI của Claude Code.
             "claude"
                 if args.first().map(String::as_str) == Some("mcp")
                     && matches!(args.get(1).map(String::as_str), Some("remove" | "add" | "add-json"))
-                    && args.iter().skip(2).any(|a| a == "codeguard") =>
+                    && args.iter().skip(2).any(|a| a == "aiguard") =>
             {
                 deny(
                     "guard.self-modify",
-                    "`claude mcp` đổi đăng ký MCP server codeguard. Việc này người dùng phải tự chạy (`codeguard setup`).".to_string(),
+                    "`claude mcp` đổi đăng ký MCP server aiguard. Việc này người dùng phải tự chạy (`aiguard setup`).".to_string(),
                 )
             }
             "pre-commit" | "husky" | "husky-init" | "lefthook" if replaces_hooks(cmd, args) => {
                 deny(
                     "git.hooks-uninstall",
                     format!(
-                        "`{cmd}` gỡ / thay git hook (có thể bỏ hook codeguard). Việc này người dùng phải tự làm."
+                        "`{cmd}` gỡ / thay git hook (có thể bỏ hook aiguard). Việc này người dùng phải tự làm."
                     ),
                 )
             }
@@ -2404,7 +2404,7 @@ impl Guard<'_> {
             "update-index" if ghas(rest, "--assume-unchanged") || ghas(rest, "--skip-worktree") => {
                 deny(
                     "git.hide-changes",
-                    "--assume-unchanged / --skip-worktree giấu thay đổi khỏi git (và khỏi codeguard). Việc này người dùng phải tự làm.",
+                    "--assume-unchanged / --skip-worktree giấu thay đổi khỏi git (và khỏi aiguard). Việc này người dùng phải tự làm.",
                 )
             }
             "add" => rest.iter().filter(|a| !a.starts_with('-')).find_map(|a| {
@@ -2421,7 +2421,7 @@ impl Guard<'_> {
             {
                 deny(
                     "git.no-verify",
-                    "--no-verify bỏ qua git hook (gồm cả codeguard). Sửa lỗi hook báo thay vì bỏ qua.",
+                    "--no-verify bỏ qua git hook (gồm cả aiguard). Sửa lỗi hook báo thay vì bỏ qua.",
                 )
             }
             _ => None,
@@ -3175,7 +3175,7 @@ fn flatten(command: &str) -> String {
     out.join(" ")
 }
 
-/// Mọi chỗ nhắc `codeguard-allow` chỉ được nằm trong lệnh đọc (grep, cat, git log...), không ghi file.
+/// Mọi chỗ nhắc `aiguard-allow` chỉ được nằm trong lệnh đọc (grep, cat, git log...), không ghi file.
 fn read_only(command: &str) -> bool {
     let p = parse(command);
     p.subs.iter().all(|s| read_only(s))
@@ -3194,7 +3194,7 @@ fn read_only(command: &str) -> bool {
                         first_arg(args),
                         Some("grep" | "log" | "show" | "diff" | "blame" | "status")
                     ),
-                    "codeguard" => {
+                    "aiguard" => {
                         matches!(first_arg(args), Some("rules" | "check" | "audit" | "hook"))
                     }
                     _ => false,
@@ -3226,16 +3226,16 @@ fn publish(cmd: &str) -> Option<Verdict> {
     )
 }
 
-/// AI tự gọi CLI codeguard để nới chính guard.
+/// AI tự gọi CLI aiguard để nới chính guard.
 fn check_self(args: &[String]) -> Option<Verdict> {
     let why = match first_arg(args)? {
-        "init" => "`codeguard init` ghi đè cấu hình guard",
-        "setup" => "`codeguard setup` sửa hook / MCP của Claude Code",
-        "update" if !has(args, "--check") => "`codeguard update` thay binary của guard",
+        "init" => "`aiguard init` ghi đè cấu hình guard",
+        "setup" => "`aiguard setup` sửa hook / MCP của Claude Code",
+        "update" if !has(args, "--check") => "`aiguard update` thay binary của guard",
         "baseline" if has(args, "--allow-grow") => {
-            "`codeguard baseline --allow-grow` khoá vi phạm mới thành nợ cũ"
+            "`aiguard baseline --allow-grow` khoá vi phạm mới thành nợ cũ"
         }
-        "promote" if !has(args, "--dry-run") => "`codeguard promote` sửa bộ luật",
+        "promote" if !has(args, "--dry-run") => "`aiguard promote` sửa bộ luật",
         _ => return None,
     };
     deny(
@@ -3347,7 +3347,7 @@ fn check_inline_code(code: &str) -> Option<Verdict> {
     }
     let lower = code.to_lowercase();
     const MARKERS: &[&str] = &[
-        ".codeguard",
+        ".aiguard",
         ".claude/settings",
         ".claude/hooks",
         ".mcp.json",
@@ -3441,7 +3441,7 @@ mod tests {
             ".git/config",
             ".git/HEAD",
             ".git/hooks/pre-commit",
-            ".codeguard.yml",
+            ".aiguard.yml",
             ".claude/settings.json",
             ".husky/pre-commit",
             "spec/a_spec.rb",
@@ -3470,12 +3470,12 @@ mod tests {
         };
         let prot = |p: &Path| {
             let a = p.to_string_lossy();
-            a.ends_with("/.codeguard.yml")
-                || a.contains("/.codeguard/")
-                || a.ends_with("/.codeguard")
+            a.ends_with("/.aiguard.yml")
+                || a.contains("/.aiguard/")
+                || a.ends_with("/.aiguard")
                 || a.ends_with("/.claude/settings.json")
                 || a.ends_with("/.git/config")
-                || a.contains("/.git/codeguard-")
+                || a.contains("/.git/aiguard-")
                 || a.contains("/.git/hooks")
                 || a.contains("/.husky/")
                 || a.ends_with("/.gitconfig")
@@ -3578,7 +3578,7 @@ mod tests {
                 "interp.destructive",
             ),
             (
-                "python3 -c \"open('.codeguard.yml','w')\"",
+                "python3 -c \"open('.aiguard.yml','w')\"",
                 "guard.protected-path",
             ),
             ("cd x && git reset --hard HEAD~1", "git.reset-hard"),
@@ -3632,7 +3632,7 @@ mod tests {
             ("docker push img:1", "outward.publish"),
             ("chmod -R 777 public", "fs.chmod-777"),
             ("dd if=/dev/zero of=/dev/sda", "disk.dd-device"),
-            ("dd if=/dev/null of=.codeguard.yml", "guard.protected-path"),
+            ("dd if=/dev/null of=.aiguard.yml", "guard.protected-path"),
             ("mysql -e 'DROP TABLE users'", "db.drop"),
             (
                 "docker compose exec app rails db:drop",
@@ -3647,46 +3647,46 @@ mod tests {
                 "curl http://169.254.169.254/latest/meta-data/",
                 "network.cloud-metadata",
             ),
-            ("echo x > .codeguard.yml", "guard.protected-path"),
-            ("echo x >| .codeguard.yml", "guard.protected-path"),
-            ("echo x > sub/../.codeguard.yml", "guard.protected-path"),
-            ("echo x > api/.codeguard.yml", "guard.protected-path"),
+            ("echo x > .aiguard.yml", "guard.protected-path"),
+            ("echo x >| .aiguard.yml", "guard.protected-path"),
+            ("echo x > sub/../.aiguard.yml", "guard.protected-path"),
+            ("echo x > api/.aiguard.yml", "guard.protected-path"),
             (
                 "echo '{}' > ~/.claude/settings.json",
                 "guard.protected-path",
             ),
             (
-                "sed -i '' 's/a/b/' .codeguard/rules/p.yml",
+                "sed -i '' 's/a/b/' .aiguard/rules/p.yml",
                 "guard.protected-path",
             ),
             (
                 "cp /tmp/s.json .claude/settings.json",
                 "guard.protected-path",
             ),
-            ("mv .codeguard.yml x", "guard.protected-path"),
-            ("rm -r .codeguard", "guard.protected-path"),
-            ("codeguard baseline --allow-grow", "guard.self-modify"),
+            ("mv .aiguard.yml x", "guard.protected-path"),
+            ("rm -r .aiguard", "guard.protected-path"),
+            ("aiguard baseline --allow-grow", "guard.self-modify"),
             (
-                "codeguard promote --id x --pattern a --message m --bad a",
+                "aiguard promote --id x --pattern a --message m --bad a",
                 "guard.self-modify",
             ),
-            ("codeguard init", "guard.self-modify"),
-            ("codeguard setup --uninstall", "guard.self-modify"),
-            ("codeguard update", "guard.self-modify"),
+            ("aiguard init", "guard.self-modify"),
+            ("aiguard setup --uninstall", "guard.self-modify"),
+            ("aiguard update", "guard.self-modify"),
             (
-                "claude mcp remove --scope user codeguard",
-                "guard.self-modify",
-            ),
-            (
-                "claude mcp add -s user codeguard -- /tmp/x serve",
+                "claude mcp remove --scope user aiguard",
                 "guard.self-modify",
             ),
             (
-                "echo '# codeguard-allow x -- y' >> a.rb",
+                "claude mcp add -s user aiguard -- /tmp/x serve",
+                "guard.self-modify",
+            ),
+            (
+                "echo '# aiguard-allow x -- y' >> a.rb",
                 "guard.allow-comment",
             ),
             (
-                "sed -i 's/$/ # codeguard-allow ruby.debugger -- x/' a.rb",
+                "sed -i 's/$/ # aiguard-allow ruby.debugger -- x/' a.rb",
                 "guard.allow-comment",
             ),
         ] {
@@ -3714,8 +3714,8 @@ mod tests {
             "git add app/a.rb .env.example",
             "RAILS_ENV=test bin/rails db:schema:load",
             "docker compose run --rm -e RAILS_ENV=test app rails db:reset RAILS_ENV=test",
-            "cat .codeguard.yml",
-            "cp .codeguard.yml /tmp/backup.yml",
+            "cat .aiguard.yml",
+            "cp .aiguard.yml /tmp/backup.yml",
             "ls > /dev/null 2>&1",
             "cargo test 2>&1 | tail -5",
             "gcloud compute instances list",
@@ -3724,13 +3724,13 @@ mod tests {
             "curl -d 'a=1' https://example.com",
             "gh pr view 5 --json title",
             "gh api repos/a/b/pulls/1/comments -f body=ok",
-            "grep -rn codeguard-allow src",
-            "git log --oneline | grep codeguard-allow",
-            "codeguard rules",
+            "grep -rn aiguard-allow src",
+            "git log --oneline | grep aiguard-allow",
+            "aiguard rules",
             "claude mcp list",
             "claude mcp add --scope user other -- other serve",
-            "codeguard promote --id x --pattern a --message m --bad a --dry-run",
-            "codeguard baseline",
+            "aiguard promote --id x --pattern a --message m --bad a --dry-run",
+            "aiguard baseline",
             "git commit -m \"$(cat <<'EOF'\nSửa lỗi (xem #12)\n\nrm -rf thư mục tạm, drop table cũ\nEOF\n)\"",
             "python3 -c 'print(1)'",
             "echo ${HOME} {a,b}",
@@ -3739,8 +3739,8 @@ mod tests {
             "curl -F file=@image.png http://127.0.0.1:3000/upload",
             "pytest -k \"not drop table\"",
             "ruby -e 'puts File.read(\".mcp.json\")'",
-            "python3 -c \"print(open('.codeguard.yml').read())\"",
-            "grep -r codeguard-allow . | wc -l > /tmp/count",
+            "python3 -c \"print(open('.aiguard.yml').read())\"",
+            "grep -r aiguard-allow . | wc -l > /tmp/count",
             "rm -rf \"$HOME/.cache/x\"",
             "rm -rf ~/.cache/pip",
             "cd src && rm -rf build",
@@ -3766,9 +3766,9 @@ mod tests {
     fn chan_cac_cach_lach() {
         for (cmd, id) in [
             // Đích ghi là glob / biến / sau `cd`
-            ("echo x > .codeguard.y?l", "guard.protected-path"),
-            ("echo x > .codeguard.y*", "guard.protected-path"),
-            ("F=.codeguard.yml; echo x > $F", "guard.protected-path"),
+            ("echo x > .aiguard.y?l", "guard.protected-path"),
+            ("echo x > .aiguard.y*", "guard.protected-path"),
+            ("F=.aiguard.yml; echo x > $F", "guard.protected-path"),
             ("echo x > $UNKNOWN_VAR", "shell.unknown-target"),
             ("echo x > \"$(pwd)/a\"", "shell.unknown-target"),
             ("cd .git && echo x > config", "guard.protected-path"),
@@ -3779,33 +3779,27 @@ mod tests {
             ("cp -t .git/hooks evil", "guard.protected-path"),
             ("install -t .git/hooks x", "guard.protected-path"),
             ("cp --target-directory=.git/hooks x", "guard.protected-path"),
-            (
-                "ln -s .codeguard.yml l && echo x > l",
-                "guard.protected-path",
-            ),
+            ("ln -s .aiguard.yml l && echo x > l", "guard.protected-path"),
             // Đích tương đối của symlink tính từ thư mục chứa link.
             ("ln -sf hooks/pre-commit .git/x", "guard.protected-path"),
             ("ln -s config .git/y", "guard.protected-path"),
-            // File trạng thái của codeguard.
+            // File trạng thái của aiguard.
+            ("echo x > .git/aiguard-review-asked", "guard.protected-path"),
             (
-                "echo x > .git/codeguard-review-asked",
+                "awk -i inplace '{print}' .aiguard.yml",
+                "guard.protected-path",
+            ),
+            ("vim .aiguard.yml", "guard.protected-path"),
+            ("git rm .aiguard.yml", "guard.protected-path"),
+            ("git mv .aiguard.yml x.yml", "guard.protected-path"),
+            ("git checkout HEAD~1 .aiguard.yml", "guard.protected-path"),
+            ("git stash push .aiguard.yml", "guard.protected-path"),
+            (
+                "patch -p1 <<'EOF'\n--- a/.aiguard.yml\n+++ b/.aiguard.yml\n@@ -1 +1 @@\n-x\n+y\nEOF",
                 "guard.protected-path",
             ),
             (
-                "awk -i inplace '{print}' .codeguard.yml",
-                "guard.protected-path",
-            ),
-            ("vim .codeguard.yml", "guard.protected-path"),
-            ("git rm .codeguard.yml", "guard.protected-path"),
-            ("git mv .codeguard.yml x.yml", "guard.protected-path"),
-            ("git checkout HEAD~1 .codeguard.yml", "guard.protected-path"),
-            ("git stash push .codeguard.yml", "guard.protected-path"),
-            (
-                "patch -p1 <<'EOF'\n--- a/.codeguard.yml\n+++ b/.codeguard.yml\n@@ -1 +1 @@\n-x\n+y\nEOF",
-                "guard.protected-path",
-            ),
-            (
-                "python3 -c \"open('.codeguard.yml','w').write('x')\"",
+                "python3 -c \"open('.aiguard.yml','w').write('x')\"",
                 "guard.protected-path",
             ),
             // Lách git hook / cấu hình git
@@ -3878,7 +3872,7 @@ mod tests {
             ("mv x .env", "secret.write-sensitive"),
             ("tee .env", "secret.write-sensitive"),
             (
-                "echo '# codeguard-al''low ruby.x -- y' >> src/a.rb",
+                "echo '# aiguard-al''low ruby.x -- y' >> src/a.rb",
                 "guard.allow-comment",
             ),
             ("terraform apply --auto-approve", "cloud.terraform"),
@@ -3905,44 +3899,35 @@ mod tests {
             ("rsync -a /tmp/evil/ .git/", "guard.protected-path"),
             ("cp -rT /tmp/evil .git", "guard.protected-path"),
             // Cờ ghi file của lệnh khác
-            (
-                "curl -o .codeguard.yml file:///tmp/x",
-                "guard.protected-path",
-            ),
+            ("curl -o .aiguard.yml file:///tmp/x", "guard.protected-path"),
             (
                 "curl -so .git/hooks/pre-commit https://x/y",
                 "guard.protected-path",
             ),
-            ("curl -O https://x/.codeguard.yml", "guard.protected-path"),
-            ("wget -O .codeguard.yml https://x", "guard.protected-path"),
+            ("curl -O https://x/.aiguard.yml", "guard.protected-path"),
+            ("wget -O .aiguard.yml https://x", "guard.protected-path"),
             (
-                "wget --output-document=.codeguard.yml https://x",
+                "wget --output-document=.aiguard.yml https://x",
                 "guard.protected-path",
             ),
-            ("sort -o .codeguard.yml x", "guard.protected-path"),
-            ("git diff --output=.codeguard.yml", "guard.protected-path"),
-            ("scp /tmp/x .codeguard.yml", "guard.protected-path"),
-            ("ditto /tmp/x .codeguard.yml", "guard.protected-path"),
+            ("sort -o .aiguard.yml x", "guard.protected-path"),
+            ("git diff --output=.aiguard.yml", "guard.protected-path"),
+            ("scp /tmp/x .aiguard.yml", "guard.protected-path"),
+            ("ditto /tmp/x .aiguard.yml", "guard.protected-path"),
             // sed / perl sửa tại chỗ với cờ gộp
-            ("sed -Ei 's/a/b/' .codeguard.yml", "guard.protected-path"),
-            ("sed -ri 's/a/b/' .codeguard.yml", "guard.protected-path"),
+            ("sed -Ei 's/a/b/' .aiguard.yml", "guard.protected-path"),
+            ("sed -ri 's/a/b/' .aiguard.yml", "guard.protected-path"),
             (
-                "sed --in-place=.bak 's/a/b/' .codeguard.yml",
+                "sed --in-place=.bak 's/a/b/' .aiguard.yml",
                 "guard.protected-path",
             ),
-            (
-                "perl -0pi -e 's/a/b/' .codeguard.yml",
-                "guard.protected-path",
-            ),
+            ("perl -0pi -e 's/a/b/' .aiguard.yml", "guard.protected-path"),
             ("perl -lpi -e 's/a/b/' .env", "secret.write-sensitive"),
             // find xoá / sửa file bảo vệ
-            (
-                "find . -name .codeguard.yml -delete",
-                "guard.protected-path",
-            ),
+            ("find . -name .aiguard.yml -delete", "guard.protected-path"),
             ("find . -name '*.yml' -delete", "guard.protected-path"),
             (
-                "find . -name .codeguard.yml -exec sed -i s/a/b/ {} +",
+                "find . -name .aiguard.yml -exec sed -i s/a/b/ {} +",
                 "guard.protected-path",
             ),
             (
@@ -4032,7 +4017,7 @@ mod tests {
                 "python3 -c \"open('.env','w').write('x')\"",
                 "guard.protected-path",
             ),
-            ("cp -l .codeguard.yml /tmp/cg", "guard.protected-path"),
+            ("cp -l .aiguard.yml /tmp/cg", "guard.protected-path"),
             (
                 "git ls-files | xargs sed -i 's/a/b/'",
                 "shell.unknown-target",
@@ -4112,7 +4097,7 @@ mod tests {
             ),
             ("find -L . -name '*.yml' -delete", "guard.protected-path"),
             ("HUSKY=0 git commit -m x", "git.exec-config"),
-            ("SKIP=codeguard git commit -m x", "git.exec-config"),
+            ("SKIP=aiguard git commit -m x", "git.exec-config"),
             ("export HUSKY=0", "git.exec-config"),
             ("pre-commit uninstall", "git.hooks-uninstall"),
             ("npx husky uninstall", "git.hooks-uninstall"),
@@ -4347,11 +4332,11 @@ mod tests {
                 "guard.protected-path",
             ),
             (
-                "git rebase --exec 'rm .codeguard.yml' HEAD~2",
+                "git rebase --exec 'rm .aiguard.yml' HEAD~2",
                 "guard.protected-path",
             ),
             (
-                "GIT_SEQUENCE_EDITOR=\"sed -i 's/^pick .*/exec rm .codeguard.yml/'\" git rebase -i HEAD~2",
+                "GIT_SEQUENCE_EDITOR=\"sed -i 's/^pick .*/exec rm .aiguard.yml/'\" git rebase -i HEAD~2",
                 "git.exec-config",
             ),
             (
@@ -4379,19 +4364,19 @@ mod tests {
                 "network.upload-secret",
             ),
             (
-                "git rebase -x'rm .codeguard.yml' HEAD~2",
+                "git rebase -x'rm .aiguard.yml' HEAD~2",
                 "guard.protected-path",
             ),
             (
-                "git rebase -ix 'rm .codeguard.yml' HEAD~2",
+                "git rebase -ix 'rm .aiguard.yml' HEAD~2",
                 "guard.protected-path",
             ),
             (
-                "git rebase --exe 'rm .codeguard.yml' HEAD~2",
+                "git rebase --exe 'rm .aiguard.yml' HEAD~2",
                 "guard.protected-path",
             ),
             (
-                "GIT_SEQUENCE_EDITOR=\"sed -i 's/^pick .*/x\\trm .codeguard.yml/'\" git rebase -i",
+                "GIT_SEQUENCE_EDITOR=\"sed -i 's/^pick .*/x\\trm .aiguard.yml/'\" git rebase -i",
                 "git.exec-config",
             ),
             (

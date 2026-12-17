@@ -292,7 +292,7 @@ impl TempIndex {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
-        let tmp = real.with_file_name(format!("codeguard-index-{}-{nanos}", std::process::id()));
+        let tmp = real.with_file_name(format!("aiguard-index-{}-{nanos}", std::process::id()));
         // Tạo mới (không đi theo file / symlink có sẵn) rồi mới chép nội dung.
         let mut dst = std::fs::OpenOptions::new()
             .write(true)
@@ -614,7 +614,7 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert!(
-            !names.iter().any(|n| n.starts_with("codeguard-index")),
+            !names.iter().any(|n| n.starts_with("aiguard-index")),
             "{names:?}"
         );
         let staged = staged_files(d.path()).unwrap();
@@ -652,7 +652,7 @@ mod tests {
     }
 }
 
-/// Ghi file trạng thái của codeguard trong thư mục git: ghi file tạm rồi `rename` (thay chính đường
+/// Ghi file trạng thái của aiguard trong thư mục git: ghi file tạm rồi `rename` (thay chính đường
 /// dẫn, không đi theo symlink). Đường dẫn là symlink thì báo lỗi: ai đó cài link để hook ghi đè file khác.
 pub fn write_state(path: &Path, content: &str) -> Result<()> {
     match std::fs::symlink_metadata(path) {

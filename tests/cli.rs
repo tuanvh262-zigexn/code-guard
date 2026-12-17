@@ -16,8 +16,8 @@ fn git(dir: &Path, args: &[&str]) {
     );
 }
 
-fn codeguard(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_codeguard"))
+fn aiguard(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_aiguard"))
         .args(args)
         .current_dir(dir)
         .output()
@@ -38,7 +38,7 @@ fn repo() -> tempfile::TempDir {
     git(d.path(), &["config", "user.email", "t@t"]);
     git(d.path(), &["config", "user.name", "t"]);
     std::fs::write(
-        d.path().join(".codeguard.yml"),
+        d.path().join(".aiguard.yml"),
         "version: 1\nlanguages: [ruby]\n",
     )
     .unwrap();
@@ -56,12 +56,12 @@ fn pre_commit_chan_vi_pham_moi_ke_ca_repo_chua_co_commit() {
     let d = repo();
     write(d.path(), "app/a.rb", "binding.pry\n");
     git(d.path(), &["add", "."]);
-    let o = codeguard(d.path(), &["check", "--staged"]);
+    let o = aiguard(d.path(), &["check", "--staged"]);
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     assert!(text(&o).contains("ruby.debugger"));
     write(d.path(), "app/a.rb", "x = 1\n");
     git(d.path(), &["add", "."]);
-    let o = codeguard(d.path(), &["check", "--staged"]);
+    let o = aiguard(d.path(), &["check", "--staged"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
 }
 
@@ -72,9 +72,9 @@ fn doi_ten_file_khong_bien_no_cu_thanh_moi() {
     git(d.path(), &["add", "."]);
     git(d.path(), &["commit", "-qm", "i"]);
     git(d.path(), &["mv", "app/old.rb", "app/new.rb"]);
-    let o = codeguard(d.path(), &["check", "--staged"]);
+    let o = aiguard(d.path(), &["check", "--staged"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
-    let o = codeguard(d.path(), &["check"]);
+    let o = aiguard(d.path(), &["check"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
 }
 
@@ -92,7 +92,7 @@ fn commit_file_bi_mat_va_xoa_test_bi_chan() {
     write(d.path(), ".env.example", "TOKEN=\n");
     git(d.path(), &["add", "-f", ".env", ".env.example"]);
     git(d.path(), &["rm", "-q", "spec/a_spec.rb"]);
-    let o = codeguard(d.path(), &["check", "--staged", "--json"]);
+    let o = aiguard(d.path(), &["check", "--staged", "--json"]);
     let out = text(&o);
     assert_eq!(o.status.code(), Some(1), "{out}");
     assert!(
@@ -116,14 +116,14 @@ fn baseline_khong_khoa_bi_mat() {
     );
     git(d.path(), &["add", "."]);
     git(d.path(), &["commit", "-qm", "i"]);
-    let o = codeguard(d.path(), &["baseline"]);
+    let o = aiguard(d.path(), &["baseline"]);
     assert!(o.status.success(), "{}", text(&o));
     assert!(
         text(&o).contains("1 bí mật KHÔNG được khoá"),
         "{}",
         text(&o)
     );
-    let o = codeguard(d.path(), &["check", "--all"]);
+    let o = aiguard(d.path(), &["check", "--all"]);
     let out = text(&o);
     assert_eq!(o.status.code(), Some(1), "{out}");
     assert!(
@@ -135,23 +135,19 @@ fn baseline_khong_khoa_bi_mat() {
 #[test]
 fn cau_hinh_hong_bao_loi_ro_rang() {
     let d = repo();
-    write(
-        d.path(),
-        ".codeguard.yml",
-        "version: 1\nlanguages: [cobol]\n",
-    );
-    let o = codeguard(d.path(), &["check"]);
+    write(d.path(), ".aiguard.yml", "version: 1\nlanguages: [cobol]\n");
+    let o = aiguard(d.path(), &["check"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(text(&o).contains("cobol"), "{}", text(&o));
-    write(d.path(), ".codeguard.yml", "version: 1\nrules_dir: ../x\n");
-    let o = codeguard(d.path(), &["rules"]);
+    write(d.path(), ".aiguard.yml", "version: 1\nrules_dir: ../x\n");
+    let o = aiguard(d.path(), &["rules"]);
     assert_eq!(o.status.code(), Some(1));
 }
 
 #[test]
 fn hook_pre_tool_use_loi_thi_chan() {
     let d = repo();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_codeguard"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aiguard"))
         .args(["hook", "pre-tool-use"])
         .current_dir(d.path())
         .stdin(std::process::Stdio::piped())
@@ -180,14 +176,14 @@ fn review_theo_nhanh_nhu_diff_cua_pr() {
     );
     git(d.path(), &["add", "."]);
     git(d.path(), &["commit", "-qm", "feature"]);
-    let o = codeguard(d.path(), &["review", "--base", "main"]);
+    let o = aiguard(d.path(), &["review", "--base", "main"]);
     let t = text(&o);
     assert!(o.status.success(), "{t}");
     assert!(t.contains("config/routes.rb"), "{t}");
     assert!(t.contains("IDOR"), "{t}");
     assert!(t.contains("app/models/u.rb"), "{t}");
     // Không có thay đổi so với chính nó.
-    let t = text(&codeguard(d.path(), &["review", "--base", "HEAD"]));
+    let t = text(&aiguard(d.path(), &["review", "--base", "HEAD"]));
     assert!(t.contains("0 file đổi"), "{t}");
 }
 
@@ -196,7 +192,7 @@ fn linter_that_chi_giu_loi_o_dong_moi_va_bao_loi_khi_hong() {
     let d = repo();
     write(
         d.path(),
-        ".codeguard.yml",
+        ".aiguard.yml",
         "version: 1\nlanguages: [ruby]\nlinters:\n  - name: fake\n    run: [sh, lint.sh]\n    files: ['**/*.rb']\n",
     );
     // Linter giả: báo mọi dòng của mọi file được truyền vào, thoát 1 như ccru / rubocop.
@@ -210,7 +206,7 @@ fn linter_that_chi_giu_loi_o_dong_moi_va_bao_loi_khi_hong() {
     git(d.path(), &["commit", "-qm", "init"]);
     write(d.path(), "app/a.rb", "x = 1\ny = 2\nz = 3\n");
     write(d.path(), "app/b.rb", "w = 4\n");
-    let o = codeguard(d.path(), &["check"]);
+    let o = aiguard(d.path(), &["check"]);
     let t = text(&o);
     assert!(!o.status.success(), "{t}");
     assert!(t.contains("app/a.rb:3"), "{t}");
@@ -220,16 +216,16 @@ fn linter_that_chi_giu_loi_o_dong_moi_va_bao_loi_khi_hong() {
     assert!(t.contains("Fake/Cop"), "{t}");
     // Pre-commit: chỉ dòng đã stage.
     git(d.path(), &["add", "app/b.rb"]);
-    let t = text(&codeguard(d.path(), &["check", "--staged"]));
+    let t = text(&aiguard(d.path(), &["check", "--staged"]));
     assert!(t.contains("app/b.rb:1") && !t.contains("app/a.rb:3"), "{t}");
 
     // Linter hỏng (thoát lỗi, không in dòng file:dòng) là lỗi, không phải "sạch".
     write(
         d.path(),
-        ".codeguard.yml",
+        ".aiguard.yml",
         "version: 1\nlanguages: [ruby]\nlinters:\n  - name: hong\n    run: [sh, -c, 'echo bundler: command not found; exit 127']\n    files: ['**/*.rb']\n    append_files: false\n",
     );
-    let o = codeguard(d.path(), &["check"]);
+    let o = aiguard(d.path(), &["check"]);
     let t = text(&o);
     assert!(!o.status.success(), "{t}");
     assert!(t.contains("command not found"), "{t}");
@@ -238,19 +234,19 @@ fn linter_that_chi_giu_loi_o_dong_moi_va_bao_loi_khi_hong() {
     // Tắt được bằng severity như luật thường.
     write(
         d.path(),
-        ".codeguard.yml",
+        ".aiguard.yml",
         "version: 1\nlanguages: [ruby]\nseverity: {linter.hong: off}\nlinters:\n  - name: hong\n    run: [sh, -c, 'exit 127']\n    files: ['**/*.rb']\n    append_files: false\n",
     );
-    let t = text(&codeguard(d.path(), &["check"]));
+    let t = text(&aiguard(d.path(), &["check"]));
     assert!(!t.contains("linter.hong"), "{t}");
 
     // Quá thời gian thì dừng và báo lỗi.
     write(
         d.path(),
-        ".codeguard.yml",
+        ".aiguard.yml",
         "version: 1\nlanguages: [ruby]\nlinters:\n  - name: cham\n    run: [sleep, '5']\n    files: ['**/*.rb']\n    append_files: false\n    timeout_secs: 1\n",
     );
-    let t = text(&codeguard(d.path(), &["check"]));
+    let t = text(&aiguard(d.path(), &["check"]));
     assert!(t.contains("quá 1s"), "{t}");
 }
 
@@ -261,7 +257,7 @@ fn linter_in_duong_dan_tuyet_doi_va_cache_va_stage_mot_phan() {
     // một dòng backtrace của gem (không thuộc file nào đang lint).
     write(
         d.path(),
-        ".codeguard.yml",
+        ".aiguard.yml",
         "version: 1\nlanguages: [ruby]\nlinters:\n  - name: abs\n    run: [sh, lint.sh]\n    files: ['**/*.rb']\n",
     );
     write(
@@ -276,7 +272,7 @@ fn linter_in_duong_dan_tuyet_doi_va_cache_va_stage_mot_phan() {
     write(d.path(), "app/a.rb", "x = 1\nBAD\ny = 2\n");
     // Tên file bắt đầu bằng `-` không thành option của linter.
     write(d.path(), "-c.rb", "BAD\n");
-    let o = codeguard(d.path(), &["check"]);
+    let o = aiguard(d.path(), &["check"]);
     let t = text(&o);
     assert!(!o.status.success(), "{t}");
     assert!(t.contains("app/a.rb:2"), "{t}");
@@ -289,14 +285,14 @@ fn linter_in_duong_dan_tuyet_doi_va_cache_va_stage_mot_phan() {
     };
     assert_eq!(runs(d.path()), 1);
     // Không có gì đổi: dùng kết quả cũ, không chạy lại linter.
-    let t = text(&codeguard(d.path(), &["check"]));
+    let t = text(&aiguard(d.path(), &["check"]));
     assert!(t.contains("app/a.rb:2"), "{t}");
     assert_eq!(runs(d.path()), 1);
     std::fs::remove_file(d.path().join("-c.rb")).unwrap();
 
     // Linter thoát lỗi, chỉ in dòng không thuộc file đang lint: là lỗi, không phải sạch.
     write(d.path(), "app/a.rb", "x = 1\ny = 2\nz = 3\n");
-    let o = codeguard(d.path(), &["check"]);
+    let o = aiguard(d.path(), &["check"]);
     let t = text(&o);
     assert!(!o.status.success(), "{t}");
     assert!(t.contains("linter.abs"), "{t}");
@@ -305,7 +301,7 @@ fn linter_in_duong_dan_tuyet_doi_va_cache_va_stage_mot_phan() {
     write(d.path(), "app/a.rb", "x = 1\ny = 2\nBAD\n");
     git(d.path(), &["add", "app/a.rb"]);
     write(d.path(), "app/a.rb", "top = 0\nx = 1\ny = 2\nBAD\n");
-    let o = codeguard(d.path(), &["check", "--staged"]);
+    let o = aiguard(d.path(), &["check", "--staged"]);
     let t = text(&o);
     assert!(!o.status.success(), "{t}");
     assert!(t.contains("app/a.rb:4") && t.contains("chưa stage"), "{t}");
@@ -316,7 +312,7 @@ fn linter_khong_doc_duoc_diff_theo_cau_hinh_git_nguoi_dung() {
     let d = repo();
     write(
         d.path(),
-        ".codeguard.yml",
+        ".aiguard.yml",
         "version: 1\nlanguages: [ruby]\nlinters:\n  - name: fake\n    run: [sh, lint.sh]\n    files: ['**/*.rb']\n",
     );
     write(
@@ -330,7 +326,7 @@ fn linter_khong_doc_duoc_diff_theo_cau_hinh_git_nguoi_dung() {
     git(d.path(), &["config", "diff.noprefix", "true"]);
     git(d.path(), &["config", "diff.mnemonicPrefix", "true"]);
     write(d.path(), "app/a.rb", "x = 1\nBAD\n");
-    let t = text(&codeguard(d.path(), &["check"]));
+    let t = text(&aiguard(d.path(), &["check"]));
     assert!(t.contains("app/a.rb:2"), "{t}");
 }
 
@@ -339,7 +335,7 @@ fn check_base_bat_ca_phan_da_commit_nhu_ci() {
     let d = repo();
     write(
         d.path(),
-        ".codeguard.yml",
+        ".aiguard.yml",
         "version: 1\nlanguages: [ruby]\nlinters:\n  - name: fake\n    run: [sh, lint.sh]\n    files: ['**/*.rb']\n",
     );
     write(
@@ -357,8 +353,8 @@ fn check_base_bat_ca_phan_da_commit_nhu_ci() {
     git(d.path(), &["add", "."]);
     git(d.path(), &["commit", "-qm", "feature"]);
     // Đã commit hết: `check` thường không thấy gì.
-    assert!(codeguard(d.path(), &["check"]).status.success());
-    let o = codeguard(d.path(), &["check", "--base", "main"]);
+    assert!(aiguard(d.path(), &["check"]).status.success());
+    let o = aiguard(d.path(), &["check", "--base", "main"]);
     let t = text(&o);
     assert!(!o.status.success(), "{t}");
     assert!(t.contains("app/a.rb:3") && !t.contains("app/a.rb:1"), "{t}");
@@ -372,7 +368,7 @@ fn linter_cwd_files_giua_lenh_va_file_doi_ten() {
     // kiểm tham số cuối là `--end` để chắc file không bị nối vào cuối.
     write(
         d.path(),
-        ".codeguard.yml",
+        ".aiguard.yml",
         "version: 1\nlanguages: [ruby]\nlinters:\n  - name: sub\n    run: [sh, lint.sh, '{files}', --end]\n    files: ['**/*.rb']\n    cwd: web\n",
     );
     write(
@@ -389,7 +385,7 @@ fn linter_cwd_files_giua_lenh_va_file_doi_ten() {
     write(d.path(), "web/app/new.rb", "BAD\nx = 1\nBAD\n");
     // File ngoài `cwd` không được đưa cho linter.
     write(d.path(), "other/b.rb", "BAD\nBAD\n");
-    let o = codeguard(d.path(), &["check"]);
+    let o = aiguard(d.path(), &["check"]);
     let t = text(&o);
     assert!(!o.status.success(), "{t}");
     assert!(t.contains("web/app/new.rb:3"), "{t}");
@@ -398,7 +394,7 @@ fn linter_cwd_files_giua_lenh_va_file_doi_ten() {
 }
 
 /// `setup` trên máy mới: đăng ký MCP qua `claude` (giả), thêm hook vào ~/.claude/settings.json
-/// (giữ cấu hình đang có), chạy lại không đổi gì, `--uninstall` gỡ sạch phần của codeguard.
+/// (giữ cấu hình đang có), chạy lại không đổi gì, `--uninstall` gỡ sạch phần của aiguard.
 #[cfg(unix)]
 #[test]
 fn setup_cam_mcp_va_hook_muc_user_va_go_duoc() {
@@ -429,7 +425,7 @@ fn setup_cam_mcp_va_hook_muc_user_va_go_duoc() {
         std::env::var("PATH").unwrap()
     );
     let run = |args: &[&str]| {
-        let o = Command::new(env!("CARGO_BIN_EXE_codeguard"))
+        let o = Command::new(env!("CARGO_BIN_EXE_aiguard"))
             .args(args)
             .current_dir(home.path())
             .env("HOME", home.path())
@@ -445,7 +441,7 @@ fn setup_cam_mcp_va_hook_muc_user_va_go_duoc() {
         )
         .unwrap()
     };
-    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_codeguard"))
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_aiguard"))
         .canonicalize()
         .unwrap();
     let exe = exe.to_str().unwrap();
@@ -454,7 +450,7 @@ fn setup_cam_mcp_va_hook_muc_user_va_go_duoc() {
     assert!(t.contains("đăng ký MCP"), "{t}");
     let mcp = std::fs::read_to_string(home.path().join("mcp")).unwrap();
     assert!(
-        mcp.contains("--scope user codeguard --") && mcp.contains(exe),
+        mcp.contains("--scope user aiguard --") && mcp.contains(exe),
         "{mcp}"
     );
     let s = settings();
@@ -466,7 +462,7 @@ fn setup_cam_mcp_va_hook_muc_user_va_go_duoc() {
     );
     assert!(
         home.path()
-            .join(".claude/settings.json.codeguard-bak")
+            .join(".claude/settings.json.aiguard-bak")
             .exists()
     );
 
@@ -490,7 +486,7 @@ fn setup_cam_mcp_va_hook_muc_user_va_go_duoc() {
 fn setup_refresh_chi_lam_moi_phan_da_cai() {
     let home = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        let o = Command::new(env!("CARGO_BIN_EXE_codeguard"))
+        let o = Command::new(env!("CARGO_BIN_EXE_aiguard"))
             .args(args)
             .current_dir(home.path())
             .env("HOME", home.path())
@@ -502,12 +498,12 @@ fn setup_refresh_chi_lam_moi_phan_da_cai() {
     write(home.path(), ".claude/settings.json", r#"{"model": "x"}"#);
     run(&["setup", "--refresh"]);
     let s = std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap();
-    assert!(!s.contains("codeguard"), "{s}");
+    assert!(!s.contains("aiguard"), "{s}");
     // Đã có hook bản cũ (thiếu SessionStart, matcher thiếu Read): làm mới.
     write(
         home.path(),
         ".claude/settings.json",
-        r#"{"hooks": {"PreToolUse": [{"matcher": "Bash|Write", "hooks": [{"type": "command", "command": "codeguard hook pre-tool-use"}]}]}}"#,
+        r#"{"hooks": {"PreToolUse": [{"matcher": "Bash|Write", "hooks": [{"type": "command", "command": "aiguard hook pre-tool-use"}]}]}}"#,
     );
     run(&["setup", "--refresh"]);
     let s: serde_json::Value = serde_json::from_str(

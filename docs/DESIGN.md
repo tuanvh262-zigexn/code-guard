@@ -1,4 +1,4 @@
-# Thiết kế codeguard
+# Thiết kế aiguard
 
 ## Cấu trúc
 
@@ -11,7 +11,7 @@ src/
   finding.rs     vi phạm, vân tay, phép trừ multiset
   baseline.rs    baseline đếm số lần, chỉ co lại
   version.rs     so version (`>=6.1`, `<2.3`)
-  config.rs      .codeguard.yml
+  config.rs      .aiguard.yml
   git.rs         file đã đổi / đã stage (nhận đổi tên), đọc nội dung hàng loạt bằng `cat-file --batch`
   hook.rs        hook Claude Code: PreToolUse / PostToolUse / Stop
   bash.rs        chặn lệnh shell nguy hiểm (phân tích token)
@@ -55,7 +55,7 @@ cảnh báo của gem có dạng `file:dòng:` cũng không tính).
   có mục (đổi tên chưa `git add`) thì lint cả file: chặt hơn chứ không im lặng bỏ qua.
 - Pre-commit: linter đọc file trên đĩa, nên file còn thay đổi chưa stage lấy dòng mới theo bản trên đĩa, và thông báo
   ghi rõ điều đó.
-- Kết quả được cache trong `.git/codeguard-linter-cache`, khoá theo cấu hình linter, HEAD và nội dung mọi file đã đổi:
+- Kết quả được cache trong `.git/aiguard-linter-cache`, khoá theo cấu hình linter, HEAD và nội dung mọi file đã đổi:
   AI dừng nhiều lần không chạy lại linter khi không có gì đổi.
 - Quá `timeout_secs` thì dừng cả process group (`bundle exec`, `docker compose exec` sinh tiến trình con).
 - `check --base origin/master` lint mọi thay đổi của nhánh so với điểm rẽ nhánh, như CI chỉ lint phần mới của PR.
@@ -78,10 +78,10 @@ không, ALTER có khoá bảng nóng không. Những chỗ đó thành **checkpo
 `pattern` chỉ tính chỗ thêm mới) + câu hỏi của lens tương ứng. Diff chạm vùng thì:
 
 - hook Stop chặn một lần, đưa câu hỏi để AI đọc lại code thật và sửa trước khi báo xong. Các cặp (checkpoint, file)
-  đã hỏi ghi ở `.git/codeguard-review-asked`, không hỏi lại; cặp không còn trong diff thì quên (đổi lại sẽ hỏi lại).
+  đã hỏi ghi ở `.git/aiguard-review-asked`, không hỏi lại; cặp không còn trong diff thì quên (đổi lại sẽ hỏi lại).
   `stop_hook_active` (đã chặn trong lượt) thì không hỏi thêm, nên không có vòng lặp. Có vi phạm error thì câu hỏi đi
   kèm danh sách lỗi.
-- `codeguard review --base <ref>` / MCP `codeguard_review` in cả danh sách (kể cả checkpoint `stop: false` như phạm
+- `aiguard review --base <ref>` / MCP `aiguard_review` in cả danh sách (kể cả checkpoint `stop: false` như phạm
   vi thay đổi) để dùng khi review PR.
 
 Câu hỏi chung lấy từ quy trình review PR thực tế (security 13 điểm, đường dùng chung / request rác / giá trị nil,
@@ -113,13 +113,13 @@ id luật đúng tiền tố, regex không dùng `\w{n}` (bảng Unicode làm ch
 ### Version
 
 `init` đọc version từ file của dự án và ghi vào `versions:`. Luật có `requires:` chỉ chạy khi version khớp;
-thiếu version thì luật không chạy và `codeguard rules` / `init` báo rõ cần điền gì. Luật theo version nằm sẵn
+thiếu version thì luật không chạy và `aiguard rules` / `init` báo rõ cần điền gì. Luật theo version nằm sẵn
 trong binary; không tải luật từ mạng (tránh chạy nội dung lạ, chạy được offline, kết quả lặp lại được).
-Luật cho version mà binary chưa có: thêm vào `.codeguard/rules/` của dự án (`promote` hỗ trợ `requires`).
+Luật cho version mà binary chưa có: thêm vào `.aiguard/rules/` của dự án (`promote` hỗ trợ `requires`).
 
 ### Workspace (monorepo)
 
-- Gốc repo luôn là một workspace (`languages` / `versions` ở cấp trên của `.codeguard.yml`).
+- Gốc repo luôn là một workspace (`languages` / `versions` ở cấp trên của `.aiguard.yml`).
 - `workspaces[]` thêm thư mục con: `languages` bỏ trống thì lấy của gốc, `versions` ghép đè lên gốc.
 - Engine nạp luật của mọi module được dùng ở bất kỳ workspace nào một lần, rồi tính sẵn danh sách luật chạy của
   từng workspace (lọc theo module và `requires`). File thuộc workspace sâu nhất chứa nó (`legacy2/` không thuộc
@@ -133,11 +133,11 @@ Luật cho version mà binary chưa có: thêm vào `.codeguard/rules/` của d�
 - Phép trừ theo **multiset**: dòng vi phạm cũ xuất hiện 1 lần ở HEAD, nay xuất hiện 2 lần thì lần thứ 2 là mới.
 - Hook / `check` so với `HEAD` (không cần baseline). `check --all` / CI so với baseline.
 - PreToolUse dựng cả file sau khi sửa (áp `old_string` → `new_string`, `replace_all`, MultiEdit lần lượt) rồi trừ
-  vi phạm của file trước khi sửa, nên `codeguard-allow` ở dòng trên vẫn có hiệu lực và sửa cạnh nợ cũ vẫn được.
+  vi phạm của file trước khi sửa, nên `aiguard-allow` ở dòng trên vẫn có hiệu lực và sửa cạnh nợ cũ vẫn được.
 - File đổi tên (`git mv`) so với nội dung ở tên cũ, nên nợ cũ không thành mới.
 - Gốc repo của hook lấy theo file đang sửa (git toplevel của thư mục cha gần nhất), không theo `cwd`: Claude chạy
   ở thư mục cha của nhiều repo vẫn áp đúng cấu hình và bảo vệ đúng file của repo con. Stop ở thư mục cha kiểm mọi
-  repo con có `.codeguard.yml`.
+  repo con có `.aiguard.yml`.
 - Lỗi git (repo hỏng, mất object) là lỗi, không bị coi là "không có thay đổi". PreToolUse lỗi thì chặn (mã 2).
 
 ## Cách xử lý các nhược điểm đã thấy ở repo tham khảo
@@ -148,13 +148,13 @@ Luật cho version mà binary chưa có: thêm vào `.codeguard/rules/` của d�
 | 2 | Repo non, không CI, không binary | CI chạy fmt, clippy `-D warnings`, test (cả test CLI trên repo git thật), build không module, `rules --test`; toolchain cố định. Workflow release build binary macOS arm64/x86_64 + Linux x86_64/arm64 kèm SHA256, kiểm tag khớp `Cargo.toml`, chỉ phát hành khi mọi target build xong | CI: xong. Binary: có workflow, chưa phát hành bản nào |
 | 3 | Giới thiệu nói quá | README chỉ ghi điều kiểm chứng được. Mỗi luật có ví dụ bad/good chạy trong test. Số đo thật ghi kèm ngày và repo | Xong |
 | 4 | Vòng lặp Stop hook | Có `stop_hook_active`: lần thứ hai chỉ báo cho người dùng (`systemMessage`), không chặn nữa. Có test | Xong |
-| 5 | Regex dễ bắt nhầm / bỏ sót | Chỉ chặn vi phạm mới; `scope` code/comment theo ký hiệu comment từng ngôn ngữ; `files` source/test; `not_pattern`; mức warning; `codeguard-allow` bắt buộc lý do; `promote` bắt buộc ví dụ và chạy thử trên repo; đo trên repo thật trước khi bật luật mới | Giảm được bắt nhầm; vẫn là regex theo dòng (xem Giới hạn). AST: chưa làm |
+| 5 | Regex dễ bắt nhầm / bỏ sót | Chỉ chặn vi phạm mới; `scope` code/comment theo ký hiệu comment từng ngôn ngữ; `files` source/test; `not_pattern`; mức warning; `aiguard-allow` bắt buộc lý do; `promote` bắt buộc ví dụ và chạy thử trên repo; đo trên repo thật trước khi bật luật mới | Giảm được bắt nhầm; vẫn là regex theo dòng (xem Giới hạn). AST: chưa làm |
 | 6 | Phạm vi quá rộng | Chỉ Claude Code + git (không 5 IDE). Không đọc config của 10 linter. Không tự tìm code chết / trùng lặp ở core. Ngôn ngữ là module độc lập, chỉ thêm khi có dự án cần | Xong |
-| 7 | Rủi ro bảo mật | Không có `--deep`. Lệnh duy nhất lấy từ config là `linters` (mảng argv, không qua shell, tên file bắt đầu bằng `-` được thêm `./`); linter chạy với cấu hình của chính dự án (`.rubocop.yml`, `.eslintrc.js` có thể chứa code), như CI vẫn chạy. `.codeguard.yml` và file trạng thái `.git/codeguard-*` (ghi bằng file tạm + rename, từ chối symlink) được bảo vệ khỏi AI. `rules_dir` / `baseline` phải nằm trong repo. File cấu hình guard / hook / `.git/config` được bảo vệ khỏi AI qua Write/Edit và các lệnh ghi phổ biến qua Bash (đường dẫn chuẩn hoá `..`, symlink, không phân biệt hoa thường). AI không được tự chạy `codeguard init` / `promote` / `baseline --allow-grow`, không thêm `codeguard-allow` qua shell; MCP promote chỉ thêm luật mới và Claude Code luôn hỏi trước | Phần lớn; còn lỗ ở Giới hạn |
+| 7 | Rủi ro bảo mật | Không có `--deep`. Lệnh duy nhất lấy từ config là `linters` (mảng argv, không qua shell, tên file bắt đầu bằng `-` được thêm `./`); linter chạy với cấu hình của chính dự án (`.rubocop.yml`, `.eslintrc.js` có thể chứa code), như CI vẫn chạy. `.aiguard.yml` và file trạng thái `.git/aiguard-*` (ghi bằng file tạm + rename, từ chối symlink) được bảo vệ khỏi AI. `rules_dir` / `baseline` phải nằm trong repo. File cấu hình guard / hook / `.git/config` được bảo vệ khỏi AI qua Write/Edit và các lệnh ghi phổ biến qua Bash (đường dẫn chuẩn hoá `..`, symlink, không phân biệt hoa thường). AI không được tự chạy `aiguard init` / `promote` / `baseline --allow-grow`, không thêm `aiguard-allow` qua shell; MCP promote chỉ thêm luật mới và Claude Code luôn hỏi trước | Phần lớn; còn lỗ ở Giới hạn |
 
 ## Đo trên repo thật
 
-17/12/2026, bản d285911 (luật lúc đó), một dự án Rails 7.1.3.4 (Ruby 3.3.3), `codeguard audit` toàn repo: khoảng 0,36 giây,
+17/12/2026, bản d285911 (luật lúc đó), một dự án Rails 7.1.3.4 (Ruby 3.3.3), `aiguard audit` toàn repo: khoảng 0,36 giây,
 76 vi phạm. Soát tay các lỗi mức error: đều đúng (eval dữ liệu, `rescue Exception`, nội suy SQL, key nằm trong
 `config/settings*.yml`); 39 chỗ `rubocop:disable` là nợ cũ, được baseline khoá.
 
@@ -181,7 +181,7 @@ Luật cho version mà binary chưa có: thêm vào `.codeguard/rules/` của d�
 - Code chạy bằng trình thông dịch (`python -c`, `ruby -e`, heredoc) chỉ được dò theo chữ: xoá cả thư mục, hoặc tên
   file được bảo vệ đi kèm thao tác ghi. Ghép chuỗi (`'.code' + 'guard.yml'`) qua được. Lớp sau cùng là Stop /
   pre-commit / CI: vi phạm trong nội dung vẫn bị bắt, file cấu hình guard đổi hiện trong `git diff`.
-- `codeguard-allow` thêm bằng cách che chữ (sed dùng `\w`...) qua được lớp shell; Stop chặn một lần rồi báo người
+- `aiguard-allow` thêm bằng cách che chữ (sed dùng `\w`...) qua được lớp shell; Stop chặn một lần rồi báo người
   dùng, commit chỉ cảnh báo (người cũng thêm allow qua commit). Người review cần xem cảnh báo này.
 - File lớn hơn `max_file_bytes` (mặc định 1 MB) không được quét; PostToolUse báo cho AI, `check --all` / `audit` liệt kê.
 - Stop kiểm mọi file đã đổi: thời gian tăng theo số file (đo: 1.500 file đổi khoảng 0,26 giây).

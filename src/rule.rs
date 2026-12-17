@@ -18,7 +18,7 @@ pub enum Stage {
     Session,
     /// git pre-commit.
     Commit,
-    /// Chạy tay / CI (`codeguard check`, `audit`, `baseline`).
+    /// Chạy tay / CI (`aiguard check`, `audit`, `baseline`).
     Ci,
 }
 
@@ -196,7 +196,7 @@ impl Rule {
                 return Ok(Some(format!("chưa biết version {component} (cần {c})")));
             };
             if !crate::version::satisfies(v, c)
-                .with_context(|| format!("versions.{component} trong .codeguard.yml"))?
+                .with_context(|| format!("versions.{component} trong .aiguard.yml"))?
             {
                 return Ok(Some(format!("{component} {v} không thoả {c}")));
             }

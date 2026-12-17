@@ -30,7 +30,7 @@ use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(
-    name = "codeguard",
+    name = "aiguard",
     version,
     about = "Guardrail cho code do AI viết: hook Claude Code, git pre-commit, MCP server."
 )]
@@ -44,7 +44,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Cắm codeguard vào Claude Code cho mọi dự án trên máy: MCP server (mức user) + hook trong
+    /// Cắm aiguard vào Claude Code cho mọi dự án trên máy: MCP server (mức user) + hook trong
     /// ~/.claude/settings.json. Chạy lại sau khi cài bản mới / đổi chỗ cài.
     Setup {
         /// Chỉ đăng ký MCP server, không thêm hook.
@@ -53,20 +53,20 @@ enum Cmd {
         /// Chỉ thêm hook, không đăng ký MCP server.
         #[arg(long)]
         no_mcp: bool,
-        /// Gỡ: bỏ MCP server và hook codeguard (giữ cấu hình khác).
+        /// Gỡ: bỏ MCP server và hook aiguard (giữ cấu hình khác).
         #[arg(long, conflicts_with = "refresh")]
         uninstall: bool,
-        /// Chỉ làm mới phần đã cài (sau `codeguard update`).
+        /// Chỉ làm mới phần đã cài (sau `aiguard update`).
         #[arg(long, hide = true)]
         refresh: bool,
     },
-    /// Cập nhật codeguard lên bản phát hành mới nhất trên GitHub (kiểm SHA256 trước khi thay).
+    /// Cập nhật aiguard lên bản phát hành mới nhất trên GitHub (kiểm SHA256 trước khi thay).
     Update {
         /// Chỉ kiểm tra có bản mới không.
         #[arg(long)]
         check: bool,
     },
-    /// Tạo .codeguard.yml, luật dự án, cắm hook + MCP vào Claude Code.
+    /// Tạo .aiguard.yml, luật dự án, cắm hook + MCP vào Claude Code.
     Init {
         /// Tạo thêm git pre-commit hook.
         #[arg(long)]
@@ -207,7 +207,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("- {line}");
         }
         if !uninstall && !refresh {
-            println!("Xong. Thoát hẳn Claude Code rồi mở lại; gõ /mcp để thấy codeguard.");
+            println!("Xong. Thoát hẳn Claude Code rồi mở lại; gõ /mcp để thấy aiguard.");
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -245,7 +245,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 println!("- {line}");
             }
             println!(
-                "Xong. Chạy `codeguard audit` để xem hiện trạng, rồi `codeguard baseline` để khoá nợ cũ."
+                "Xong. Chạy `aiguard audit` để xem hiện trạng, rồi `aiguard baseline` để khoá nợ cũ."
             );
         }
         Cmd::Check {
@@ -316,7 +316,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 .count();
             if secrets > 0 {
                 println!(
-                    "{secrets} bí mật KHÔNG được khoá vào baseline: xoay key và xoá khỏi code (xem `codeguard audit`)."
+                    "{secrets} bí mật KHÔNG được khoá vào baseline: xoay key và xoá khỏi code (xem `aiguard audit`)."
                 );
             }
         }
@@ -440,7 +440,7 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("codeguard: {e:#}");
+            eprintln!("aiguard: {e:#}");
             // PreToolUse lỗi thì chặn (mã 2) thay vì cho qua âm thầm; hook khác chỉ báo lỗi.
             ExitCode::from(if is_pre_hook { 2 } else { 1 })
         }

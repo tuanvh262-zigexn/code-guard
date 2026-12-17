@@ -4,7 +4,7 @@
 //! - Mỗi ngôn ngữ chi tiết là một module trong `src/lang/<id>/`: bảng ngôn ngữ, bộ luật riêng
 //!   (`rules.yml`) và cách đọc version của dự án.
 //! - Module được bật khi build bằng cargo feature cùng tên, và dự án chọn module bằng
-//!   `languages:` trong `.codeguard.yml`.
+//!   `languages:` trong `.aiguard.yml`.
 //!
 //! Thêm ngôn ngữ: tạo `src/lang/<id>/mod.rs` khai báo `pub static MODULE`, thêm feature trong
 //! Cargo.toml (cả `default`) và một dòng trong `register!` bên dưới. Test `feature_khop_module`

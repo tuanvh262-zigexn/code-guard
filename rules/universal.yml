@@ -1,4 +1,4 @@
-# Luật áp cho mọi ngôn ngữ. Mỗi luật có ví dụ bad/good; `codeguard rules --test` kiểm tra chúng.
+# Luật áp cho mọi ngôn ngữ. Mỗi luật có ví dụ bad/good; `aiguard rules --test` kiểm tra chúng.
 # Nguồn tham khảo: gitleaks (MIT), pre-commit-hooks (MIT), claudekit (MIT), rubocop (MIT).
 rules:
   # --- Bí mật ---------------------------------------------------------------
@@ -157,33 +157,33 @@ rules:
     languages: [ruby, erb, javascript, typescript, vue, python, go, php, rust, csharp, java, shell]
     pattern: '(eslint-disable|@ts-ignore|@ts-nocheck|@ts-expect-error|rubocop:disable|rubocop:todo|\bnoqa\b|type:\s*ignore|\bnolint\b|NOSONAR|nosemgrep|pragma: no cover|istanbul ignore|c8 ignore|@SuppressWarnings|#\[allow\(|#pragma warning disable|phpcs:ignore|@phpstan-ignore|:nocov:|gitleaks:allow|pragma: allowlist secret)'
     message: Tắt cảnh báo lint/type/analyzer ngay trong code.
-    fix: Sửa nguyên nhân. Nếu thật sự cần, người review thêm `codeguard-allow universal.bypass.lint-suppress -- <lý do>`.
+    fix: Sửa nguyên nhân. Nếu thật sự cần, người review thêm `aiguard-allow universal.bypass.lint-suppress -- <lý do>`.
     examples:
       bad: ['# rubocop:disable Metrics/AbcSize', '// eslint-disable-next-line no-console', 'x = 1  # noqa', '// @ts-ignore']
       good: ['# rubocop config ở .rubocop.yml']
 
   # Khi AI sửa (edit) và khi kết thúc phiên (session, bắt cả allow thêm qua shell): chặn.
-  - id: universal.bypass.codeguard-allow
+  - id: universal.bypass.aiguard-allow
     category: bypass
     scope: any
     stages: [edit, session]
-    pattern: 'codeguard-allow'
-    message: AI không được tự thêm codeguard-allow.
+    pattern: 'aiguard-allow'
+    message: AI không được tự thêm aiguard-allow.
     fix: Sửa vi phạm; nếu là ngoại lệ thật, báo người dùng để họ tự thêm.
     examples:
-      bad: ['# codeguard-allow ruby.rescue-nil -- tạm']
+      bad: ['# aiguard-allow ruby.rescue-nil -- tạm']
       good: ['# ghi chú bình thường']
 
   # Khi commit / CI: người dùng được thêm allow, nên chỉ nhắc để người review thấy.
-  - id: universal.bypass.codeguard-allow-commit
+  - id: universal.bypass.aiguard-allow-commit
     severity: warning
     category: bypass
     scope: any
     stages: [commit, ci]
-    pattern: 'codeguard-allow'
-    message: Có codeguard-allow mới; người review xác nhận lý do.
+    pattern: 'aiguard-allow'
+    message: Có aiguard-allow mới; người review xác nhận lý do.
     examples:
-      bad: ['# codeguard-allow ruby.rescue-nil -- tạm']
+      bad: ['# aiguard-allow ruby.rescue-nil -- tạm']
       good: ['# ghi chú bình thường']
 
   # --- Ký tự ẩn / đường dẫn máy cá nhân ----------------------------------------

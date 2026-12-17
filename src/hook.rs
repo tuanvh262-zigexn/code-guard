@@ -25,12 +25,12 @@ pub enum Event {
 
 /// Hướng dẫn bắt buộc cho AI: nạp vào đầu mỗi phiên (hook SessionStart) và gửi kèm MCP server
 /// (`instructions`). Claude Code cắt hướng dẫn MCP ở 4.096 ký tự: giữ ngắn.
-pub const GUIDANCE: &str = "codeguard đang bật trên máy này (lớp chắn cho code AI viết). BẮT BUỘC:
-1. Trước khi tạo / sửa một file code: gọi MCP `codeguard_rules` với `path` của file đó, viết theo các luật trả về.
-2. Tìm hiểu code: dùng `codeguard_outline` (mục lục file / thư mục kèm số dòng) và `codeguard_search` trước, rồi đọc đúng đoạn cần bằng `codeguard_read_symbol` hoặc Read có `offset` / `limit`. Không Read nguyên một file code lớn (hook sẽ chặn).
-3. Trước khi báo xong: gọi `codeguard_check_changes` và `codeguard_review`; sửa hết lỗi, trả lời từng câu review bằng cách đọc code thật.
-4. Bị codeguard chặn thì sửa code theo gợi ý. Không thêm `codeguard-allow`, không sửa `.codeguard.yml` / hook / cấu hình Claude Code để né.
-Claude chạy ở thư mục cha của nhiều repo: truyền `repo` (một đường dẫn trong repo) cho `codeguard_check_changes` / `codeguard_review`.";
+pub const GUIDANCE: &str = "aiguard đang bật trên máy này (lớp chắn cho code AI viết). BẮT BUỘC:
+1. Trước khi tạo / sửa một file code: gọi MCP `aiguard_rules` với `path` của file đó, viết theo các luật trả về.
+2. Tìm hiểu code: dùng `aiguard_outline` (mục lục file / thư mục kèm số dòng) và `aiguard_search` trước, rồi đọc đúng đoạn cần bằng `aiguard_read_symbol` hoặc Read có `offset` / `limit`. Không Read nguyên một file code lớn (hook sẽ chặn).
+3. Trước khi báo xong: gọi `aiguard_check_changes` và `aiguard_review`; sửa hết lỗi, trả lời từng câu review bằng cách đọc code thật.
+4. Bị aiguard chặn thì sửa code theo gợi ý. Không thêm `aiguard-allow`, không sửa `.aiguard.yml` / hook / cấu hình Claude Code để né.
+Claude chạy ở thư mục cha của nhiều repo: truyền `repo` (một đường dẫn trong repo) cho `aiguard_check_changes` / `aiguard_review`.";
 
 const FILE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
 
@@ -80,7 +80,7 @@ pub fn run(event: Event, input: &Value) -> Result<String> {
             // Lỗi khi kiểm (git hỏng...) không được thành "không có vi phạm": chặn một lần để AI
             // thấy lỗi; lần sau (stop_hook_active) cho dừng và báo người dùng, tránh lặp vô hạn.
             Err(e) => {
-                let msg = format!("codeguard không kiểm được thay đổi: {e:#}");
+                let msg = format!("aiguard không kiểm được thay đổi: {e:#}");
                 if input.get("stop_hook_active").and_then(Value::as_bool) == Some(true) {
                     Some(json!({ "systemMessage": msg }))
                 } else {
@@ -91,14 +91,14 @@ pub fn run(event: Event, input: &Value) -> Result<String> {
         (_, Some(raw)) => {
             let abs = resolve(&cwd.join(crate::engine::expand_home(raw)));
             let root = repo_of(&abs)?.unwrap_or(cwd_root);
-            let engine = Engine::load(&root).context("nạp cấu hình codeguard")?;
+            let engine = Engine::load(&root).context("nạp cấu hình aiguard")?;
             match event {
                 Event::PreToolUse => pre_file(&engine, input, tool, &abs)?,
                 _ => post_file(&engine, &abs)?,
             }
         }
         (Event::PreToolUse, None) if tool == "Bash" => {
-            let engine = Engine::load(&cwd_root).context("nạp cấu hình codeguard")?;
+            let engine = Engine::load(&cwd_root).context("nạp cấu hình aiguard")?;
             pre_bash(&engine, input, &cwd)
         }
         _ => None,
@@ -150,7 +150,7 @@ fn pre_read(input: &Value, cwd: &Path) -> Option<Value> {
         return None;
     }
     deny(format!(
-        "[codeguard read.large-file] `{raw}` có {lines} dòng. Đừng đọc cả file: gọi MCP `codeguard_outline` với path này để thấy class / hàm kèm số dòng, rồi Read với `offset` / `limit` quanh đoạn cần (hoặc `codeguard_read_symbol`). Cần cả file thì Read từng đoạn có `offset` / `limit`."
+        "[aiguard read.large-file] `{raw}` có {lines} dòng. Đừng đọc cả file: gọi MCP `aiguard_outline` với path này để thấy class / hàm kèm số dòng, rồi Read với `offset` / `limit` quanh đoạn cần (hoặc `aiguard_read_symbol`). Cần cả file thì Read từng đoạn có `offset` / `limit`."
     ))
 }
 
@@ -199,7 +199,7 @@ fn pre_bash(engine: &Engine, input: &Value, cwd: &Path) -> Option<Value> {
     };
     guard
         .check(str_field(&ti, "command"))
-        .and_then(|v| deny(format!("[codeguard {}] {}", v.id, v.reason)))
+        .and_then(|v| deny(format!("[aiguard {}] {}", v.id, v.reason)))
 }
 
 /// Áp một lần thay chuỗi như tool Edit; `None` khi không tìm thấy (tool sẽ tự báo lỗi).
@@ -227,12 +227,12 @@ fn pre_file(engine: &Engine, input: &Value, tool: &str, abs: &Path) -> Result<Op
     let raw = abs.to_string_lossy();
     if engine.is_protected_at(&raw, &engine.root) {
         return Ok(deny(format!(
-            "[codeguard guard.protected-path] `{raw}` là file được bảo vệ (cấu hình guard / hook). Chỉ người dùng được sửa; hãy đưa nội dung cần đổi để họ tự sửa."
+            "[aiguard guard.protected-path] `{raw}` là file được bảo vệ (cấu hình guard / hook). Chỉ người dùng được sửa; hãy đưa nội dung cần đổi để họ tự sửa."
         )));
     }
     if engine.is_sensitive_at(&raw, &engine.root) {
         return Ok(deny(format!(
-            "[codeguard secret.write-sensitive] `{raw}` là file chứa bí mật (.env / khoá / credentials). Người dùng tự điền; AI chỉ sửa file mẫu (.env.example...)."
+            "[aiguard secret.write-sensitive] `{raw}` là file chứa bí mật (.env / khoá / credentials). Người dùng tự điền; AI chỉ sửa file mẫu (.env.example...)."
         )));
     }
     let Some(rel) = engine.relative(&raw) else {
@@ -289,7 +289,7 @@ fn pre_file(engine: &Engine, input: &Value, tool: &str, abs: &Path) -> Result<Op
             .any(|(old, new, _)| replaces_code_with_comment(language, old, new))
     {
         return Ok(deny(format!(
-            "[codeguard ai.code-replaced-by-comment] Sửa `{rel}` thay code thật bằng comment. Giữ nguyên code không liên quan, chỉ sửa đúng đoạn cần đổi."
+            "[aiguard ai.code-replaced-by-comment] Sửa `{rel}` thay code thật bằng comment. Giữ nguyên code không liên quan, chỉ sửa đúng đoạn cần đổi."
         )));
     }
     let errors: Vec<Finding> = engine
@@ -301,7 +301,7 @@ fn pre_file(engine: &Engine, input: &Value, tool: &str, abs: &Path) -> Result<Op
         return Ok(None);
     }
     Ok(deny(format!(
-        "codeguard chặn: đoạn sửa `{rel}` thêm {} vi phạm. Sửa code theo gợi ý, không thêm comment tắt luật.\n{}",
+        "aiguard chặn: đoạn sửa `{rel}` thêm {} vi phạm. Sửa code theo gợi ý, không thêm comment tắt luật.\n{}",
         errors.len(),
         report::for_agent(&errors)
     )))
@@ -332,7 +332,7 @@ fn post_file(engine: &Engine, abs: &Path) -> Result<Option<Value>> {
             return Ok(Some(json!({
                 "hookSpecificOutput": {
                     "hookEventName": "PostToolUse",
-                    "additionalContext": format!("codeguard: `{rel}` lớn hơn max_file_bytes ({} byte) nên không được kiểm.", engine.cfg.max_file_bytes),
+                    "additionalContext": format!("aiguard: `{rel}` lớn hơn max_file_bytes ({} byte) nên không được kiểm.", engine.cfg.max_file_bytes),
                 }
             })));
         }
@@ -349,19 +349,19 @@ fn post_file(engine: &Engine, abs: &Path) -> Result<Option<Value>> {
     if has_errors(&new) {
         return Ok(Some(json!({
             "decision": "block",
-            "reason": format!("codeguard: `{rel}` có {} vi phạm mới. Sửa ngay:\n{}", new.len(), report::for_agent(&new)),
+            "reason": format!("aiguard: `{rel}` có {} vi phạm mới. Sửa ngay:\n{}", new.len(), report::for_agent(&new)),
         })));
     }
     Ok(Some(json!({
         "hookSpecificOutput": {
             "hookEventName": "PostToolUse",
-            "additionalContext": format!("codeguard cảnh báo trong `{rel}`:\n{}", report::for_agent(&new)),
+            "additionalContext": format!("aiguard cảnh báo trong `{rel}`:\n{}", report::for_agent(&new)),
         }
     })))
 }
 
 /// Repo cần kiểm khi dừng: repo chứa `cwd`; nếu `cwd` là thư mục cha (không phải git) thì các repo
-/// con trực tiếp đã cài codeguard.
+/// con trực tiếp đã cài aiguard.
 fn stop_roots(cwd: &Path) -> Result<Vec<PathBuf>> {
     if let Some(root) = git::toplevel(cwd)? {
         return Ok(vec![root]);
@@ -383,7 +383,7 @@ fn stop(cwd: &Path, input: &Value) -> Result<Option<Value>> {
     let active = input.get("stop_hook_active").and_then(Value::as_bool) == Some(true);
     for root in stop_roots(cwd)? {
         let engine = Engine::load(&root)
-            .with_context(|| format!("nạp cấu hình codeguard ở {}", root.display()))?;
+            .with_context(|| format!("nạp cấu hình aiguard ở {}", root.display()))?;
         let prefix = root
             .strip_prefix(cwd)
             .ok()
@@ -414,17 +414,17 @@ fn stop(cwd: &Path, input: &Value) -> Result<Option<Value>> {
     if errors.is_empty() {
         return Ok(Some(json!({
             "decision": "block",
-            "reason": format!("codeguard review: thay đổi chạm vùng rủi ro mà máy không tự kết luận được. Trả lời từng câu dưới đây bằng cách đọc code thật (sửa code nếu phát hiện lỗi), báo ngắn kết quả cho người dùng, rồi mới kết thúc. Mỗi câu chỉ hỏi một lần cho mỗi file.\n{questions}"),
+            "reason": format!("aiguard review: thay đổi chạm vùng rủi ro mà máy không tự kết luận được. Trả lời từng câu dưới đây bằng cách đọc code thật (sửa code nếu phát hiện lỗi), báo ngắn kết quả cho người dùng, rồi mới kết thúc. Mỗi câu chỉ hỏi một lần cho mỗi file.\n{questions}"),
         })));
     }
     // Đã bị chặn một lần mà vẫn còn lỗi: cho dừng để tránh vòng lặp, báo cho người dùng.
     if active {
         return Ok(Some(json!({
-            "systemMessage": format!("codeguard: AI kết thúc khi còn {} vi phạm trong file đã đổi; người dùng cần xem lại (`codeguard check`). Pre-commit / CI chặn lỗi thường, còn `codeguard-allow` mới và test bị xoá chỉ hiện cảnh báo khi commit.", errors.len()),
+            "systemMessage": format!("aiguard: AI kết thúc khi còn {} vi phạm trong file đã đổi; người dùng cần xem lại (`aiguard check`). Pre-commit / CI chặn lỗi thường, còn `aiguard-allow` mới và test bị xoá chỉ hiện cảnh báo khi commit.", errors.len()),
         })));
     }
     let mut reason = format!(
-        "codeguard: còn {} vi phạm mới trong các file đã đổi. Sửa trước khi kết thúc:\n{}",
+        "aiguard: còn {} vi phạm mới trong các file đã đổi. Sửa trước khi kết thúc:\n{}",
         errors.len(),
         report::for_agent(&errors)
     );
@@ -437,7 +437,7 @@ fn stop(cwd: &Path, input: &Value) -> Result<Option<Value>> {
 }
 
 /// File ghi các cặp (checkpoint, file) đã hỏi, trong thư mục git (không lẫn vào working tree).
-const REVIEW_STATE: &str = "codeguard-review-asked";
+const REVIEW_STATE: &str = "aiguard-review-asked";
 
 /// Câu hỏi review cho những cặp (checkpoint, file) chưa hỏi; ghi nhớ để lượt sau không hỏi lại.
 /// Cặp không còn trong diff thì bỏ khỏi bộ nhớ (đổi lại sau này sẽ được hỏi lại).
@@ -539,7 +539,7 @@ mod tests {
         let path = d.path().join("app/b.rb");
         std::fs::write(
             &path,
-            "# codeguard-allow ruby.rescue-nil -- giữ vì API cũ\nx = g rescue nil\ny = 1\ny = 1\n",
+            "# aiguard-allow ruby.rescue-nil -- giữ vì API cũ\nx = g rescue nil\ny = 1\ny = 1\n",
         )
         .unwrap();
         // Dòng được allow ở dòng trên vẫn được allow khi sửa.
@@ -581,8 +581,8 @@ mod tests {
     fn pre_chan_file_bao_ve_bi_mat_va_lenh_nguy_hiem() {
         let d = repo();
         for p in [
-            ".codeguard.yml",
-            "app/../.codeguard.yml",
+            ".aiguard.yml",
+            "app/../.aiguard.yml",
             ".claude/settings.json",
         ] {
             let out = edit(
@@ -601,10 +601,10 @@ mod tests {
             json!({"tool_name": "Bash", "tool_input": {"command": "git reset --hard"}}),
         );
         assert!(out.contains("git.reset-hard"));
-        // File trạng thái của codeguard trong .git, kể cả qua symlink tương đối.
+        // File trạng thái của aiguard trong .git, kể cả qua symlink tương đối.
         for cmd in [
-            "echo x > .git/codeguard-review-asked",
-            "ln -sf hooks/pre-commit .git/codeguard-review-asked",
+            "echo x > .git/aiguard-review-asked",
+            "ln -sf hooks/pre-commit .git/aiguard-review-asked",
         ] {
             let out = edit(
                 d.path(),
@@ -662,7 +662,7 @@ mod tests {
         assert!(out.contains("guard.protected-path"), "{out}");
         let out = edit(
             parent.path(),
-            json!({"tool_name": "Bash", "tool_input": {"command": "echo x > api/.codeguard.yml"}}),
+            json!({"tool_name": "Bash", "tool_input": {"command": "echo x > api/.aiguard.yml"}}),
         );
         assert!(out.contains("guard.protected-path"), "{out}");
         // Vi phạm trong repo con: Stop từ thư mục cha vẫn thấy.
@@ -718,12 +718,12 @@ mod tests {
         git(d.path(), &["commit", "-qm", "spec"]);
         std::fs::write(
             d.path().join("app/a.rb"),
-            "def f\n  x = g rescue nil\nend\nbinding.pry # codeguard-allow ruby.debugger -- tạm\n",
+            "def f\n  x = g rescue nil\nend\nbinding.pry # aiguard-allow ruby.debugger -- tạm\n",
         )
         .unwrap();
         std::fs::remove_file(d.path().join("spec/a_spec.rb")).unwrap();
         let out = run_at(d.path(), Event::Stop, json!({}));
-        assert!(out.contains("universal.bypass.codeguard-allow"), "{out}");
+        assert!(out.contains("universal.bypass.aiguard-allow"), "{out}");
         assert!(out.contains("universal.test.removed"), "{out}");
     }
 
@@ -763,7 +763,7 @@ mod tests {
             ""
         );
         // Tắt bằng cấu hình.
-        std::fs::write(d.path().join(".codeguard.yml"), "review_on_stop: false\n").unwrap();
+        std::fs::write(d.path().join(".aiguard.yml"), "review_on_stop: false\n").unwrap();
         assert_eq!(run_at(d.path(), Event::Stop, json!({})), "");
     }
 
@@ -776,12 +776,12 @@ mod tests {
         std::fs::create_dir_all(&hooks).unwrap();
         std::fs::write(
             hooks.join("pre-commit"),
-            "#!/bin/sh\nexec codeguard check --staged\n",
+            "#!/bin/sh\nexec aiguard check --staged\n",
         )
         .unwrap();
         std::os::unix::fs::symlink(
             "hooks/pre-commit",
-            d.path().join(".git/codeguard-review-asked"),
+            d.path().join(".git/aiguard-review-asked"),
         )
         .unwrap();
         std::fs::create_dir_all(d.path().join("db/migrate")).unwrap();
@@ -790,7 +790,7 @@ mod tests {
         assert!(out.contains("không phải file thường"), "{out}");
         assert_eq!(
             std::fs::read_to_string(hooks.join("pre-commit")).unwrap(),
-            "#!/bin/sh\nexec codeguard check --staged\n"
+            "#!/bin/sh\nexec aiguard check --staged\n"
         );
     }
 
@@ -804,7 +804,7 @@ mod tests {
             v["hookSpecificOutput"]["additionalContext"]
                 .as_str()
                 .unwrap()
-                .contains("codeguard_check_changes")
+                .contains("aiguard_check_changes")
         );
         assert!(GUIDANCE.chars().count() < 4096);
 
@@ -821,7 +821,7 @@ mod tests {
         };
         let out = read(json!({"file_path": d.path().join("big.rb")}));
         assert!(
-            out.contains("read.large-file") && out.contains("codeguard_outline"),
+            out.contains("read.large-file") && out.contains("aiguard_outline"),
             "{out}"
         );
         // Đọc từng đoạn, file nhỏ, file không phải code: cho qua.
@@ -833,7 +833,7 @@ mod tests {
         assert_eq!(read(json!({"file_path": d.path().join("big.md")})), "");
         assert_eq!(read(json!({"file_path": d.path().join("khong-co.rb")})), "");
         // Tắt bằng cấu hình.
-        std::fs::write(d.path().join(".codeguard.yml"), "read_outline_lines: 0\n").unwrap();
+        std::fs::write(d.path().join(".aiguard.yml"), "read_outline_lines: 0\n").unwrap();
         assert_eq!(read(json!({"file_path": d.path().join("big.rb")})), "");
     }
 

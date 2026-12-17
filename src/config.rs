@@ -1,4 +1,4 @@
-//! `.codeguard.yml` ở gốc repo. Không có file thì dùng mặc định; file sai là lỗi.
+//! `.aiguard.yml` ở gốc repo. Không có file thì dùng mặc định; file sai là lỗi.
 
 use crate::rule::Stage;
 use anyhow::{Context, Result, bail};
@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub const CONFIG_FILE: &str = ".codeguard.yml";
+pub const CONFIG_FILE: &str = ".aiguard.yml";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -128,8 +128,8 @@ impl Default for Config {
         Self {
             version: 1,
             languages: None,
-            rules_dir: ".codeguard/rules".into(),
-            baseline: ".codeguard/baseline.json".into(),
+            rules_dir: ".aiguard/rules".into(),
+            baseline: ".aiguard/baseline.json".into(),
             ignore: [
                 "**/vendor/**",
                 "**/node_modules/**",
@@ -144,6 +144,9 @@ impl Default for Config {
             .map(String::from)
             .to_vec(),
             protected_paths: [
+                "**/.aiguard.yml",
+                "**/.aiguard/**",
+                // Cấu hình của KirsiYin/code-guard (`codeguard`) khi chạy chung một repo.
                 "**/.codeguard.yml",
                 "**/.codeguard/**",
                 "**/.claude/settings.json",
@@ -153,8 +156,8 @@ impl Default for Config {
                 "**/.claude.json",
                 "**/.git/hooks/**",
                 "**/.git/config",
-                // File trạng thái của codeguard trong thư mục git (câu hỏi review đã hỏi, cache linter).
-                "**/.git/codeguard-*",
+                // File trạng thái của aiguard trong thư mục git (câu hỏi review đã hỏi, cache linter).
+                "**/.git/aiguard-*",
                 "**/.githooks/**",
                 "**/.husky/**",
                 "**/.claude/hooks/**",

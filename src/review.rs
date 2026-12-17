@@ -1,6 +1,6 @@
 //! Checkpoint review: những điểm máy không tự kết luận được (danh tính người gọi, IDOR, fallback có
 //! lý do không, chi phí hạ tầng...). Diff chạm đúng vùng thì đưa cho AI các câu hỏi của lens tương
-//! ứng để nó tự trả lời (hook Stop), hoặc in ra khi review PR (`codeguard review`).
+//! ứng để nó tự trả lời (hook Stop), hoặc in ra khi review PR (`aiguard review`).
 //!
 //! Kích hoạt: đường dẫn khớp `paths` và, nếu có `pattern`, số chỗ khớp trong file tăng so với bản
 //! trước (thêm mới, không tính chỗ đã có).
@@ -26,7 +26,7 @@ pub struct CheckpointDef {
     pub files: FileKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
-    /// `false`: chỉ hiện trong `codeguard review`, hook Stop không hỏi.
+    /// `false`: chỉ hiện trong `aiguard review`, hook Stop không hỏi.
     #[serde(default = "crate::config::yes")]
     pub stop: bool,
     pub questions: Vec<String>,

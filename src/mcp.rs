@@ -24,27 +24,27 @@ const MAX_LINES: usize = 400;
 fn tools() -> Value {
     json!([
         {
-            "name": "codeguard_rules",
-            "description": "Liệt kê luật codeguard áp cho một file (hoặc một ngôn ngữ). Gọi TRƯỚC khi viết code để biết điều cấm và cách viết đúng.",
+            "name": "aiguard_rules",
+            "description": "Liệt kê luật aiguard áp cho một file (hoặc một ngôn ngữ). Gọi TRƯỚC khi viết code để biết điều cấm và cách viết đúng.",
             "inputSchema": {"type": "object", "properties": {
                 "path": {"type": "string", "description": "Đường dẫn file sắp sửa/tạo (tương đối từ gốc repo hoặc tuyệt đối)."},
                 "language": {"type": "string", "description": "Id ngôn ngữ (ruby, typescript, python...) nếu chưa có file."}
             }}
         },
         {
-            "name": "codeguard_check_file",
+            "name": "aiguard_check_file",
             "description": "Kiểm tra một file: trả về vi phạm MỚI so với HEAD (nợ cũ không tính).",
             "inputSchema": {"type": "object", "required": ["path"], "properties": {"path": {"type": "string"}}}
         },
         {
-            "name": "codeguard_check_changes",
+            "name": "aiguard_check_changes",
             "description": "Kiểm tra mọi file đã đổi so với HEAD. Gọi trước khi báo hoàn thành.",
             "inputSchema": {"type": "object", "properties": {
                 "repo": {"type": "string", "description": "Một đường dẫn nằm trong repo cần kiểm (tuyệt đối, hoặc tương đối từ thư mục Claude chạy). Bỏ trống: repo nơi Claude chạy."}
             }}
         },
         {
-            "name": "codeguard_review",
+            "name": "aiguard_review",
             "description": "Câu hỏi review theo vùng rủi ro mà diff chạm tới (endpoint, code dùng chung, migration, fallback, gọi ngoài, cache, test, lockfile, hạ tầng). Dùng trước khi báo hoàn thành và khi review PR (truyền base, ví dụ origin/main).",
             "inputSchema": {"type": "object", "properties": {
                 "base": {"type": "string", "description": "Ref gốc để so như diff của PR. Bỏ trống: working tree so với HEAD."},
@@ -52,14 +52,14 @@ fn tools() -> Value {
             }}
         },
         {
-            "name": "codeguard_outline",
+            "name": "aiguard_outline",
             "description": "Mục lục của file hoặc thư mục: các dòng khai báo class / module / hàm kèm số dòng. Dùng thay cho đọc cả file để tìm chỗ cần sửa.",
             "inputSchema": {"type": "object", "required": ["path"], "properties": {
                 "path": {"type": "string", "description": "File hoặc thư mục (thư mục: quét đệ quy, tối đa 400 dòng kết quả)."}
             }}
         },
         {
-            "name": "codeguard_read_symbol",
+            "name": "aiguard_read_symbol",
             "description": "Đọc đúng thân một hàm / class / module theo tên (kèm số dòng), không đọc cả file.",
             "inputSchema": {"type": "object", "required": ["path", "name"], "properties": {
                 "path": {"type": "string"},
@@ -67,7 +67,7 @@ fn tools() -> Value {
             }}
         },
         {
-            "name": "codeguard_search",
+            "name": "aiguard_search",
             "description": "Tìm chuỗi / regex trong repo (tôn trọng .gitignore), trả `file:dòng: nội dung`. Dùng để tìm hàm có sẵn trước khi viết mới, hoặc tìm chỗ gọi trước khi đổi chữ ký.",
             "inputSchema": {"type": "object", "required": ["query"], "properties": {
                 "query": {"type": "string"},
@@ -78,7 +78,7 @@ fn tools() -> Value {
             }}
         },
         {
-            "name": "codeguard_promote_rule",
+            "name": "aiguard_promote_rule",
             "description": "Biến lỗi bắt được khi review thành luật MỚI trong promoted.yml (không sửa được luật đã có). Bắt buộc có ví dụ bad; trả về số chỗ đang khớp trong repo để soát bắt nhầm. Chỉ dùng khi người dùng yêu cầu; nên chạy dry_run trước.",
             "inputSchema": {"type": "object", "required": ["id", "pattern", "message", "bad_examples"], "properties": {
                 "id": {"type": "string", "description": "Dạng project.<nhóm>.<tên>"},
@@ -197,7 +197,7 @@ impl Server {
 
     fn call_tool(&mut self, name: &str, a: &Value) -> Result<String> {
         let root = self.root_for(a)?;
-        if matches!(name, "codeguard_check_changes" | "codeguard_review")
+        if matches!(name, "aiguard_check_changes" | "aiguard_review")
             && git::toplevel(&root)?.is_none()
         {
             bail!(
@@ -216,7 +216,7 @@ impl Server {
                 .with_context(|| format!("`{p}` nằm ngoài repo {}", engine.root.display()))
         };
         match name {
-            "codeguard_rules" => {
+            "aiguard_rules" => {
                 let rel = match str_arg(a, "path")? {
                     Some(_) => Some(rel_of("path")?),
                     None => None,
@@ -230,11 +230,11 @@ impl Server {
                 };
                 Ok(rules_text(engine, rel.as_deref(), language))
             }
-            "codeguard_check_file" => {
+            "aiguard_check_file" => {
                 let rel = rel_of("path")?;
                 let Source::Text(text) = engine.read_source(&rel)? else {
                     bail!(
-                        "`{rel}` không tồn tại, quá lớn, hoặc không phải file nguồn codeguard quét"
+                        "`{rel}` không tồn tại, quá lớn, hoặc không phải file nguồn aiguard quét"
                     );
                 };
                 let prev = engine.head_content(&rel)?;
@@ -248,7 +248,7 @@ impl Server {
                     report::for_agent(&new)
                 })
             }
-            "codeguard_check_changes" => {
+            "aiguard_check_changes" => {
                 let new = engine.check_changed(Stage::Session)?;
                 Ok(if new.is_empty() {
                     "Không có vi phạm mới trong các file đã đổi.".into()
@@ -256,10 +256,10 @@ impl Server {
                     report::for_agent(&new)
                 })
             }
-            "codeguard_review" => crate::review_text(engine, str_arg(a, "base")?.as_deref()),
-            "codeguard_outline" => outline(engine, &rel_of("path")?),
-            "codeguard_read_symbol" => read_symbol(engine, &rel_of("path")?, &required(a, "name")?),
-            "codeguard_search" => {
+            "aiguard_review" => crate::review_text(engine, str_arg(a, "base")?.as_deref()),
+            "aiguard_outline" => outline(engine, &rel_of("path")?),
+            "aiguard_read_symbol" => read_symbol(engine, &rel_of("path")?, &required(a, "name")?),
+            "aiguard_search" => {
                 let scope = match str_arg(a, "path")? {
                     Some(_) => Some(rel_of("path")?),
                     None => None,
@@ -284,7 +284,7 @@ impl Server {
                     limit,
                 )
             }
-            "codeguard_promote_rule" => {
+            "aiguard_promote_rule" => {
                 let dry = match a.get("dry_run") {
                     None | Some(Value::Null) => false,
                     Some(v) => v.as_bool().context("`dry_run` phải là true/false")?,
@@ -310,7 +310,7 @@ impl Server {
                 Ok(json!({
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "codeguard", "version": env!("CARGO_PKG_VERSION")},
+                    "serverInfo": {"name": "aiguard", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": crate::hook::GUIDANCE,
                 }))
             }
@@ -376,7 +376,7 @@ fn source_text(engine: &Engine, rel: &str) -> Result<String> {
         Source::Text(t) => Ok(t),
         Source::Missing => bail!("`{rel}` không tồn tại"),
         Source::TooLarge => bail!("`{rel}` lớn hơn max_file_bytes"),
-        Source::Unsupported => bail!("`{rel}` không phải file nguồn codeguard nhận diện"),
+        Source::Unsupported => bail!("`{rel}` không phải file nguồn aiguard nhận diện"),
     }
 }
 
@@ -514,7 +514,7 @@ fn read_symbol(engine: &Engine, rel: &str, name: &str) -> Result<String> {
         .map(|(line, _, _)| line - 1)
         .collect();
     if found.is_empty() {
-        bail!("không thấy `{name}` trong `{rel}`; gọi codeguard_outline để xem tên đúng");
+        bail!("không thấy `{name}` trong `{rel}`; gọi aiguard_outline để xem tên đúng");
     }
     let mut out = Vec::new();
     for start in found.into_iter().take(5) {
@@ -633,7 +633,7 @@ mod tests {
             init["result"]["instructions"]
                 .as_str()
                 .unwrap()
-                .contains("codeguard_rules")
+                .contains("aiguard_rules")
         );
         let init = s.handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "1999-01-01"}})).unwrap();
         assert_eq!(init["result"]["protocolVersion"], SUPPORTED_VERSIONS[0]);
@@ -650,15 +650,15 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert!(names.contains(&"codeguard_outline") && names.contains(&"codeguard_promote_rule"));
+        assert!(names.contains(&"aiguard_outline") && names.contains(&"aiguard_promote_rule"));
         let unknown = s
             .handle(&json!({"jsonrpc": "2.0", "id": 3, "method": "x/y"}))
             .unwrap();
         assert_eq!(unknown["error"]["code"], -32601);
-        let (_, text) = call(&mut s, "codeguard_rules", json!({"path": "spec/a_spec.rb"}));
+        let (_, text) = call(&mut s, "aiguard_rules", json!({"path": "spec/a_spec.rb"}));
         assert!(text.contains("ruby.test.focused") && !text.contains("js.console"));
-        assert!(call(&mut s, "codeguard_rules", json!({"path": "/etc/passwd"})).0);
-        assert!(call(&mut s, "codeguard_check_file", json!({})).0);
+        assert!(call(&mut s, "aiguard_rules", json!({"path": "/etc/passwd"})).0);
+        assert!(call(&mut s, "aiguard_check_file", json!({})).0);
         assert!(call(&mut s, "khong_co", json!({})).0);
     }
 
@@ -670,16 +670,16 @@ mod tests {
         git(d.path(), &["commit", "-qm", "i"]);
         let mut s = Server::new(d.path());
         assert_eq!(
-            call(&mut s, "codeguard_check_file", json!({"path": "a.rb"})),
+            call(&mut s, "aiguard_check_file", json!({"path": "a.rb"})),
             (false, "`a.rb`: không có vi phạm mới.".into())
         );
         std::fs::write(d.path().join("a.rb"), "x = g rescue nil\nbinding.pry\n").unwrap();
-        let (err, text) = call(&mut s, "codeguard_check_file", json!({"path": "a.rb"}));
+        let (err, text) = call(&mut s, "aiguard_check_file", json!({"path": "a.rb"}));
         assert!(
             !err && text.contains("ruby.debugger") && !text.contains("rescue-nil"),
             "{text}"
         );
-        let (_, text) = call(&mut s, "codeguard_check_changes", json!({}));
+        let (_, text) = call(&mut s, "aiguard_check_changes", json!({}));
         assert!(text.contains("ruby.debugger"), "{text}");
     }
 
@@ -700,26 +700,26 @@ mod tests {
             git(&r, &["init", "-q"]);
             git(&r, &["config", "user.email", "t@t"]);
             git(&r, &["config", "user.name", "t"]);
-            std::fs::write(r.join(".codeguard.yml"), cfg).unwrap();
+            std::fs::write(r.join(".aiguard.yml"), cfg).unwrap();
             std::fs::write(r.join("x.rb"), "class X\n  def go\n  end\nend\n").unwrap();
             git(&r, &["add", "."]);
             git(&r, &["commit", "-qm", "i"]);
             std::fs::write(r.join("x.rb"), "binding.pry\n").unwrap();
         }
         let mut s = Server::new(parent.path());
-        let (err, text) = call(&mut s, "codeguard_check_file", json!({"path": "a/x.rb"}));
+        let (err, text) = call(&mut s, "aiguard_check_file", json!({"path": "a/x.rb"}));
         assert!(!err && text.contains("ruby.debugger"), "{text}");
         // Repo b tắt luật đó: cấu hình của đúng repo được dùng.
-        let (err, text) = call(&mut s, "codeguard_check_file", json!({"path": "b/x.rb"}));
+        let (err, text) = call(&mut s, "aiguard_check_file", json!({"path": "b/x.rb"}));
         assert!(!err && !text.contains("ruby.debugger"), "{text}");
         let abs = parent.path().join("a").to_string_lossy().into_owned();
-        let (err, text) = call(&mut s, "codeguard_check_changes", json!({"repo": abs}));
+        let (err, text) = call(&mut s, "aiguard_check_changes", json!({"repo": abs}));
         assert!(!err && text.contains("ruby.debugger"), "{text}");
         // File sắp tạo (chưa có) vẫn tìm được repo theo thư mục cha.
-        let (err, text) = call(&mut s, "codeguard_rules", json!({"path": "a/app/new.rb"}));
+        let (err, text) = call(&mut s, "aiguard_rules", json!({"path": "a/app/new.rb"}));
         assert!(!err && text.contains("ruby."), "{text}");
         // Ngoài mọi repo: báo lỗi, không đọc.
-        assert!(call(&mut s, "codeguard_outline", json!({"path": "/etc/hosts"})).0);
+        assert!(call(&mut s, "aiguard_outline", json!({"path": "/etc/hosts"})).0);
     }
 
     #[test]
@@ -727,15 +727,15 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut s = Server::new(d.path());
         let args = json!({"id": "project.no-axios", "pattern": "axios\\.get", "message": "m", "bad_examples": ["axios.get(u)"], "dry_run": true});
-        let (err, text) = call(&mut s, "codeguard_promote_rule", args.clone());
+        let (err, text) = call(&mut s, "aiguard_promote_rule", args.clone());
         assert!(!err && text.contains("\"saved_to\": null"), "{text}");
         let mut write = args.clone();
         write["dry_run"] = json!(false);
-        assert!(!call(&mut s, "codeguard_promote_rule", write.clone()).0);
+        assert!(!call(&mut s, "aiguard_promote_rule", write.clone()).0);
         // Luật mới có hiệu lực ngay ở lần gọi sau (cache nạp lại theo mtime).
-        let (_, text) = call(&mut s, "codeguard_rules", json!({}));
+        let (_, text) = call(&mut s, "aiguard_rules", json!({}));
         assert!(text.contains("project.no-axios"), "{text}");
-        let (err, text) = call(&mut s, "codeguard_promote_rule", write);
+        let (err, text) = call(&mut s, "aiguard_promote_rule", write);
         assert!(err && text.contains("AI chỉ được thêm luật mới"), "{text}");
     }
 
@@ -754,16 +754,16 @@ mod tests {
         )
         .unwrap();
         let mut s = Server::new(d.path());
-        let (_, text) = call(&mut s, "codeguard_outline", json!({"path": "app/user.rb"}));
+        let (_, text) = call(&mut s, "aiguard_outline", json!({"path": "app/user.rb"}));
         assert_eq!(text, "1: class User\n2:   def name\n6:   def self.find(id)");
-        let (_, text) = call(&mut s, "codeguard_outline", json!({"path": "app"}));
+        let (_, text) = call(&mut s, "aiguard_outline", json!({"path": "app"}));
         assert!(
             text.contains("## app/a.js") && text.contains("1: export function load(x) {"),
             "{text}"
         );
         let (_, text) = call(
             &mut s,
-            "codeguard_read_symbol",
+            "aiguard_read_symbol",
             json!({"path": "app/user.rb", "name": "find"}),
         );
         assert_eq!(
@@ -772,7 +772,7 @@ mod tests {
         );
         let (_, text) = call(
             &mut s,
-            "codeguard_read_symbol",
+            "aiguard_read_symbol",
             json!({"path": "app/a.js", "name": "load"}),
         );
         assert!(text.ends_with("3| }"), "{text}");
@@ -783,7 +783,7 @@ mod tests {
         .unwrap();
         let (_, text) = call(
             &mut s,
-            "codeguard_read_symbol",
+            "aiguard_read_symbol",
             json!({"path": "app/b.ts", "name": "build"}),
         );
         assert!(
@@ -792,36 +792,29 @@ mod tests {
         );
         let (_, text) = call(
             &mut s,
-            "codeguard_search",
+            "aiguard_search",
             json!({"query": "return a", "path": "."}),
         );
         assert!(text.contains("app/b.ts:4"), "{text}");
         std::fs::write(d.path().join("app/big.rb"), "def x\n".repeat(300_000)).unwrap();
-        let (err, text) = call(&mut s, "codeguard_outline", json!({"path": "app"}));
+        let (err, text) = call(&mut s, "aiguard_outline", json!({"path": "app"}));
         assert!(!err && text.contains("bỏ qua 1 file"), "{text}");
         assert!(
             call(
                 &mut s,
-                "codeguard_read_symbol",
+                "aiguard_read_symbol",
                 json!({"path": "app/user.rb", "name": "zzz"})
             )
             .0
         );
-        let (_, text) = call(&mut s, "codeguard_search", json!({"query": "def "}));
+        let (_, text) = call(&mut s, "aiguard_search", json!({"query": "def "}));
         assert!(text.contains("app/user.rb:2: def name"), "{text}");
         let (_, text) = call(
             &mut s,
-            "codeguard_search",
+            "aiguard_search",
             json!({"query": "def \\w+", "regex": true, "limit": 1}),
         );
         assert!(text.contains("còn kết quả khác"), "{text}");
-        assert!(
-            call(
-                &mut s,
-                "codeguard_search",
-                json!({"query": "x", "limit": 0})
-            )
-            .0
-        );
+        assert!(call(&mut s, "aiguard_search", json!({"query": "x", "limit": 0})).0);
     }
 }

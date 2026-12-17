@@ -47,7 +47,7 @@ jobs:
             rustup target add "$target"
             cargo build --release --locked --target "$target"
             # Chạy thử đúng binary sẽ phát hành; bản dựng chéo (arm64 trên máy Intel) thì kiểm kiến trúc.
-            bin="target/$target/release/codeguard"
+            bin="target/$target/release/aiguard"
             if [ "$target" = aarch64-apple-darwin ] && [ "$(uname -m)" != arm64 ]; then
               [ "$(lipo -archs "$bin")" = arm64 ] || { echo "sai kiến trúc: $(lipo -archs "$bin")"; exit 1; }
               # Apple Silicon chỉ chạy binary có chữ ký: ký ad-hoc rồi kiểm.
@@ -57,8 +57,8 @@ jobs:
               "$bin" --version
               "$bin" rules --test
             fi
-            # Tên không kèm tag: link releases/latest/download/codeguard-<target>.tar.gz luôn trỏ bản mới nhất.
-            name="codeguard-$target"
+            # Tên không kèm tag: link releases/latest/download/aiguard-<target>.tar.gz luôn trỏ bản mới nhất.
+            name="aiguard-$target"
             mkdir "$name"
             cp "$bin" README.md LICENSE "$name"/
             tar czf "$name.tar.gz" "$name"
@@ -67,7 +67,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
-          path: codeguard-*.tar.gz*
+          path: aiguard-*.tar.gz*
 
   # Chỉ phát hành khi mọi target build xong, tránh release thiếu file.
   release:
@@ -82,5 +82,5 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            codeguard-*.tar.gz
-            codeguard-*.tar.gz.sha256
+            aiguard-*.tar.gz
+            aiguard-*.tar.gz.sha256

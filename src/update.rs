@@ -1,4 +1,4 @@
-//! Cập nhật codeguard từ GitHub Releases: `codeguard update`, và nhắc có bản mới (hook SessionStart,
+//! Cập nhật aiguard từ GitHub Releases: `aiguard update`, và nhắc có bản mới (hook SessionStart,
 //! tối đa một lần mỗi ngày). Tải bằng `curl`, giải nén bằng `tar` (có sẵn trên macOS / Linux), kiểm
 //! SHA256 trước khi thay binary.
 
@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 const REPO: &str = "tuanvh262-zigexn/code-guard";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// Biến môi trường tắt việc tự kiểm tra bản mới (máy không ra mạng, CI).
-pub const NO_CHECK_ENV: &str = "CODEGUARD_NO_UPDATE_CHECK";
+pub const NO_CHECK_ENV: &str = "AIGUARD_NO_UPDATE_CHECK";
 
 /// Target của bản phát hành ứng với máy đang chạy.
 fn target() -> Result<&'static str> {
@@ -73,7 +73,7 @@ fn newer(tag: &str) -> bool {
     matches!((parse(tag), parse(CURRENT)), (Some(a), Some(b)) if a > b)
 }
 
-/// `codeguard update [--check]`.
+/// `aiguard update [--check]`.
 pub fn update(check_only: bool) -> Result<Vec<String>> {
     let tag = latest_tag(20)?;
     if !newer(&tag) {
@@ -81,16 +81,16 @@ pub fn update(check_only: bool) -> Result<Vec<String>> {
     }
     if check_only {
         return Ok(vec![format!(
-            "có bản mới {tag} (đang dùng {CURRENT}); chạy `codeguard update` để cài"
+            "có bản mới {tag} (đang dùng {CURRENT}); chạy `aiguard update` để cài"
         )]);
     }
     let target = target()?;
     let exe = std::env::current_exe()
         .and_then(|p| p.canonicalize())
-        .context("không xác định được đường dẫn của codeguard")?;
+        .context("không xác định được đường dẫn của aiguard")?;
     let dir = exe.parent().context("binary không có thư mục cha")?;
     let work = WorkDir::new()?;
-    let name = format!("codeguard-{target}.tar.gz");
+    let name = format!("aiguard-{target}.tar.gz");
     let url = format!("https://github.com/{REPO}/releases/download/{tag}/{name}");
     let archive = work.path().join(&name);
     curl(&["-o", &archive.to_string_lossy(), &url], 300)?;
@@ -114,7 +114,7 @@ pub fn update(check_only: bool) -> Result<Vec<String>> {
     if !status.success() {
         bail!("giải nén {name} lỗi");
     }
-    let new_bin = work.path().join(format!("codeguard-{target}/codeguard"));
+    let new_bin = work.path().join(format!("aiguard-{target}/aiguard"));
     replace_exe(&new_bin, &exe, dir)?;
     // Bản cũ có thể đang chờ nhắc: xoá dấu kiểm tra để lần sau kiểm lại theo bản mới.
     if let Some(p) = check_stamp() {
@@ -128,12 +128,12 @@ pub fn update(check_only: bool) -> Result<Vec<String>> {
     let refreshed = Command::new(&exe)
         .args(["setup", "--refresh"])
         .output()
-        .context("chạy `codeguard setup --refresh`")?;
+        .context("chạy `aiguard setup --refresh`")?;
     let text = String::from_utf8_lossy(&refreshed.stdout);
     log.extend(text.lines().map(|l| l.trim_start_matches("- ").to_string()));
     if !refreshed.status.success() {
         log.push(format!(
-            "làm mới hook / MCP lỗi, chạy tay `codeguard setup`: {}",
+            "làm mới hook / MCP lỗi, chạy tay `aiguard setup`: {}",
             String::from_utf8_lossy(&refreshed.stderr).trim()
         ));
     }
@@ -146,7 +146,7 @@ struct WorkDir(PathBuf);
 
 impl WorkDir {
     fn new() -> Result<Self> {
-        let p = std::env::temp_dir().join(format!("codeguard-update-{}", std::process::id()));
+        let p = std::env::temp_dir().join(format!("aiguard-update-{}", std::process::id()));
         // create_dir (không phải create_dir_all): thư mục đã có (ai đó đặt sẵn) thì báo lỗi.
         std::fs::create_dir(&p).with_context(|| format!("tạo {}", p.display()))?;
         Ok(Self(p))
@@ -179,7 +179,7 @@ fn replace_exe(new_bin: &Path, exe: &Path, dir: &Path) -> Result<()> {
     if !ok.status.success() {
         bail!("binary mới không chạy được trên máy này");
     }
-    let staged = dir.join(format!(".codeguard.new{}", std::process::id()));
+    let staged = dir.join(format!(".aiguard.new{}", std::process::id()));
     std::fs::copy(new_bin, &staged).with_context(|| {
         format!(
             "ghi vào {} (cần quyền ghi thư mục cài; cài bằng sudo thì chạy lại bằng sudo)",
@@ -204,7 +204,7 @@ fn check_stamp() -> Option<PathBuf> {
                 .filter(|v| !v.is_empty())
                 .map(|h| PathBuf::from(h).join(".cache"))
         })?;
-    Some(base.join("codeguard/update-check"))
+    Some(base.join("aiguard/update-check"))
 }
 
 /// Nhắc có bản mới, cho hook SessionStart. Kiểm tối đa một lần mỗi ngày, chờ mạng tối đa 3 giây;
@@ -232,7 +232,7 @@ pub fn notice() -> Option<String> {
         tag
     };
     newer(&tag).then(|| {
-        format!("Có bản codeguard mới {tag} (đang dùng {CURRENT}). Nhắc người dùng tự chạy `codeguard update` trong terminal (AI không được tự chạy).")
+        format!("Có bản aiguard mới {tag} (đang dùng {CURRENT}). Nhắc người dùng tự chạy `aiguard update` trong terminal (AI không được tự chạy).")
     })
 }
 

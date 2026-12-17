@@ -1,4 +1,4 @@
-//! `codeguard setup`: cắm codeguard vào Claude Code ở mức người dùng (mọi dự án trên máy):
+//! `aiguard setup`: cắm aiguard vào Claude Code ở mức người dùng (mọi dự án trên máy):
 //! MCP server qua `claude mcp add --scope user`, hook trong `~/.claude/settings.json`.
 
 use crate::init::{
@@ -17,8 +17,8 @@ pub struct Options {
     pub refresh: bool,
 }
 
-/// settings đã có hook codeguard chưa.
-fn has_codeguard_hooks(settings: &Value) -> bool {
+/// settings đã có hook aiguard chưa.
+fn has_aiguard_hooks(settings: &Value) -> bool {
     let mut probe = settings.clone();
     remove_claude_hooks(&mut probe)
 }
@@ -34,10 +34,10 @@ fn home() -> Result<PathBuf> {
 fn program() -> Result<String> {
     let exe = std::env::current_exe()
         .and_then(|p| p.canonicalize())
-        .context("không xác định được đường dẫn của codeguard")?;
+        .context("không xác định được đường dẫn của aiguard")?;
     exe.to_str()
         .map(str::to_string)
-        .context("đường dẫn của codeguard không phải UTF-8")
+        .context("đường dẫn của aiguard không phải UTF-8")
 }
 
 /// Ghi JSON: theo symlink tới file thật (dotfiles hay dùng link), ghi file tạm rồi đổi tên; giữ
@@ -51,7 +51,7 @@ fn save_json(path: &Path, v: &Value, log: &mut Vec<String>) -> Result<()> {
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let backup = target.with_extension("json.codeguard-bak");
+    let backup = target.with_extension("json.aiguard-bak");
     if target.exists() && !backup.exists() {
         std::fs::copy(&target, &backup).with_context(|| format!("sao lưu {}", target.display()))?;
         log.push(format!(
@@ -76,13 +76,13 @@ fn claude(args: &[&str]) -> Result<Option<std::process::Output>> {
 
 fn mcp_add_command(prog: &str) -> String {
     format!(
-        "claude mcp add --scope user codeguard -- {} serve",
+        "claude mcp add --scope user aiguard -- {} serve",
         crate::init::hook_program(prog)
     )
 }
 
 fn setup_mcp(prog: &str, refresh: bool, log: &mut Vec<String>) -> Result<()> {
-    let Some(get) = claude(&["mcp", "get", "codeguard"])? else {
+    let Some(get) = claude(&["mcp", "get", "aiguard"])? else {
         if refresh {
             return Ok(());
         }
@@ -94,7 +94,7 @@ fn setup_mcp(prog: &str, refresh: bool, log: &mut Vec<String>) -> Result<()> {
     };
     let current = String::from_utf8_lossy(&get.stdout).into_owned();
     if get.status.success() && current.contains(prog) && current.contains("serve") {
-        log.push("MCP server codeguard đã đăng ký (mức user), giữ nguyên".into());
+        log.push("MCP server aiguard đã đăng ký (mức user), giữ nguyên".into());
         return Ok(());
     }
     if refresh && !get.status.success() {
@@ -102,17 +102,10 @@ fn setup_mcp(prog: &str, refresh: bool, log: &mut Vec<String>) -> Result<()> {
     }
     if get.status.success() {
         // Đăng ký cũ trỏ tới chỗ khác (cài lại): bỏ bản ở mức user rồi thêm lại.
-        claude(&["mcp", "remove", "--scope", "user", "codeguard"])?;
+        claude(&["mcp", "remove", "--scope", "user", "aiguard"])?;
     }
     let add = claude(&[
-        "mcp",
-        "add",
-        "--scope",
-        "user",
-        "codeguard",
-        "--",
-        prog,
-        "serve",
+        "mcp", "add", "--scope", "user", "aiguard", "--", prog, "serve",
     ])?
     .context("lệnh `claude` biến mất giữa chừng")?;
     if !add.status.success() {
@@ -124,18 +117,18 @@ fn setup_mcp(prog: &str, refresh: bool, log: &mut Vec<String>) -> Result<()> {
         );
     }
     log.push(format!(
-        "đăng ký MCP server codeguard mức user ({prog} serve)"
+        "đăng ký MCP server aiguard mức user ({prog} serve)"
     ));
     Ok(())
 }
 
 fn remove_mcp(log: &mut Vec<String>) -> Result<()> {
-    match claude(&["mcp", "remove", "--scope", "user", "codeguard"])? {
+    match claude(&["mcp", "remove", "--scope", "user", "aiguard"])? {
         None => log.push(
-            "không thấy lệnh `claude`: tự chạy `claude mcp remove --scope user codeguard`".into(),
+            "không thấy lệnh `claude`: tự chạy `claude mcp remove --scope user aiguard`".into(),
         ),
-        Some(o) if o.status.success() => log.push("bỏ MCP server codeguard (mức user)".into()),
-        Some(_) => log.push("MCP server codeguard mức user chưa đăng ký".into()),
+        Some(o) if o.status.success() => log.push("bỏ MCP server aiguard (mức user)".into()),
+        Some(_) => log.push("MCP server aiguard mức user chưa đăng ký".into()),
     }
     Ok(())
 }
@@ -152,10 +145,7 @@ pub fn setup(opts: &Options) -> Result<Vec<String>> {
             let mut s = read_json(&settings_path)?;
             if remove_claude_hooks(&mut s) {
                 save_json(&settings_path, &s, &mut log)?;
-                log.push(format!(
-                    "bỏ hook codeguard khỏi {}",
-                    settings_path.display()
-                ));
+                log.push(format!("bỏ hook aiguard khỏi {}", settings_path.display()));
             }
         }
         return Ok(log);
@@ -165,7 +155,7 @@ pub fn setup(opts: &Options) -> Result<Vec<String>> {
     }
     if opts.hooks {
         let mut s = read_json(&settings_path)?;
-        if opts.refresh && !has_codeguard_hooks(&s) {
+        if opts.refresh && !has_aiguard_hooks(&s) {
             return Ok(log);
         }
         let hooks = merge_claude_hooks(&mut s, &prog)?;
@@ -179,7 +169,7 @@ pub fn setup(opts: &Options) -> Result<Vec<String>> {
                 settings_path.display()
             )
         } else {
-            "hook codeguard đã có, giữ nguyên".into()
+            "hook aiguard đã có, giữ nguyên".into()
         });
         if ask {
             log.push(format!(

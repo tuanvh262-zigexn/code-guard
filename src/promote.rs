@@ -79,7 +79,7 @@ fn enum_arg<T: serde::de::DeserializeOwned>(a: &Value, key: &str, default: T) ->
     }
 }
 
-/// Đọc tham số JSON của tool MCP `codeguard_promote_rule`. Sai kiểu là lỗi, không bỏ qua âm thầm.
+/// Đọc tham số JSON của tool MCP `aiguard_promote_rule`. Sai kiểu là lỗi, không bỏ qua âm thầm.
 pub fn def_from_json(a: &Value) -> Result<RuleDef> {
     let req = |k: &str| {
         opt_str(a, k)?
@@ -130,7 +130,7 @@ pub fn promote(engine: &Engine, def: RuleDef, dry_run: bool, caller: Caller) -> 
         }
         if caller == Caller::Agent {
             bail!(
-                "id `{}` đã có trong {rel_file}. AI chỉ được thêm luật mới; sửa luật cũ là việc của người dùng (`codeguard promote` trên terminal).",
+                "id `{}` đã có trong {rel_file}. AI chỉ được thêm luật mới; sửa luật cũ là việc của người dùng (`aiguard promote` trên terminal).",
                 def.id
             );
         }
@@ -170,7 +170,7 @@ pub fn promote(engine: &Engine, def: RuleDef, dry_run: bool, caller: Caller) -> 
     let body = serde_yaml::to_string(&file)?;
     std::fs::write(
         &path,
-        format!("# Luật sinh từ lỗi review (codeguard promote). Sửa tay được.\n{body}"),
+        format!("# Luật sinh từ lỗi review (aiguard promote). Sửa tay được.\n{body}"),
     )?;
     outcome.saved_to = Some(rel_file);
     Ok(outcome)

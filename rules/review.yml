@@ -1,9 +1,9 @@
 # Checkpoint review: những điểm máy không tự kết luận được (danh tính người gọi, IDOR, spec, chi phí
 # hạ tầng...). Khi diff chạm đúng vùng, hook Stop đưa câu hỏi cho AI tự trả lời trước khi kết thúc;
-# `codeguard review` in cả danh sách (dùng khi review PR).
+# `aiguard review` in cả danh sách (dùng khi review PR).
 #
 # Kích hoạt: file đổi khớp `paths` (glob) và, nếu có `pattern`, số chỗ khớp regex trong file tăng so
-# với bản trước. `files`: all | source | test. `stop: false` = chỉ hiện trong `codeguard review`.
+# với bản trước. `files`: all | source | test. `stop: false` = chỉ hiện trong `aiguard review`.
 # Ví dụ: `hit` / `miss` là đường dẫn; checkpoint có `pattern` thì viết `đường dẫn :: dòng thêm mới`.
 # Câu hỏi rút từ quy trình review PR (lens security / correctness / fallback / performance / infra).
 checkpoints:

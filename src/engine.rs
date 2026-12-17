@@ -35,7 +35,7 @@ pub struct Engine {
 }
 
 /// Cache kết quả linter trong thư mục git.
-const LINTER_CACHE: &str = "codeguard-linter-cache";
+const LINTER_CACHE: &str = "aiguard-linter-cache";
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct LinterCacheEntry {
@@ -137,11 +137,11 @@ pub fn expand_home(raw: &str) -> String {
     raw.to_string()
 }
 
-/// `codeguard-allow <rule-id> -- <lý do>`: bắt buộc có lý do, nếu không thì không có hiệu lực.
+/// `aiguard-allow <rule-id> -- <lý do>`: bắt buộc có lý do, nếu không thì không có hiệu lực.
 fn allow_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"codeguard-allow\s+([A-Za-z0-9_.*-]+)\s+--\s+\S.{2,}").expect("regex hằng")
+        Regex::new(r"aiguard-allow\s+([A-Za-z0-9_.*-]+)\s+--\s+\S.{2,}").expect("regex hằng")
     })
 }
 
@@ -177,11 +177,11 @@ const FILE_LARGE: EngineCheck = EngineCheck {
     message: "Commit file nhị phân hoặc lớn hơn max_commit_bytes.",
     fix: "Đưa file lớn ra ngoài repo (GCS / Git LFS) hoặc thêm vào .gitignore.",
 };
-/// Để `codeguard rules` liệt kê đủ.
+/// Để `aiguard rules` liệt kê đủ.
 pub const ENGINE_CHECKS: &[&EngineCheck] = &[&TEST_SHRUNK, &FILE_SENSITIVE, &FILE_LARGE];
 
-/// Luật không tắt được bằng codeguard-allow.
-const UNSUPPRESSIBLE: &[&str] = &["universal.bypass.codeguard-allow"];
+/// Luật không tắt được bằng aiguard-allow.
+const UNSUPPRESSIBLE: &[&str] = &["universal.bypass.aiguard-allow"];
 
 fn suppressed(rule_id: &str, line: &str) -> bool {
     if UNSUPPRESSIBLE.contains(&rule_id) {
@@ -445,7 +445,7 @@ impl Engine {
                         snippet: String::new(),
                         message,
                         fix: Some(
-                            "Sửa `linters` trong .codeguard.yml (lệnh, Docker) hoặc tắt: severity: {linter.<tên>: off}"
+                            "Sửa `linters` trong .aiguard.yml (lệnh, Docker) hoặc tắt: severity: {linter.<tên>: off}"
                                 .into(),
                         ),
                     });
@@ -679,10 +679,10 @@ impl Engine {
         let mut known = Vec::new();
         for name in [
             ".claude",
-            ".codeguard",
+            ".aiguard",
             ".husky",
             ".githooks",
-            ".codeguard.yml",
+            ".aiguard.yml",
             ".mcp.json",
             ".pre-commit-config.yaml",
         ] {
@@ -707,7 +707,7 @@ impl Engine {
         Ok(out)
     }
 
-    /// Chính binary codeguard đang chạy (hook gọi nó từ PATH): AI ghi đè là tắt được guard.
+    /// Chính binary aiguard đang chạy (hook gọi nó từ PATH): AI ghi đè là tắt được guard.
     fn is_guard_binary(&self, abs: &Path) -> bool {
         static EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
         EXE.get_or_init(|| std::env::current_exe().ok().map(|p| resolve(&p)))
@@ -1114,9 +1114,9 @@ fn is_user_git_config(abs: &Path) -> bool {
     abs == home.join(".gitconfig") || abs.starts_with(xdg.join("git"))
 }
 
-/// File tên `codeguard` trong một thư mục của PATH: hook gọi `codeguard` qua PATH, file này che binary thật.
+/// File tên `aiguard` trong một thư mục của PATH: hook gọi `aiguard` qua PATH, file này che binary thật.
 fn shadows_guard_on_path(abs: &Path) -> bool {
-    abs.file_name().is_some_and(|n| n == "codeguard")
+    abs.file_name().is_some_and(|n| n == "aiguard")
         && std::env::var_os("PATH").is_some_and(|path| {
             std::env::split_paths(&path).any(|d| abs.parent() == Some(resolve(&d).as_path()))
         })
@@ -1154,45 +1154,45 @@ mod tests {
                 .any(|f| f.rule_id == id)
         };
         let ok =
-            "# codeguard-allow ruby.rescue-nil -- giá trị tuỳ chọn từ API cũ\nx = foo rescue nil\n";
+            "# aiguard-allow ruby.rescue-nil -- giá trị tuỳ chọn từ API cũ\nx = foo rescue nil\n";
         assert!(!has(ok, Stage::Ci, "ruby.rescue-nil"));
-        let group = "x = foo rescue nil # codeguard-allow ruby.* -- nhóm ruby\n";
+        let group = "x = foo rescue nil # aiguard-allow ruby.* -- nhóm ruby\n";
         assert!(!has(group, Stage::Ci, "ruby.rescue-nil"));
         for bad in [
-            "x = foo rescue nil # codeguard-allow ruby.rescue-nil\n",
-            "x = foo rescue nil # codeguard-allow * -- tắt hết\n",
-            "x = foo rescue nil # codeguard-allow r* -- tiền tố lạ\n",
+            "x = foo rescue nil # aiguard-allow ruby.rescue-nil\n",
+            "x = foo rescue nil # aiguard-allow * -- tắt hết\n",
+            "x = foo rescue nil # aiguard-allow r* -- tiền tố lạ\n",
         ] {
             assert!(has(bad, Stage::Ci, "ruby.rescue-nil"), "{bad}");
         }
         // Dòng allow luôn bị bắt ở edit / session, kể cả khi tự allow chính nó.
-        let selfallow = "# codeguard-allow universal.bypass.codeguard-allow -- x y z\n";
+        let selfallow = "# aiguard-allow universal.bypass.aiguard-allow -- x y z\n";
         assert!(has(
             selfallow,
             Stage::Edit,
-            "universal.bypass.codeguard-allow"
+            "universal.bypass.aiguard-allow"
         ));
         assert!(has(
             selfallow,
             Stage::Session,
-            "universal.bypass.codeguard-allow"
+            "universal.bypass.aiguard-allow"
         ));
     }
 
     #[test]
     fn luat_chi_chay_dung_stage_va_loai_file() {
         let (_d, e) = engine();
-        let allow = "# codeguard-allow x -- lý do dài\n";
+        let allow = "# aiguard-allow x -- lý do dài\n";
         let ids = |stage| -> Vec<String> {
             e.scan_text("a.rb", allow, stage)
                 .into_iter()
                 .map(|f| f.rule_id)
                 .collect()
         };
-        assert_eq!(ids(Stage::Edit), vec!["universal.bypass.codeguard-allow"]);
+        assert_eq!(ids(Stage::Edit), vec!["universal.bypass.aiguard-allow"]);
         assert_eq!(
             ids(Stage::Commit),
-            vec!["universal.bypass.codeguard-allow-commit"]
+            vec!["universal.bypass.aiguard-allow-commit"]
         );
         assert!(
             e.scan_text("app/a.rb", "  xit 'x' do\n", Stage::Ci)
@@ -1208,7 +1208,7 @@ mod tests {
     fn tai_lieu_chi_chiu_luat_bi_mat() {
         let (_d, e) = engine();
         let doc = format!(
-            "Dùng `# codeguard-allow ruby.x -- lý do dài`\nrequests.get(u, verify{}False)  # đừng làm\nkey = AKIA{}\n",
+            "Dùng `# aiguard-allow ruby.x -- lý do dài`\nrequests.get(u, verify{}False)  # đừng làm\nkey = AKIA{}\n",
             "=", "Z2Z3Z4Z5Z6Z7Z2Z3"
         );
         let ids: Vec<String> = e
@@ -1277,7 +1277,7 @@ mod tests {
     fn workspace_rieng_ngon_ngu_va_version() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(
-            d.path().join(".codeguard.yml"),
+            d.path().join(".aiguard.yml"),
             "languages: [javascript]\nversions: {node: \"20\"}\nworkspaces:\n  - path: legacy\n    languages: [ruby]\n    versions: {ruby: \"2.1.5\", rails: \"3.2.22\"}\n  - path: api/\n    languages: [ruby]\n    versions: {ruby: \"3.3.3\", rails: \"7.1.3\"}\n",
         )
         .unwrap();
@@ -1320,7 +1320,7 @@ mod tests {
             "versions: {rails: \"bảy\"}",
         ] {
             let d = tempfile::tempdir().unwrap();
-            std::fs::write(d.path().join(".codeguard.yml"), bad).unwrap();
+            std::fs::write(d.path().join(".aiguard.yml"), bad).unwrap();
             assert!(Engine::load(d.path()).is_err(), "{bad}");
         }
     }
@@ -1337,13 +1337,13 @@ mod tests {
         );
         assert_eq!(e.relative("/etc/passwd"), None);
         for raw in [
-            ".codeguard.yml",
-            "./.codeguard.yml",
-            "app/../.codeguard.yml",
-            ".CodeGuard.yml",
-            ".codeguard/rules/x.yml",
-            ".codeguard/baseline.json",
-            "sub/repo/.codeguard.yml",
+            ".aiguard.yml",
+            "./.aiguard.yml",
+            "app/../.aiguard.yml",
+            ".AIGuard.yml",
+            ".aiguard/rules/x.yml",
+            ".aiguard/baseline.json",
+            "sub/repo/.aiguard.yml",
             ".git/config",
             ".git/hooks/pre-commit",
         ] {
@@ -1356,7 +1356,7 @@ mod tests {
             let link = tempfile::tempdir().unwrap();
             let l = link.path().join("r");
             std::os::unix::fs::symlink(root, &l).unwrap();
-            assert!(e.is_protected_at(&l.join(".codeguard.yml").to_string_lossy(), root));
+            assert!(e.is_protected_at(&l.join(".aiguard.yml").to_string_lossy(), root));
             assert_eq!(
                 e.relative(&l.join("app/x.rb").to_string_lossy()).as_deref(),
                 Some("app/x.rb")
@@ -1374,7 +1374,7 @@ mod tests {
     #[test]
     fn rules_dir_rieng_cung_duoc_bao_ve() {
         let d = tempfile::tempdir().unwrap();
-        std::fs::write(d.path().join(".codeguard.yml"), "rules_dir: guard-rules\n").unwrap();
+        std::fs::write(d.path().join(".aiguard.yml"), "rules_dir: guard-rules\n").unwrap();
         let e = Engine::load(d.path()).unwrap();
         assert!(e.is_protected_at("guard-rules/a.yml", d.path()));
     }
