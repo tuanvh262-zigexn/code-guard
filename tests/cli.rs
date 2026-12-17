@@ -580,7 +580,7 @@ fn reuse_va_context_tu_cli() {
     assert!(o.status.success(), "{out}");
     assert!(
         out.contains("- function formatDate src/utils/formatDate.ts:2")
-            && out.contains("// Định dạng ngày"),
+            && out.contains("doc: Định dạng ngày"),
         "{out}"
     );
     let o = aiguard(
