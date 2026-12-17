@@ -184,6 +184,26 @@ pub fn changed_files(root: &Path) -> Result<Vec<Change>> {
     parse_raw(&run_with_stdin(diff, Vec::new(), "git diff HEAD")?)
 }
 
+/// Diff `-U0` của các đường dẫn (working tree so HEAD, hoặc index so HEAD) để biết dòng mới.
+pub fn diff_u0(root: &Path, staged: bool, paths: &[String]) -> Result<String> {
+    if paths.is_empty() {
+        return Ok(String::new());
+    }
+    let mut args = vec![
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "-U0",
+        "-M",
+    ];
+    args.push(if staged { "--cached" } else { "HEAD" });
+    args.push("--");
+    args.extend(paths.iter().map(String::as_str));
+    Ok(String::from_utf8_lossy(&git_ok(root, &args)?).into_owned())
+}
+
 /// File đổi trên nhánh hiện tại so với điểm rẽ nhánh từ `base` (như diff của PR).
 /// Trả (commit điểm rẽ nhánh, các thay đổi).
 pub fn range_changes(root: &Path, base: &str) -> Result<(String, Vec<Change>)> {

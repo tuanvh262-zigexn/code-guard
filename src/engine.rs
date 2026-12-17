@@ -2,6 +2,7 @@
 
 use crate::config::{Config, Level, inside_repo};
 use crate::finding::{Finding, Severity, fingerprint, subtract};
+use crate::linter::{self, Linter, Target};
 use crate::review::{self, Checkpoint, Hit};
 use crate::rule::{self, Rule, Stage};
 use crate::workspace::{self, Workspace};
@@ -29,6 +30,8 @@ pub struct Engine {
     pub bash_deny: Vec<(Regex, String)>,
     /// Checkpoint review (chung + module + dự án), đã bỏ cái bị tắt bằng `severity: off`.
     pub checkpoints: Vec<Checkpoint>,
+    /// Linter thật của dự án (`linters` trong cấu hình).
+    pub linters: Vec<Linter>,
 }
 
 /// Một file đổi để xét checkpoint: đường dẫn, nội dung mới, nội dung cũ (`None` = không có / không đọc).
@@ -256,6 +259,12 @@ impl Engine {
                 bail!("trùng id luật `{}` ở {} và {}", r.def.id, prev, r.origin);
             }
         }
+        let linters = cfg
+            .linters
+            .iter()
+            .cloned()
+            .map(Linter::compile)
+            .collect::<Result<Vec<_>>>()?;
         let mut seen_cp = std::collections::HashMap::new();
         for c in &checkpoints {
             if let Some(prev) = seen_cp.insert(c.def.id.clone(), c.origin.clone()) {
@@ -308,7 +317,51 @@ impl Engine {
             rules,
             workspaces,
             checkpoints,
+            linters,
         })
+    }
+
+    /// Chạy linter của dự án trên các file đã đổi (không xoá, không bị bỏ qua), chỉ giữ lỗi ở
+    /// dòng mới. `staged`: so index với HEAD (pre-commit); ngược lại so working tree với HEAD.
+    pub fn run_linters(
+        &self,
+        stage: Stage,
+        staged: bool,
+        changes: &[git::Change],
+    ) -> Result<Vec<Finding>> {
+        let active: Vec<&Linter> = self.linters.iter().filter(|l| l.runs_at(stage)).collect();
+        let changes: Vec<&git::Change> = changes
+            .iter()
+            .filter(|c| !c.deleted && !self.is_ignored(&c.path))
+            .collect();
+        if active.is_empty() || changes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut specs = Vec::new();
+        for c in &changes {
+            if let Some(b) = &c.base {
+                specs.push(b.clone());
+                if *b != c.path {
+                    specs.push(c.path.clone());
+                }
+            }
+        }
+        let added = linter::added_lines(&git::diff_u0(&self.root, staged, &specs)?);
+        let targets: Vec<Target> = changes
+            .iter()
+            .map(|c| Target {
+                path: c.path.clone(),
+                lines: c
+                    .base
+                    .as_ref()
+                    .map(|_| added.get(&c.path).cloned().unwrap_or_default()),
+            })
+            .collect();
+        let mut out = Vec::new();
+        for l in active {
+            out.extend(l.run(&self.root, &targets)?);
+        }
+        Ok(out)
     }
 
     /// Checkpoint review bị kích hoạt bởi các thay đổi (bỏ file trong `ignore`).
@@ -755,7 +808,9 @@ impl Engine {
     pub fn check_changed(&self, stage: Stage) -> Result<Vec<Finding>> {
         let mut out = Vec::new();
         let mut files = Vec::new();
-        for c in git::changed_files(&self.root)? {
+        let changes = git::changed_files(&self.root)?;
+        out.extend(self.run_linters(stage, false, &changes)?);
+        for c in changes {
             if c.deleted {
                 out.extend(self.test_deleted(&c.path, stage));
                 continue;
@@ -779,7 +834,9 @@ impl Engine {
         let stage = Stage::Commit;
         let mut out = Vec::new();
         let mut files = Vec::new();
-        for c in git::staged_files(&self.root)? {
+        let changes = git::staged_files(&self.root)?;
+        out.extend(self.run_linters(stage, true, &changes)?);
+        for c in changes {
             if c.deleted {
                 out.extend(self.test_deleted(&c.path, stage));
                 continue;

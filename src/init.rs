@@ -17,6 +17,7 @@ languages: [{languages}]
 # Version runtime / framework (init tự tìm từ file dự án; sửa tay nếu sai). Luật theo version dựa vào đây.
 versions:{versions}
 {workspaces}
+{linters}
 # Đổi mức luật: id hoặc tiền tố có `*` -> off | warning | error
 # severity:
 #   js.console: off
@@ -39,6 +40,8 @@ versions:{versions}
 #     - pattern: '\bkubectl\s+apply\b'
 #       message: Deploy phải qua CI.
 "#;
+
+const LINTERS_HINT: &str = "\n# Linter CI chạy trên file đã đổi, chỉ giữ lỗi ở dòng mới (khi AI dừng, pre-commit, `check`).\n# Đầu ra phải có dạng `file:dòng[:cột]: thông báo`. `{files}` trong run = chỗ đặt danh sách file.\n# linters:\n#   - name: rubocop\n#     run: [bundle, exec, rubocop, --format, emacs, --force-exclusion]\n#     files: ['**/*.rb']\n#     cwd: backend            # workspace con (tuỳ chọn)\n#     timeout_secs: 300\n";
 
 const PROJECT_RULES_TEMPLATE: &str = r#"# Luật riêng của dự án. Mỗi luật nên có ví dụ bad/good; kiểm tra bằng `codeguard rules --test`.
 rules: []
@@ -311,6 +314,122 @@ fn detect_versions(
     Ok((found, missing))
 }
 
+/// Linter CI của dự án, suy từ tool mà module ngôn ngữ phát hiện (Gemfile.lock, package.json...).
+/// Trả (tên, lệnh, glob file, có truyền danh sách file không).
+fn suggest_linters(
+    versions: &BTreeMap<String, String>,
+) -> Vec<(
+    &'static str,
+    &'static [&'static str],
+    &'static [&'static str],
+    bool,
+)> {
+    let has = |k: &str| versions.contains_key(k);
+    let major = |k: &str| {
+        versions
+            .get(k)
+            .and_then(|v| v.split('.').next())
+            .and_then(|m| m.parse::<u32>().ok())
+    };
+    let mut out: Vec<(
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+        bool,
+    )> = Vec::new();
+    if has("ccru") {
+        // ccru = RuboCop của dự án + luật JS / ERB riêng; truyền file thì nó lint cả file,
+        // codeguard lọc lại chỉ dòng mới (giống ccru chạy trên diff ở CI).
+        out.push((
+            "ccru",
+            &["bundle", "exec", "ccru"],
+            &["**/*.rb", "**/*.rake", "**/*.js", "**/*.erb"],
+            true,
+        ));
+    } else if has("rubocop") {
+        out.push((
+            "rubocop",
+            &[
+                "bundle",
+                "exec",
+                "rubocop",
+                "--format",
+                "emacs",
+                "--force-exclusion",
+            ],
+            &["**/*.rb", "**/*.rake", "**/Gemfile", "**/*.gemspec"],
+            true,
+        ));
+    }
+    // ESLint 9 bỏ formatter `unix`; bản đó cần tự cấu hình formatter dạng file:dòng.
+    if major("eslint").is_some_and(|m| m < 9) {
+        out.push((
+            "eslint",
+            &["npx", "--no-install", "eslint", "--format", "unix"],
+            &[
+                "**/*.js", "**/*.jsx", "**/*.ts", "**/*.tsx", "**/*.vue", "**/*.mjs", "**/*.cjs",
+            ],
+            true,
+        ));
+    }
+    if has("ruff") {
+        out.push((
+            "ruff",
+            &["ruff", "check", "--output-format", "concise"],
+            &["**/*.py"],
+            true,
+        ));
+    }
+    if has("golangci-lint") {
+        out.push((
+            "golangci-lint",
+            &["golangci-lint", "run", "./..."],
+            &["**/*.go"],
+            false,
+        ));
+    }
+    if has("phpcs") {
+        out.push((
+            "phpcs",
+            &["vendor/bin/phpcs", "--report=emacs"],
+            &["**/*.php"],
+            true,
+        ));
+    }
+    if has("phpstan") {
+        out.push((
+            "phpstan",
+            &[
+                "vendor/bin/phpstan",
+                "analyse",
+                "--error-format=raw",
+                "--no-progress",
+            ],
+            &["**/*.php"],
+            true,
+        ));
+    }
+    out
+}
+
+fn yaml_linters(cwd: &str, versions: &BTreeMap<String, String>) -> Result<String> {
+    let mut s = String::new();
+    for (name, run, files, append) in suggest_linters(versions) {
+        s += &format!(
+            "  - name: {name}\n    run: {}\n    files: {}\n",
+            serde_json::to_string(run)?,
+            serde_json::to_string(files)?
+        );
+        if !cwd.is_empty() {
+            s += &format!("    cwd: {}\n", serde_json::to_string(cwd)?);
+        }
+        if !append {
+            s += "    append_files: false\n";
+        }
+    }
+    Ok(s)
+}
+
 fn yaml_versions(v: &BTreeMap<String, String>) -> String {
     let items: Vec<String> = v.iter().map(|(k, v)| format!("{k}: \"{v}\"")).collect();
     format!("{{{}}}", items.join(", "))
@@ -327,6 +446,7 @@ pub fn init(
     } else {
         let mut root_part = (Vec::new(), BTreeMap::new());
         let mut sub = String::new();
+        let mut linters = String::new();
         for ws in detect_workspaces(root)? {
             let modules = choose_modules(&ws, opts, ask)?;
             let (versions, missing) = detect_versions(&root.join(&ws.path), &modules)?;
@@ -351,6 +471,13 @@ pub fn init(
                     why.join(", ")
                 }
             ));
+            let found = yaml_linters(&ws.path, &versions)?;
+            if !found.is_empty() {
+                log.push(format!(
+                    "{label}: thêm linter CI vào `linters` (chạy trên dòng mới khi AI dừng / commit). Dự án chạy trong Docker thì sửa `run`, ví dụ [docker, compose, exec, -T, app, bundle, exec, ccru]"
+                ));
+                linters += &found;
+            }
             for k in missing {
                 log.push(format!("{label}: chưa tìm thấy version {k}, luật theo version {k} chưa chạy (điền tay trong {CONFIG_FILE})"));
             }
@@ -378,7 +505,15 @@ pub fn init(
             .replace("{available}", &available.join(", "))
             .replace("{languages}", &root_part.0.join(", "))
             .replace("{versions}", &format!(" {}", yaml_versions(&root_part.1)))
-            .replace("{workspaces}", &workspaces);
+            .replace("{workspaces}", &workspaces)
+            .replace(
+                "{linters}",
+                &if linters.is_empty() {
+                    LINTERS_HINT.to_string()
+                } else {
+                    format!("{LINTERS_HINT}linters:\n{linters}")
+                },
+            );
         write_if_missing(root, CONFIG_FILE, &config, &mut log)?;
     }
     write_if_missing(
@@ -449,6 +584,27 @@ pub fn init(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn goi_y_linter_theo_tool_cua_du_an_va_yaml_doc_lai_duoc() {
+        let v: BTreeMap<String, String> = [
+            ("ccru", "0.1.7"),
+            ("rubocop", "0.35.1"),
+            ("eslint", "9.1.0"),
+            ("golangci-lint", "0"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let y = yaml_linters("web app", &v).unwrap();
+        let cfg: Config = serde_yaml::from_str(&format!("linters:\n{y}")).unwrap();
+        let names: Vec<&str> = cfg.linters.iter().map(|l| l.name.as_str()).collect();
+        // ccru đã gồm rubocop; eslint 9 không có formatter unix nên không tự thêm.
+        assert_eq!(names, vec!["ccru", "golangci-lint"]);
+        assert_eq!(cfg.linters[0].cwd.as_deref(), Some("web app"));
+        assert!(!cfg.linters[1].append_files);
+        assert!(yaml_linters("", &BTreeMap::new()).unwrap().is_empty());
+    }
 
     #[test]
     fn gop_hook_khong_trung_va_giu_cau_hinh_cu() {

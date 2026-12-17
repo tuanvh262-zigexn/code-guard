@@ -7,6 +7,7 @@ mod git;
 mod hook;
 mod init;
 mod lang;
+mod linter;
 mod mcp;
 mod promote;
 mod report;

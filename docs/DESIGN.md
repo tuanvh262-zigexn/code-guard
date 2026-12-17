@@ -16,6 +16,7 @@ src/
   hook.rs        hook Claude Code: PreToolUse / PostToolUse / Stop
   bash.rs        chặn lệnh shell nguy hiểm (phân tích token)
   mcp.rs         MCP server stdio: tool guard + tool đọc tiết kiệm token (outline, read_symbol, search)
+  linter.rs      chạy linter thật của dự án trên file đã đổi, chỉ giữ lỗi ở dòng mới (khớp CI)
   review.rs      checkpoint review: vùng rủi ro máy không kết luận được -> câu hỏi cho AI / người review
   promote.rs     lỗi review -> luật
   init.rs        cắm vào dự án: hỏi ngôn ngữ, tìm version, gộp hook / MCP
@@ -36,6 +37,17 @@ rules/review.yml      checkpoint review chung
   qua xác thực, TRUNCATE / DELETE / UPDATE không WHERE, ALTER TABLE, test gọi dịch vụ thật, comment "phòng khi",
   comment kể lịch sử sửa / cách làm tạm / code bị comment lại), kiểm tra của engine (bảng dưới) và checkpoint
   review (`rules/review.yml`).
+
+### Luật regex và linter thật
+
+Luật regex chạy trong vài mili giây nên chặn được ngay lúc AI ghi file (PreToolUse), nhưng chỉ thấy từng dòng. Linter
+của dự án (RuboCop với `.rubocop.yml`, ccru, ESLint...) mới là thứ CI dùng, với đúng version và cấu hình. `linters`
+chạy chúng khi AI dừng / pre-commit / `check`, truyền các file đã đổi, rồi giữ lỗi nằm trên dòng mới theo
+`git diff -U0` (file mới: mọi dòng), giống cách ccru lọc theo diff ở CI. Vì linter dạng này thường thoát mã khác 0
+khi file có lỗi cũ, "thoát lỗi" chỉ bị coi là linter hỏng khi không in được dòng `file:dòng:` nào.
+
+Module ngôn ngữ ghi version của tool (ccru, rubocop, eslint, ruff, golangci-lint, phpstan...) vào `versions`, nên luật
+regex của tool đó (`requires: {eslint: ">=0"}`) chỉ chạy, và ở mức error, khi dự án thật sự dùng tool đó.
 
 ### Luật và checkpoint review
 

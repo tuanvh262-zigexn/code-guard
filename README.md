@@ -18,6 +18,9 @@ Guardrail cho code do AI viết. Một binary Rust, cắm vào **Claude Code** (
   đưa câu hỏi review của vùng đó (ai gọi được, IDOR, giá trị framework có thể nil, khoá bảng, fallback có lý do không...)
   để AI tự kiểm lại code thật. Mỗi file chỉ hỏi một lần. `codeguard review --base origin/main` in cùng danh sách khi
   review PR.
+- **Chạy linter CI của dự án** (ccru, rubocop, eslint, ruff, golangci-lint, phpcs, phpstan...) trên file đã đổi, chỉ
+  giữ lỗi ở dòng mới, khi AI dừng và khi commit: code AI viết qua được CI kiểu "lint phần thay đổi" ngay từ máy.
+  `init` tự cấu hình theo tool tìm thấy trong Gemfile.lock / package.json / pyproject / composer.
 - **Module theo ngôn ngữ + luật theo version**: dự án Ruby 2.1 bị chặn `&.`, dự án Rails 6.1+ bị chặn `update_attributes`.
 
 ## Cài đặt
@@ -153,6 +156,21 @@ checkpoints:
       hit: ['app/services/payment/charge.rb :: gateway.charge(amount)']
       miss: ['app/models/user.rb']
 ```
+
+Linter CI (`init` tự thêm nếu thấy tool; đầu ra phải có dạng `file:dòng[:cột]: thông báo`):
+
+```yaml
+linters:
+  - name: ccru                              # lỗi mang id linter.ccru, luôn là error
+    run: [docker, compose, exec, -T, app, bundle, exec, ccru]   # mảng, không qua shell; file nối vào cuối
+    files: ['**/*.rb', '**/*.rake', '**/*.js', '**/*.erb']
+    cwd: backend                            # tuỳ chọn: chạy trong workspace con
+    stages: [session, commit, ci]           # mặc định; ci = `codeguard check` (không gồm `check --all`)
+    timeout_secs: 300
+    append_files: true                      # false: không truyền file (vd golangci-lint run ./...)
+```
+
+Linter không chạy được, quá giờ, hoặc thoát lỗi mà không in dòng `file:dòng:` nào thì là lỗi (không coi là sạch).
 
 Tắt hẳn câu hỏi ở hook Stop: `review_on_stop: false`; tắt một checkpoint: `severity: {review.cache: off}`.
 

@@ -190,3 +190,56 @@ fn review_theo_nhanh_nhu_diff_cua_pr() {
     let t = text(&codeguard(d.path(), &["review", "--base", "HEAD"]));
     assert!(t.contains("0 file đổi"), "{t}");
 }
+
+#[test]
+fn linter_that_chi_giu_loi_o_dong_moi_va_bao_loi_khi_hong() {
+    let d = repo();
+    write(
+        d.path(),
+        ".codeguard.yml",
+        "version: 1\nlanguages: [ruby]\nlinters:\n  - name: fake\n    run: [sh, lint.sh]\n    files: ['**/*.rb']\n",
+    );
+    // Linter giả: báo mọi dòng của mọi file được truyền vào, thoát 1 như ccru / rubocop.
+    write(
+        d.path(),
+        "lint.sh",
+        "for f in \"$@\"; do awk -v f=\"$f\" '{print f\":\"NR\":1: C: Fake/Cop: dong \"NR}' \"$f\"; done\nexit 1\n",
+    );
+    write(d.path(), "app/a.rb", "x = 1\ny = 2\n");
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-qm", "init"]);
+    write(d.path(), "app/a.rb", "x = 1\ny = 2\nz = 3\n");
+    write(d.path(), "app/b.rb", "w = 4\n");
+    let o = codeguard(d.path(), &["check"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("app/a.rb:3"), "{t}");
+    assert!(t.contains("app/b.rb:1"), "{t}");
+    assert!(!t.contains("app/a.rb:1"), "{t}");
+    assert!(!t.contains("app/a.rb:2"), "{t}");
+    assert!(t.contains("Fake/Cop"), "{t}");
+    // Pre-commit: chỉ dòng đã stage.
+    git(d.path(), &["add", "app/b.rb"]);
+    let t = text(&codeguard(d.path(), &["check", "--staged"]));
+    assert!(t.contains("app/b.rb:1") && !t.contains("app/a.rb:3"), "{t}");
+
+    // Linter hỏng (thoát lỗi, không in dòng file:dòng) là lỗi, không phải "sạch".
+    write(
+        d.path(),
+        ".codeguard.yml",
+        "version: 1\nlanguages: [ruby]\nlinters:\n  - name: hong\n    run: [sh, -c, 'echo bundler: command not found; exit 127']\n    files: ['**/*.rb']\n    append_files: false\n",
+    );
+    let o = codeguard(d.path(), &["check"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("command not found"), "{t}");
+
+    // Quá thời gian thì dừng và báo lỗi.
+    write(
+        d.path(),
+        ".codeguard.yml",
+        "version: 1\nlanguages: [ruby]\nlinters:\n  - name: cham\n    run: [sleep, '5']\n    files: ['**/*.rb']\n    append_files: false\n    timeout_secs: 1\n",
+    );
+    let t = text(&codeguard(d.path(), &["check"]));
+    assert!(t.contains("quá 1s"), "{t}");
+}

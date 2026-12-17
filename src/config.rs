@@ -1,5 +1,6 @@
 //! `.codeguard.yml` ở gốc repo. Không có file thì dùng mặc định; file sai là lỗi.
 
+use crate::rule::Stage;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -48,6 +49,41 @@ pub struct Config {
     /// Hook Stop hỏi AI các câu hỏi review khi diff chạm vùng rủi ro (mỗi checkpoint / file một lần).
     /// Tắt riêng một checkpoint: `severity: {review.cache: off}`.
     pub review_on_stop: bool,
+    /// Linter thật của dự án chạy trên file đã đổi (chỉ giữ lỗi ở dòng mới), để khớp CI.
+    pub linters: Vec<LinterConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinterConfig {
+    /// Tên ngắn; lỗi mang id `linter.<name>`.
+    pub name: String,
+    /// Lệnh dạng mảng (không qua shell). `{files}` = chỗ đặt danh sách file; không có thì nối vào cuối.
+    pub run: Vec<String>,
+    /// Glob file linter nhận (tính từ `cwd`).
+    pub files: Vec<String>,
+    /// Thư mục chạy lệnh, tương đối từ gốc repo (workspace con). Mặc định: gốc.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default = "linter_stages")]
+    pub stages: Vec<Stage>,
+    #[serde(default = "linter_timeout")]
+    pub timeout_secs: u64,
+    /// `false`: không truyền danh sách file (linter tự tìm phần thay đổi).
+    #[serde(default = "yes")]
+    pub append_files: bool,
+}
+
+fn linter_stages() -> Vec<Stage> {
+    vec![Stage::Session, Stage::Commit, Stage::Ci]
+}
+
+fn linter_timeout() -> u64 {
+    300
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,6 +186,7 @@ impl Default for Config {
             max_commit_bytes: 5_000_000,
             bash_guard: BashGuard::default(),
             review_on_stop: true,
+            linters: Vec::new(),
         }
     }
 }
