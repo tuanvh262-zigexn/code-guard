@@ -15,10 +15,10 @@ jobs:
     # macOS có đường dẫn tạm / symlink khác Linux (/tmp → /private/tmp): test cả hai.
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-14]
+        os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       # Cài đúng toolchain trong rust-toolchain.toml (cùng bản với Docker): lint không đổi theo bản stable mới.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
