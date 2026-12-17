@@ -15,7 +15,8 @@ rules:
     category: debug
     languages: [javascript, typescript, vue]
     files: source
-    exclude: ['scripts/**', 'bin/**', '**/*.config.*']
+    # `**/`: workspace con (app/frontend/scripts/...) cũng là script CLI.
+    exclude: ['**/scripts/**', '**/bin/**', '**/*.config.*']
     pattern: '\bconsole\.(log|debug|trace|dir)\s*\('
     message: Còn console.log.
     fix: Dùng logger của dự án hoặc xoá.
@@ -82,12 +83,15 @@ rules:
     severity: warning
     category: security
     languages: [javascript, typescript, vue]
+    files: source
     pattern: '\.innerHTML\s*=|dangerouslySetInnerHTML|\bv-html='
+    # Gán chuỗi cố định (xoá nội dung `= ''`, HTML tĩnh không nội suy) không đưa dữ liệu vào.
+    not_pattern: '\.innerHTML\s*=\s*(''[^''$]*''|"[^"$]*")\s*;?\s*(\}\)?\s*)?$'
     message: Gán HTML thô, nguy cơ XSS.
     fix: Dùng textContent hoặc sanitize trước.
     examples:
-      bad: ['el.innerHTML = html', '<div v-html="body"></div>']
-      good: ['el.textContent = text']
+      bad: ['el.innerHTML = html', '<div v-html="body"></div>', 'el.innerHTML = `<b>${name}</b>`']
+      good: ['el.textContent = text', "if (el) el.innerHTML = ''", 'box.innerHTML = "<p>Loading</p>";']
 
   # --- Rút từ eslint:recommended (chạy khi dự án có eslint). Lỗi chắc chắn là bug thì error; luật
   # kiểu cách dự án có thể tắt thì warning, chặn đúng như CI là việc của `linters` chạy eslint thật.

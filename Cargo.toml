@@ -30,12 +30,13 @@ tree-sitter-rust = { version = "0.24", optional = true }
 
 [features]
 # Mỗi module ngôn ngữ là một feature; mặc định build đủ để một binary dùng cho mọi dự án.
-default = ["ruby", "javascript", "python", "go", "php", "rust"]
+default = ["ruby", "javascript", "python", "go", "php", "csharp", "rust"]
 ruby = ["dep:tree-sitter-ruby"]
 javascript = ["dep:tree-sitter-javascript", "dep:tree-sitter-typescript"]
 python = ["dep:tree-sitter-python"]
 go = ["dep:tree-sitter-go"]
 php = ["dep:tree-sitter-php"]
+csharp = []
 rust = ["dep:tree-sitter-rust"]
 
 [dev-dependencies]

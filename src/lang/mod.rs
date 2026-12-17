@@ -61,6 +61,8 @@ register!(
     python = "python",
     go = "go",
     php = "php",
+    csharp = "csharp",
+    rust = "rust",
 );
 
 /// Đọc file trong `dir`; không có file thì `Ok(None)`, lỗi đọc khác là lỗi.
@@ -70,7 +72,9 @@ register!(
         feature = "javascript",
         feature = "python",
         feature = "go",
-        feature = "php"
+        feature = "php",
+        feature = "csharp",
+        feature = "rust"
     )),
     allow(dead_code)
 )] // chỉ module ngôn ngữ dùng
@@ -89,7 +93,9 @@ pub fn read(dir: &Path, rel: &str) -> Result<Option<String>> {
         feature = "javascript",
         feature = "python",
         feature = "go",
-        feature = "php"
+        feature = "php",
+        feature = "csharp",
+        feature = "rust"
     )),
     allow(dead_code)
 )] // chỉ module ngôn ngữ dùng
@@ -105,7 +111,9 @@ pub fn capture(dir: &Path, rel: &str, re: &str) -> Result<Option<String>> {
         feature = "javascript",
         feature = "python",
         feature = "go",
-        feature = "php"
+        feature = "php",
+        feature = "csharp",
+        feature = "rust"
     )),
     allow(dead_code)
 )] // chỉ module ngôn ngữ dùng
@@ -125,7 +133,9 @@ pub fn clean_version(raw: &str) -> Option<String> {
         feature = "javascript",
         feature = "python",
         feature = "go",
-        feature = "php"
+        feature = "php",
+        feature = "csharp",
+        feature = "rust"
     )),
     allow(dead_code)
 )] // chỉ module ngôn ngữ dùng
@@ -145,7 +155,9 @@ pub fn read_json(dir: &Path, rel: &str) -> Result<Option<serde_json::Value>> {
         feature = "javascript",
         feature = "python",
         feature = "go",
-        feature = "php"
+        feature = "php",
+        feature = "csharp",
+        feature = "rust"
     )),
     allow(dead_code)
 )] // chỉ module ngôn ngữ dùng
@@ -161,6 +173,7 @@ pub const REVIEW_CHECKPOINTS: &str = include_str!("../../rules/review.yml");
 
 /// Ngôn ngữ chưa có module riêng: core vẫn nhận diện để chạy luật chung (bí mật, conflict...).
 static GENERIC: &[Language] = &[
+    #[cfg(not(feature = "rust"))]
     Language {
         id: "rust",
         extensions: &["rs"],
@@ -169,6 +182,7 @@ static GENERIC: &[Language] = &[
         test_globs: &["tests/**/*.rs", "**/tests/**/*.rs"],
         symbols: r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|const\s+|unsafe\s+)*(?:fn|struct|enum|trait|impl|mod|type)\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)",
     },
+    #[cfg(not(feature = "csharp"))]
     Language {
         id: "csharp",
         extensions: &["cs"],
@@ -280,6 +294,9 @@ const SKIP_EXTENSIONS: &[&str] = &[
     "db", "dump", "keystore", "jks", "p12", "pfx", "der", "pdb", "nupkg", "snk",
 ];
 
+/// (id ngôn ngữ, dòng mở phần test trong file nguồn), xem `Language::test_region_start`.
+const TEST_REGION_MARKERS: &[(&str, &str)] = &[("rust", "#[cfg(test)]")];
+
 pub fn module(id: &str) -> Option<&'static Module> {
     modules().iter().copied().find(|m| m.id == id)
 }
@@ -318,6 +335,10 @@ const MODULE_LANGUAGE_IDS: &[&str] = &[
     "python",
     "go",
     "php",
+    "csharp",
+    "razor",
+    "msbuild",
+    "rust",
 ];
 
 /// Id ngôn ngữ hợp lệ trong `languages:` của luật.
@@ -384,6 +405,14 @@ impl Language {
         sets.get(self.id).is_some_and(|s| s.is_match(rel_path))
     }
 
+    /// Dòng bắt đầu phần test nằm ngay trong file nguồn, nếu ngôn ngữ có quy ước đó: Rust đặt
+    /// `#[cfg(test)]` (không thụt lề) trước `mod tests` ở cuối file. Từ dòng này trở đi được coi là
+    /// code test.
+    pub fn test_region_start(&self, lines: &[&str]) -> Option<usize> {
+        let marker = TEST_REGION_MARKERS.iter().find(|(id, _)| *id == self.id)?.1;
+        lines.iter().position(|l| l.trim_end() == marker)
+    }
+
     pub fn is_comment_line(&self, line: &str) -> bool {
         let t = line.trim_start();
         self.line_comments.iter().any(|p| t.starts_with(p))
@@ -427,12 +456,27 @@ mod tests {
             feature = "javascript",
             feature = "python",
             feature = "go",
-            feature = "php"
+            feature = "php",
+            feature = "csharp",
+            feature = "rust"
         ))]
         for id in MODULE_LANGUAGE_IDS {
             assert!(by_id(id).is_some(), "`{id}` không thuộc module nào");
         }
         assert!(!is_known_language("cobol"));
+    }
+
+    #[test]
+    fn phan_test_trong_file_nguon_rust() {
+        let rs = by_id("rust").unwrap();
+        let lines = [
+            "fn f() {}",
+            "    #[cfg(test)]",
+            "#[cfg(test)]",
+            "mod tests {",
+        ];
+        assert_eq!(rs.test_region_start(&lines), Some(2));
+        assert_eq!(rs.test_region_start(&lines[..2]), None);
     }
 
     #[test]
@@ -548,7 +592,9 @@ mod tests {
         feature = "javascript",
         feature = "python",
         feature = "go",
-        feature = "php"
+        feature = "php",
+        feature = "csharp",
+        feature = "rust"
     ))]
     #[test]
     fn feature_khop_module() {
@@ -560,9 +606,6 @@ mod tests {
             .filter(|(i, _)| i % 2 == 1)
             .map(|(_, s)| s)
             .collect();
-        // Feature chỉ bật grammar AST (`src/ast/`), chưa có module ngôn ngữ (luật, version).
-        const AST_ONLY_FEATURES: &[&str] = &["rust"];
-        features.retain(|f| !AST_ONLY_FEATURES.contains(f) || ids().contains(f));
         features.sort();
         let mut have = ids();
         have.sort();

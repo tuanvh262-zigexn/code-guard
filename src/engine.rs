@@ -740,11 +740,31 @@ impl Engine {
             .filter(|r| r.applies_to(rel, language, is_test, stage))
             .collect();
         let lines: Vec<&str> = text.lines().collect();
+        // Phần test nằm trong file nguồn (Rust `#[cfg(test)] mod tests` cuối file): từ dòng đó trở đi
+        // áp luật như file test.
+        let test_from = if is_test {
+            None
+        } else {
+            language.test_region_start(&lines)
+        };
+        let active_test: Vec<&Rule> = match test_from {
+            Some(_) => rules
+                .iter()
+                .copied()
+                .filter(|r| r.applies_to(rel, language, true, stage))
+                .collect(),
+            None => Vec::new(),
+        };
         let mut out = Vec::new();
         for (i, line) in lines.iter().enumerate() {
             let is_comment = language.is_comment_line(line);
-            for r in &active {
-                if !r.matches_line(line, is_comment) {
+            let active = if test_from.is_some_and(|t| i >= t) {
+                &active_test
+            } else {
+                &active
+            };
+            for r in active {
+                if !r.matches_line(line, is_comment) || r.excused_by(&lines[..i]) {
                     continue;
                 }
                 let prev = if i > 0 { lines[i - 1] } else { "" };
@@ -1147,6 +1167,19 @@ mod tests {
         let ids: Vec<_> = f.iter().map(|f| f.rule_id.as_str()).collect();
         assert_eq!(ids, vec!["ruby.rescue-nil"]);
         assert_eq!(f[0].line, 1);
+    }
+
+    #[cfg(feature = "rust")]
+    #[test]
+    fn phan_cfg_test_cua_rust_tinh_la_test_va_safety_o_dong_tren() {
+        let (_d, e) = engine();
+        let text = "fn f() -> u8 {\n    let v = g().unwrap();\n    // SAFETY: p trỏ tới u8 còn sống.\n    unsafe { *p }\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { g().unwrap(); }\n}\n";
+        let f = e.scan_text("src/a.rs", text, Stage::Ci);
+        let got: Vec<(&str, usize)> = f.iter().map(|f| (f.rule_id.as_str(), f.line)).collect();
+        // `.unwrap()` trong phần `#[cfg(test)]` không bị bắt (luật chỉ áp cho code nguồn).
+        assert_eq!(got, vec![("rust.unwrap", 2)]);
+        let f = e.scan_text("src/a.rs", "fn f() {\n    unsafe { *p }\n}\n", Stage::Ci);
+        assert_eq!(f[0].rule_id, "rust.unsafe-without-safety");
     }
 
     #[test]

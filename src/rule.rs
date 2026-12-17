@@ -76,6 +76,11 @@ pub struct RuleDef {
     pub pattern: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_pattern: Option<String>,
+    /// Regex xét trên tối đa `CONTEXT_LINES` dòng ngay phía trên; khớp thì dòng vi phạm được bỏ qua
+    /// (ví dụ comment `// SAFETY:` đặt trên khối `unsafe`). Ví dụ của luật viết nhiều dòng (`\n`):
+    /// dòng cuối là dòng xét, các dòng trước là ngữ cảnh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before: Option<String>,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix: Option<String>,
@@ -112,6 +117,7 @@ pub struct Rule {
     pub origin: String,
     re: Regex,
     not_re: Option<Regex>,
+    not_before: Option<Regex>,
     paths: Option<GlobSet>,
     exclude: Option<GlobSet>,
 }
@@ -146,6 +152,12 @@ impl Rule {
             .map(Regex::new)
             .transpose()
             .with_context(ctx)?;
+        let not_before = def
+            .not_before
+            .as_deref()
+            .map(Regex::new)
+            .transpose()
+            .with_context(ctx)?;
         for (component, c) in &def.requires {
             crate::version::satisfies("0", c)
                 .with_context(|| format!("{}: điều kiện `{component}: {c}`", ctx()))?;
@@ -157,6 +169,7 @@ impl Rule {
             origin: origin.into(),
             re,
             not_re,
+            not_before,
             paths,
             exclude,
         })
@@ -189,6 +202,19 @@ impl Rule {
             && !self.not_re.as_ref().is_some_and(|r| r.is_match(line))
     }
 
+    /// Dòng khớp được miễn nhờ các dòng ngay phía trên (`not_before`); `above` là các dòng trước dòng
+    /// đang xét theo thứ tự trong file, chỉ xét tối đa `CONTEXT_LINES` dòng cuối.
+    pub fn excused_by(&self, above: &[&str]) -> bool {
+        let Some(re) = &self.not_before else {
+            return false;
+        };
+        above
+            .iter()
+            .rev()
+            .take(CONTEXT_LINES)
+            .any(|l| re.is_match(l))
+    }
+
     /// `None` nếu dự án thoả `requires`; ngược lại là lý do luật không chạy.
     pub fn version_gap(&self, versions: &BTreeMap<String, String>) -> Result<Option<String>> {
         for (component, c) in &self.def.requires {
@@ -204,22 +230,31 @@ impl Rule {
         Ok(None)
     }
 
-    /// Kiểm tra ví dụ `bad` phải khớp, `good` không được khớp.
+    /// Kiểm tra ví dụ `bad` phải khớp, `good` không được khớp. Ví dụ nhiều dòng: dòng cuối là dòng
+    /// xét, các dòng trước là ngữ cảnh cho `not_before`.
     pub fn verify_examples(&self) -> Result<()> {
         let as_comment = self.def.scope == Scope::Comment;
+        let hit = |example: &str| {
+            let lines: Vec<&str> = example.lines().collect();
+            let (last, above) = lines.split_last().unwrap_or((&"", &[]));
+            self.matches_line(last, as_comment) && !self.excused_by(above)
+        };
         for bad in &self.def.examples.bad {
-            if !self.matches_line(bad, as_comment) {
+            if !hit(bad) {
                 bail!("luật `{}`: ví dụ bad không bị bắt: {bad}", self.def.id);
             }
         }
         for good in &self.def.examples.good {
-            if self.matches_line(good, as_comment) {
+            if hit(good) {
                 bail!("luật `{}`: ví dụ good bị bắt nhầm: {good}", self.def.id);
             }
         }
         Ok(())
     }
 }
+
+/// Số dòng phía trên mà `not_before` xét (comment nhiều dòng / attribute giữa comment và dòng vi phạm).
+pub const CONTEXT_LINES: usize = 3;
 
 pub fn parse_file(text: &str, origin: &str) -> Result<Vec<Rule>> {
     let file: RuleFile =
@@ -286,6 +321,18 @@ mod tests {
             .err()
             .unwrap();
         assert!(format!("{err:#}").contains("luật `x`"));
+    }
+
+    #[test]
+    fn not_before_xet_cac_dong_phia_tren() {
+        let r = &parse_file(
+            "rules:\n  - id: x\n    pattern: 'unsafe \\{'\n    not_before: 'SAFETY:'\n    message: m\n    examples:\n      bad: [\"let a = 1;\\nunsafe {\"]\n      good: [\"// SAFETY: con trỏ hợp lệ\\n#[inline]\\nunsafe {\"]\n",
+            "t",
+        )
+        .unwrap()[0];
+        r.verify_examples().unwrap();
+        assert!(r.excused_by(&["// SAFETY: a", "x", "y"]));
+        assert!(!r.excused_by(&["// SAFETY: a", "x", "y", "z"]));
     }
 
     #[test]
