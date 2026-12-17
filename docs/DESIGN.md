@@ -24,7 +24,7 @@ src/
   lang/
     mod.rs       bảng ngôn ngữ chung, danh sách module (`register!`), hàm đọc version dùng chung
     ruby/        mod.rs (ngôn ngữ, tìm version) + rules.yml
-    javascript/  python/  go/  php/
+    javascript/  python/  go/  php/  csharp/  rust/
 rules/universal.yml   luật chung mọi ngôn ngữ
 rules/review.yml      checkpoint review chung
 ```
@@ -68,7 +68,19 @@ warning, vì regex không biết dự án đã tắt nó hay chưa. Linter thậ
 
 `init` gợi ý linter theo tool tìm thấy; lệnh không có trên máy (dự án chạy trong Docker) hay cần thêm gói (ESLint 9
 bỏ formatter `unix`) thì ghi dạng comment kèm cách bật, vì bật một linter không chạy được sẽ chặn mọi lần kiểm tra.
-Ngôn ngữ chưa có module (Rust, Java...) vẫn dùng được luật chung, checkpoint review và `linters` tự khai báo.
+Ngôn ngữ chưa có module (Java, Kotlin...) vẫn dùng được luật chung, checkpoint review và `linters` tự khai báo.
+
+Đầu ra linter đọc được hai dạng: `file:dòng[:cột]: ...` (emacs / unix / concise, cả `cargo clippy
+--message-format=short`) và dạng MSBuild `file(dòng,cột): warning|error MÃ: ... [project]` của `dotnet build`
+(bắt buộc có `warning` / `error` + mã để không nhận nhầm dòng log có ngoặc). `dotnet build` / `cargo clippy` nhận
+project chứ không nhận file nên chạy cả workspace (`append_files: false`), aiguard lọc lại dòng mới.
+
+Luật regex xét từng dòng; hai chỗ nới cho ngôn ngữ cần ngữ cảnh:
+
+- `not_before`: regex xét trên tối đa 3 dòng ngay phía trên, khớp thì bỏ qua (`// SAFETY:` đặt trên khối `unsafe`).
+  Ví dụ của luật viết nhiều dòng thì dòng cuối là dòng xét.
+- Phần test trong file nguồn: Rust đặt `#[cfg(test)]` (không thụt lề) trước `mod tests` ở cuối file; từ dòng đó
+  engine áp luật như file test (`files: source` không chạy, `files: test` chạy).
 
 ### Luật và checkpoint review
 
@@ -111,6 +123,13 @@ Test tự kiểm: feature khớp module, id ngôn ngữ không trùng, regex out
 id luật đúng tiền tố, regex không dùng `\w{n}` (bảng Unicode làm chậm mỗi lần chạy hook).
 
 ### Version
+
+C# / .NET (`csharp`): TargetFramework(s) thấp nhất của các project (`*.csproj` ở thư mục, hoặc project mà `*.sln` /
+`*.slnx` liệt kê), property lấy cả từ `Directory.Build.props` gần nhất (`$(Tfm)` được thay). `csharp` = LangVersion,
+không ghi thì version mặc định theo TargetFramework (bảng của Microsoft); `latest` / `preview` theo SDK trong
+`global.json`, không có thì không ghi (không đoán). XML hỏng, sln trỏ tới project không có, TargetFramework /
+LangVersion lạ là lỗi. Rust (`rust`): `rust` = `rust-version` (MSRV, kể cả kế thừa `[workspace.package]`), không có
+thì `rust-toolchain.toml`; `edition` mặc định 2015 như cargo. Cargo.toml sai cú pháp (mức dòng) là lỗi.
 
 `init` đọc version từ file của dự án và ghi vào `versions:`. Luật có `requires:` chỉ chạy khi version khớp;
 thiếu version thì luật không chạy và `aiguard rules` / `init` báo rõ cần điền gì. Luật theo version nằm sẵn
@@ -158,9 +177,18 @@ Luật cho version mà binary chưa có: thêm vào `.aiguard/rules/` của dự
 76 vi phạm. Soát tay các lỗi mức error: đều đúng (eval dữ liệu, `rescue Exception`, nội suy SQL, key nằm trong
 `config/settings*.yml`); 39 chỗ `rubocop:disable` là nợ cũ, được baseline khoá.
 
+17/12/2026, module `csharp` + `javascript`, repo .NET 10 (C# 14, 414 file `.cs`) + Vue 3 (1.073 file), `aiguard
+audit`: mức error của C# còn 8 (4 SQL nội suy biến cục bộ, 3 connection string có mật khẩu trong appsettings /
+Program.cs, 1 `Assert.True(true)`); trước khi sửa bắt nhầm là 30 (Dapper nội suy hằng / hàm dựng đoạn SQL PascalCase,
+`catch (JsonException) { return null; }`, connection string trong test). Luật chung trên frontend: bỏ 61 lỗi bắt nhầm
+class Tailwind `truncate` là TRUNCATE. Module `rust` trên chính repo này (edition 2024, Rust 1.89): 0 error ngoài một
+chuỗi trong test; `.unwrap()` từ 326 xuống 37 cảnh báo nhờ coi phần `#[cfg(test)]` là test.
+
 ## Giới hạn hiện tại
 
 - Luật regex so từng dòng; không hiểu comment nhiều dòng (`/* */`, `=begin`) và chuỗi nhiều dòng.
+  C#: SQL viết trong raw string `"""` nhiều dòng, builder `Command` / query Rust xuống dòng theo rustfmt chỉ bắt
+  được phần nằm cùng dòng; `async fn` trong trait (Rust 1.75) không nhận ra được theo dòng nên chưa có luật.
 - Chặn lệnh shell là phân tích tĩnh, không phải sandbox. Đã xử lý:
   - `cd` / `pushd` / `env -C`, biến gán trong cùng lệnh và `HOME` / `TMPDIR`, `$(pwd)`, `$(mktemp)`,
     `$(git rev-parse --show-toplevel)`.

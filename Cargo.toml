@@ -20,12 +20,14 @@ sha2 = "0.10"
 
 [features]
 # Mỗi module ngôn ngữ là một feature; mặc định build đủ để một binary dùng cho mọi dự án.
-default = ["ruby", "javascript", "python", "go", "php"]
+default = ["ruby", "javascript", "python", "go", "php", "csharp", "rust"]
 ruby = []
 javascript = []
 python = []
 go = []
 php = []
+csharp = []
+rust = []
 
 [dev-dependencies]
 tempfile = "3"

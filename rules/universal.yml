@@ -109,12 +109,14 @@ rules:
     category: security
     files: source
     pattern: '(?i)(api[_-]?key|secret|token|passw(or)?d|private[_-]?key|access[_-]?key)["'']?\s*(:|=>|=)\s*["''][^"''\s]{16,}["'']'
-    not_pattern: '(?i)(example|dummy|placeholder|changeme|change_me|your[_-]|xxx|sample|fake|<|\$\{|\{\{)'
+    # Bỏ qua: giá trị mẫu, đường dẫn route (`'/forgot-password'`), mã dạng `a.b.c` (mã quyền, khoá i18n),
+    # binding của Vue (`@forgot-password="..."`, `:can-reset-password="..."`).
+    not_pattern: '(?i)(example|dummy|placeholder|changeme|change_me|your[_-]|xxx|sample|fake|<|\$\{|\{\{)|["''](/[^"'']*|[a-z_]+(\.[a-z_]+)+)["'']|(^|\s)[@:][a-z-]+="'
     message: Có vẻ là bí mật được gán cứng (khoá/mật khẩu/token).
     fix: Đọc từ biến môi trường / Secret Manager.
     examples:
       bad: ['api_key = "Zx81kPq0LmN3vB7wQ2rT"', 'password: "s3cr3tP4ssw0rd!x9Q"']
-      good: ['api_key = ENV.fetch("API_KEY")', 'password: "your-password-here-xx"']
+      good: ['api_key = ENV.fetch("API_KEY")', 'password: "your-password-here-xx"', "  forgotPassword: '/forgot-password-request',", 'public const string AdminUsersResetPassword = "admin.users.reset_password";', '  @forgot-password="router.push(routes.forgotPassword)"']
 
   # --- Hợp nhất git ------------------------------------------------------------
   - id: universal.vcs.conflict-marker
@@ -265,12 +267,12 @@ rules:
     category: security
     files: source
     pattern: '(?i)(token|secret|signature|hmac|api_?key)[''"\]\)]*\s*(===?|!==?)\s*[\w@$]'
-    not_pattern: '(?i)(===?|!==?)\s*(nil|null|none|undefined|true|false)\b'
+    not_pattern: '(?i)(===?|!==?)\s*(nil|null|none|undefined|true|false|default|(guid|string)\.empty)\b'
     message: So sánh token / chữ ký bằng `==` (lộ thông tin qua thời gian so sánh).
     fix: Dùng so sánh thời gian hằng (secure_compare, crypto.timingSafeEqual, hmac.compare_digest, subtle.ConstantTimeCompare).
     examples:
       bad: ['return head(:forbidden) unless params[:token] == user.reset_token', 'if (req.headers.signature === expected) {', 'if api_key != settings.API_KEY:']
-      good: ['ActiveSupport::SecurityUtils.secure_compare(params[:token], user.reset_token)', 'return if token == nil', 'if token_count == 3']
+      good: ['ActiveSupport::SecurityUtils.secure_compare(params[:token], user.reset_token)', 'return if token == nil', 'if token_count == 3', 'if (token == Guid.Empty)']
 
   - id: universal.security.cors-wildcard
     severity: warning
@@ -321,15 +323,16 @@ rules:
     category: db
     files: source
     exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**', '**/fixtures/**', '**/db/seeds.rb', '**/db/seeds/**', '**/*seeds.rb']
-    # `TRUNCATE TABLE x`, hoặc `TRUNCATE x` ở đầu chuỗi SQL; không bắt `title.truncate 30`.
-    pattern: '(?i)\bTRUNCATE\s+TABLE\b|[''"`]\s*TRUNCATE\s+[`"\w.]+'
-    # Chỉ chạy ở môi trường dev / test.
-    not_pattern: 'Rails\.env\.(development|test)\?|Rails\.env\.in\?\(%w\[\s*(development|test)(\s+(development|test))*\s*\]\)'
+    # `TRUNCATE TABLE x`, hoặc cả chuỗi `TRUNCATE x` (tên bảng rồi hết chuỗi / `;` / tuỳ chọn của lệnh);
+    # không bắt `title.truncate 30` hay class Tailwind `truncate` (`"truncate text-sm"`, `class="truncate"`).
+    pattern: '(?i)\bTRUNCATE\s+TABLE\b|[''"`]\s*TRUNCATE\s+(ONLY\s+)?[`"\w.]+\s*([''"`;,)]|$|\s+(RESTART|CONTINUE|CASCADE|RESTRICT)\b)'
+    # Chỉ chạy ở môi trường dev / test; hoặc là class CSS.
+    not_pattern: 'Rails\.env\.(development|test)\?|Rails\.env\.in\?\(%w\[\s*(development|test)(\s+(development|test))*\s*\]\)|\bclass(Name)?\s*[=:]|:class\b|\b(cn|clsx|classnames|twMerge|cva)\s*\('
     message: TRUNCATE xoá cả bảng và khoá bảng; web đang đọc bảng đó sẽ chậm / lỗi.
     fix: Ghi vào bảng mới rồi đổi tên (swap), hoặc xoá theo lô có giới hạn.
     examples:
       bad: ['execute("TRUNCATE TABLE bukken_counts")', 'conn.exec("truncate users")', 'execute "TRUNCATE TABLE x" if Rails.env.in?(%w[production staging])']
-      good: ['rename_table :bukken_counts_new, :bukken_counts', 'title.truncate(30)', 'truncate title, length: 30', '= title.truncate 30', 'connection.execute "TRUNCATE TABLE #{table_name};" if Rails.env.in?(%w[development test])']
+      good: ['rename_table :bukken_counts_new, :bukken_counts', 'title.truncate(30)', 'truncate title, length: 30', '= title.truncate 30', 'connection.execute "TRUNCATE TABLE #{table_name};" if Rails.env.in?(%w[development test])', '<h3 class="truncate text-[15px] font-semibold">', '<span class="truncate block">', "  'truncate px-2',"]
 
   - id: universal.db.delete-without-where
     category: db

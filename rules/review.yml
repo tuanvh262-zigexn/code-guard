@@ -18,6 +18,9 @@ checkpoints:
       - '**/middleware/**'
       - '**/middlewares/**'
       - '**/middleware.*'
+      - '**/Middleware/**'
+      - '**/*Middleware.cs'
+      - '**/Filters/**'
       - '**/layouts/**'
       - '**/application_helper.*'
       - '**/_app.*'
@@ -33,7 +36,7 @@ checkpoints:
       - 'Gọi method trên giá trị có thể nil ở đường dùng chung = lỗi 500 hàng loạt ngay sau release. Repo đã phòng đúng giá trị này ở chỗ khác chưa (grep `try(`, `&.`, `.presence`)? Code mới phải theo cùng cách. Test có stub giá trị đó bằng double luôn có giá trị không?'
       - 'Chi phí thêm nhân với lưu lượng toàn site: có query DB / gọi ra ngoài / cache mới trên đường này không?'
     examples:
-      hit: ['app/controllers/application_controller.rb', 'app/views/layouts/application.html.erb', 'src/middleware.ts']
+      hit: ['app/controllers/application_controller.rb', 'app/views/layouts/application.html.erb', 'src/middleware.ts', 'src/Api/Middleware/ErrorHandlingMiddleware.cs']
       miss: ['app/controllers/users_controller.rb', 'spec/controllers/application_controller_spec.rb']
 
   - id: review.entry-point
@@ -47,6 +50,9 @@ checkpoints:
       - '**/*_controller.*'
       - '**/*Controller.*'
       - '**/controllers/**'
+      - '**/Controllers/**'
+      - '**/Endpoints/**'
+      - '**/Hubs/**'
       - '**/views.py'
       - '**/handlers/**'
       - '**/mutations/**'
@@ -65,8 +71,26 @@ checkpoints:
       - 'Đầu vào tới chỗ nguy hiểm: SQL nội suy, query search engine chưa escape, html_safe / raw / innerHTML, redirect mở, mass assignment, upload (loại / cỡ), SSRF. Response / log có lộ PII, hay cho dò "có / không tồn tại" qua mã lỗi khác nhau?'
       - 'Màn admin / quản lý: kiểm quyền ở MỌI action, không chỉ ẩn menu.'
     examples:
-      hit: ['config/routes.rb', 'app/controllers/api/applies_controller.rb', 'app/graphql/mutations/create_apply.rb', 'src/pages/api/login.ts']
-      miss: ['app/models/user.rb', 'spec/requests/api/applies_spec.rb', 'app/assets/javascripts/api/v2/apply.js']
+      hit: ['config/routes.rb', 'app/controllers/api/applies_controller.rb', 'app/graphql/mutations/create_apply.rb', 'src/pages/api/login.ts', 'src/Api/Controllers/V1/LotsController.cs', 'src/Api/Endpoints/OrderEndpoints.cs']
+      miss: ['app/models/user.rb', 'spec/requests/api/applies_spec.rb', 'app/assets/javascripts/api/v2/apply.js', 'tests/Api.Tests/Controllers/LotsControllerTests.cs']
+
+  # Câu hỏi riêng ASP.NET Core mà câu chung không nói tới: [Authorize] không tự áp cho minimal API, over-posting
+  # qua model binding, antiforgery với cookie auth. Bắt theo khai báo route trong mọi file .cs (Program.cs,
+  # extension Map*), không chỉ thư mục Controllers.
+  - id: review.dotnet-endpoint
+    lens: security
+    title: Endpoint ASP.NET Core mới (Map*, [Http*], [AllowAnonymous])
+    paths: ['**/*.cs']
+    files: source
+    pattern: '\.Map(Get|Post|Put|Delete|Patch|Methods|Group|Hub|Fallback)\s*(<[^>]*>)?\s*\(|\[\s*(Http(Get|Post|Put|Delete|Patch)|Route|AllowAnonymous|IgnoreAntiforgeryToken)\b'
+    questions:
+      - '`[Authorize]` / `RequireAuthorization()` áp ở đâu: controller, nhóm `MapGroup`, hay `FallbackPolicy`? Endpoint minimal API không thừa hưởng `[Authorize]` của controller; `[AllowAnonymous]` mới có mở rộng hơn ý định (đặt ở class thì mở mọi action)?'
+      - 'Id lấy từ route / query / body có đối chiếu với người gọi (`User` claims, policy theo tài nguyên `IAuthorizationService.AuthorizeAsync(User, resource, ...)`) không, hay chỉ kiểm đã đăng nhập?'
+      - 'Model binding: có nhận thẳng entity EF làm `[FromBody]` (client gửi thêm Id, Role, trạng thái duyệt...) không? Dùng DTO riêng và validate (FluentValidation / DataAnnotations).'
+      - 'Đăng nhập bằng cookie: POST / PUT / DELETE có antiforgery không (`[IgnoreAntiforgeryToken]` mới phải có lý do)? Response có lộ trường nhạy cảm của entity (PasswordHash, token) hay `ex.Message` / stack trace không?'
+    examples:
+      hit: ['src/Api/Program.cs :: app.MapPost("/lots/{id}/approve", Approve);', 'src/Api/Controllers/LotsController.cs :: [AllowAnonymous]', 'src/Api/Endpoints/Lots.cs :: [HttpDelete("{id}")]']
+      miss: ['src/Api/Program.cs :: builder.Services.AddScoped<ILotService, LotService>();', 'tests/Api.Tests/LotsTests.cs :: app.MapPost("/x", () => 1);']
 
   - id: review.migration
     lens: db
@@ -74,6 +98,7 @@ checkpoints:
     paths:
       - '**/db/migrate/**'
       - '**/migrations/**'
+      - '**/Migrations/**'
       - '**/migration/**'
       - '**/alembic/versions/**'
       - '**/*.sql'
@@ -86,9 +111,32 @@ checkpoints:
       - 'Cột / index mới đã đối chiếu query thật chưa; where / order mới trên dữ liệu lớn có index không?'
       - 'Schema dump (schema.rb / structure.sql / type GraphQL) khớp migration; rollback được; thứ tự deploy an toàn khi nhiều service dùng chung DB (migration trước, hay code chịu được cả schema cũ lẫn mới)?'
       - 'Ghi vào primary, không vào replica; đọc ngay sau khi ghi mà đọc từ replica sẽ thấy dữ liệu cũ.'
+      - 'Migration sinh bằng tool (EF Core, Prisma, Django): Up / Down đúng cặp, file snapshot (EF `ModelSnapshot`) khớp, không sửa migration đã chạy ở môi trường khác? Migration tự chạy lúc khởi động (`Database.Migrate()`) khi nhiều instance cùng lên có an toàn không?'
     examples:
-      hit: ['db/migrate/20261217000000_add_memo_to_applies.rb', 'db/schema.rb', 'sql/cleanup.sql']
+      hit: ['db/migrate/20261217000000_add_memo_to_applies.rb', 'db/schema.rb', 'sql/cleanup.sql', 'src/Infrastructure/Migrations/20261217000000_AddLotMemo.cs']
       miss: ['app/models/apply.rb']
+
+  # Cấu hình khởi động .NET: vòng đời DI, thứ tự middleware, appsettings theo môi trường. Câu chung về hạ tầng
+  # không hỏi tới các lỗi chỉ lộ khi chạy thật (captive dependency, middleware sai thứ tự).
+  - id: review.dotnet-startup
+    lens: correctness
+    title: Khởi động / DI / cấu hình .NET (Program.cs, Startup.cs, appsettings*.json)
+    paths:
+      - '**/Program.cs'
+      - '**/Startup.cs'
+      - '**/appsettings*.json'
+      - '**/*ServiceCollectionExtensions*.cs'
+      - '**/DependencyInjection*.cs'
+    files: source
+    exclude: ['**/*Tests/**', '**/*.Tests/**', '**/tests/**', '**/test/**']
+    questions:
+      - 'Vòng đời DI: Singleton có giữ service Scoped (DbContext, service dùng DbContext) không (captive dependency: dùng chung DbContext giữa các request)? BackgroundService / HostedService dùng DbContext phải tạo scope (`IServiceScopeFactory`).'
+      - 'Thứ tự middleware: `UseRouting` -> `UseCors` -> `UseAuthentication` -> `UseAuthorization` -> `Map...`; middleware mới đặt trước auth có chạy cho request chưa đăng nhập không?'
+      - 'Key mới trong appsettings: có bí mật không (đưa vào biến môi trường / user-secrets / Secret Manager)? Có đủ ở mọi môi trường (Development / Docker / Production); thiếu key thì app lỗi ngay lúc khởi động (`ValidateOnStart`) hay chạy với giá trị rỗng / mặc định?'
+      - 'Thứ chỉ dành cho dev (DeveloperExceptionPage, Swagger, CORS rộng, `RequireHttpsMetadata = false`, seed dữ liệu, tự migrate) có bị bật ngoài Development không?'
+    examples:
+      hit: ['src/Api/Program.cs', 'src/Api/appsettings.Production.json', 'src/Infrastructure/DependencyInjection.cs']
+      miss: ['src/Api/Controllers/LotsController.cs', 'tests/Api.Tests/Program.cs']
 
   - id: review.dependency
     lens: dependency
@@ -111,12 +159,19 @@ checkpoints:
       - '**/composer.lock'
       - '**/Cargo.toml'
       - '**/Cargo.lock'
+      - '**/rust-toolchain'
+      - '**/rust-toolchain.toml'
+      - '**/*.csproj'
+      - '**/Directory.Packages.props'
+      - '**/Directory.Build.props'
+      - '**/packages.lock.json'
+      - '**/global.json'
     questions:
       - 'Version mới đổi hành vi gì mà code đang dựa vào (key session, cấu trúc dữ liệu, giá trị trả về, filter, mặc định)? Đọc CHANGELOG / source của đúng version mới, không đoán.'
       - 'Code sửa theo hành vi mới: còn sót đường fallback sang hành vi cũ, key cũ không? Có test cho đúng trường hợp đã đổi chưa?'
       - 'Version mới có CVE đã biết, có kéo thêm thư viện con lạ không?'
     examples:
-      hit: ['Gemfile.lock', 'frontend/package.json', 'go.sum']
+      hit: ['Gemfile.lock', 'frontend/package.json', 'go.sum', 'src/Api/Api.csproj', 'rust-toolchain.toml']
       miss: ['Gemfile.lock.md', 'app/models/package.rb']
 
   - id: review.tests
@@ -131,19 +186,23 @@ checkpoints:
       - '**/*.test.*'
       - '**/*.spec.*'
       - '**/test_*.py'
+      - '**/*Tests/**'
+      - '**/*.Tests/**'
+      - '**/*Tests.cs'
+      - '**/*Test.cs'
     questions:
       - 'Test có gọi ra dịch vụ thật không (cloud storage, Pub/Sub, mail, chat, API đối tác, BigQuery, search engine)? Phải stub / mock hoặc emulator, không dùng credential thật.'
       - 'Stub / double có trả được giá trị mà object thật trả (nil, rỗng, lỗi) không? Double lúc nào cũng có giá trị thì không bắt được lỗi nil.'
       - 'Không sửa assert chỉ để khớp output mới. Có phủ trường hợp biên / bất thường đến được không? Sửa bug thì có test fail trước khi sửa không?'
     examples:
-      hit: ['spec/models/user_spec.rb', 'src/app.test.ts', 'pkg/api/handler_test.go', 'tests/test_api.py']
+      hit: ['spec/models/user_spec.rb', 'src/app.test.ts', 'pkg/api/handler_test.go', 'tests/test_api.py', 'app/backend/tests/Bsg.Mes.UnitTests/Lims/LotTests.cs']
       miss: ['app/models/user.rb', 'src/testing.ts']
 
   - id: review.fallback
     lens: fallback
     title: Giá trị mặc định / nuốt lỗi mới
     files: source
-    pattern: '\brescue\b|\bexcept\b|\bcatch\s*[({]|\|\||\?\?|\.fetch\(|\.presence\b|&\.|\.try\(|\bunwrap_or|\bor_else\b|getOrDefault|\.get\(\s*[^),]+,'
+    pattern: '\brescue\b|\bexcept\b|\bcatch\s*[({]|\|\||\?\?|\.fetch\(|\.presence\b|&\.|\.try\(|\bunwrap_or|\bor_else\b|getOrDefault|GetValueOrDefault|\.get\(\s*[^),]+,'
     exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**', '**/*.md', '**/*.txt', '**/*.lock', '**/*-lock.json', '**/*.min.js']
     questions:
       - 'Liệt kê MỌI giá trị mặc định / chỗ nuốt lỗi mới, kể cả cái cũ nằm trên dòng vừa sửa: `|| x`, `??`, `fetch(k, x)`, `&.` / `try` / `.presence`, to_i / to_s để hút nil, rescue / except / catch trả rỗng / 0 / false, nhánh else đoán giá trị.'
@@ -158,21 +217,21 @@ checkpoints:
     lens: performance
     title: Gọi HTTP / dịch vụ bên ngoài
     files: source
-    pattern: 'Net::HTTP|Faraday|HTTParty|RestClient|Typhoeus|URI\.open|\brequests\.(get|post|put|patch|delete|request)\(|\bhttpx\.|\baxios\b|\bfetch\(|http\.(Get|Post|NewRequest)|Guzzle|curl_exec'
+    pattern: 'Net::HTTP|Faraday|HTTParty|RestClient|Typhoeus|URI\.open|\brequests\.(get|post|put|patch|delete|request)\(|\bhttpx\.|\baxios\b|\bfetch\(|http\.(Get|Post|NewRequest)|Guzzle|curl_exec|\bnew\s+HttpClient\b|IHttpClientFactory|\.(GetFromJsonAsync|PostAsJsonAsync|PutAsJsonAsync|PatchAsJsonAsync|GetStringAsync)\s*\(|\breqwest::|\bureq::'
     exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**', '**/*.md', '**/*.txt']
     questions:
       - 'Có timeout (mở kết nối và đọc) không, và nó có thực sự áp dụng ở version runtime / thư viện này không?'
       - 'Đối tác chậm (không phải chết) thì sao: số worker bị giữ nhân thời gian chờ có làm sập site không? Retry có giới hạn và backoff không?'
       - 'Lỗi / dữ liệu rỗng xử lý thế nào (báo lỗi, không nuốt)? Chi phí mỗi lần gọi, hạn mức dùng chung với service khác, số lần gọi mỗi request.'
     examples:
-      hit: ['app/services/partner.rb :: res = Net::HTTP.post(uri, body)', 'src/client.ts :: const r = await fetch(url)']
+      hit: ['app/services/partner.rb :: res = Net::HTTP.post(uri, body)', 'src/client.ts :: const r = await fetch(url)', 'src/Infra/Partner.cs :: var res = await _http.PostAsJsonAsync(url, body, ct);', 'src/client.rs :: let res = reqwest::get(url).await?;']
       miss: ['app/services/partner.rb :: res = cache.read(key)']
 
   - id: review.cache
     lens: performance
     title: Cache mới hoặc đổi key
     files: source
-    pattern: 'Rails\.cache|\bcache\.(get|set|fetch|write|read)\b|\bredis\.(get|set|setex|hset|incr)\b|memcache|Cache-Control|lru_cache|@cache\b'
+    pattern: 'Rails\.cache|\bcache\.(get|set|fetch|write|read)\b|\bredis\.(get|set|setex|hset|incr)\b|memcache|Cache-Control|lru_cache|@cache\b|IMemoryCache|IDistributedCache|\.(StringSet|StringGet)(Async)?\('
     exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**', '**/*.md', '**/*.txt']
     questions:
       - 'Key có lấy từ input người dùng không (số key không giới hạn sẽ đẩy mọi thứ khác ra khỏi cache dùng chung)? Key có đủ chiều (ngày, service, thiết bị, người dùng)?'
@@ -186,14 +245,14 @@ checkpoints:
     lens: performance
     title: Query DB mới
     files: source
-    pattern: '\.where\(|\.find_by\b|\.joins\(|\.includes\(|\bSELECT\s|\.objects\.(filter|get|all)\(|\.find(One|Many|All)\(|\.query\('
+    pattern: '\.where\(|\.find_by\b|\.joins\(|\.includes\(|\bSELECT\s|\.objects\.(filter|get|all)\(|\.find(One|Many|All)\(|\.query\(|\.(Include|FromSql|FromSqlRaw|FromSqlInterpolated|ExecuteUpdateAsync|ExecuteDeleteAsync|ToListAsync|QueryAsync)\s*(<[^>]*>)?\(|\bsqlx::query'
     exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**', '**/*.md', '**/*.txt', '**/db/migrate/**']
     questions:
       - 'Có query trong vòng lặp / mỗi dòng của view (N+1) không? Gom thành một query `where(id: [...])` / preload.'
       - 'where / order mới trên bảng lớn có index không (xem schema)? `.all` / `.each` trên bảng lớn phải đi theo lô.'
       - 'Đoạn này chạy ở đâu, bao nhiêu lần: trang danh sách, API gọi mỗi lần đổi filter, batch? Nhân chi phí với lưu lượng.'
     examples:
-      hit: ['app/views/a.rb :: users.each { |u| Profile.find_by(user_id: u.id) }']
+      hit: ['app/views/a.rb :: users.each { |u| Profile.find_by(user_id: u.id) }', 'src/Infra/LotService.cs :: var lots = await db.Lots.Include(l => l.Item).ToListAsync(ct);']
       miss: ['app/views/a.rb :: users.each { |u| puts u.name }']
 
   - id: review.batch
@@ -209,6 +268,11 @@ checkpoints:
       - '**/schedule.rb'
       - '**/crontab*'
       - '**/importers/**'
+      - '**/Jobs/**'
+      - '**/Workers/**'
+      - '**/*HostedService*.cs'
+      - '**/*BackgroundService*.cs'
+      - '**/*Job.cs'
     files: source
     exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**']
     questions:
@@ -216,7 +280,7 @@ checkpoints:
       - 'Chạy lại / chạy trùng (job retry, cron chồng nhau, message gửi lại) có an toàn (idempotent) không?'
       - 'Bộ nhớ: có nạp toàn bộ bản ghi / dựng mảng lớn không (đi theo lô / stream)? Lỗi giữa chừng để lại dữ liệu dở dang không?'
     examples:
-      hit: ['app/jobs/import_job.rb', 'lib/tasks/cleanup.rake', 'config/schedule.rb']
+      hit: ['app/jobs/import_job.rb', 'lib/tasks/cleanup.rake', 'config/schedule.rb', 'src/Infrastructure/Lims/LimsDeadlineEscalationJob.cs']
       miss: ['app/models/job.rb']
 
   - id: review.infra

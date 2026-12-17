@@ -3,7 +3,8 @@
 //! aiguard bắt sớm lúc AI ghi file; linter thật bảo đảm đúng y như CI (cấu hình, version của dự án).
 //!
 //! Đầu ra được đọc theo dạng `đường/dẫn:dòng[:cột]: thông báo` (định dạng emacs / unix / concise của
-//! hầu hết linter; đường dẫn không chứa khoảng trắng). Linter không chạy được, quá thời gian, hoặc thoát lỗi mà không in dòng nào đọc
+//! hầu hết linter) hoặc dạng MSBuild `đường/dẫn(dòng,cột): warning|error MÃ: thông báo` của
+//! `dotnet build`. Linter không chạy được, quá thời gian, hoặc thoát lỗi mà không in dòng nào đọc
 //! được là lỗi, không bị coi là "sạch".
 
 use crate::config::LinterConfig;
@@ -280,17 +281,28 @@ fn run_with_timeout(
     Ok((status.success(), String::from_utf8_lossy(&out).into_owned()))
 }
 
-/// Dòng `path:line[:col]: message` -> (path như linter in, line, message).
+/// Dòng `path:line[:col]: message`, hoặc dạng MSBuild của `dotnet build` / `dotnet format`
+/// `path(line[,col...]): warning|error CODE: message [project]` -> (path như linter in, line, message).
 fn parse(output: &str) -> Vec<(String, usize, String)> {
     static RE: OnceLock<Regex> = OnceLock::new();
+    static MSBUILD: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(r"^(?P<path>[^:\s][^:]*?):(?P<line>[0-9]+)(?::[0-9]+)?:\s*(?P<msg>\S.*)$")
+            .expect("regex cố định")
+    });
+    // Phải có `warning` / `error` + mã lỗi sau `):` để không nhận nhầm dòng log có ngoặc. Phần
+    // `[đường/dẫn/project.csproj]` cuối dòng bị bỏ.
+    let msbuild = MSBUILD.get_or_init(|| {
+        Regex::new(r"^(?P<path>[^(\s][^(]*?)\((?P<line>[0-9]+)(?:,[0-9]+)*\)\s*:\s*(?P<msg>(?:warning|error)\s+[A-Za-z][A-Za-z0-9_]*\s*:.*?)(?:\s+\[[^\]]+\])?$")
             .expect("regex cố định")
     });
     output
         .lines()
         .filter_map(|l| {
-            let c = re.captures(l.trim_end())?;
+            let l = l.trim_end();
+            let c = msbuild
+                .captures(l.trim_start())
+                .or_else(|| re.captures(l))?;
             let line: usize = c["line"].parse().ok()?;
             (line > 0).then(|| (c["path"].to_string(), line, c["msg"].trim().to_string()))
         })
@@ -383,6 +395,44 @@ mod tests {
             ]
             .map(|(p, l)| (p.to_string(), l))
         );
+    }
+
+    #[test]
+    fn doc_dau_ra_dang_msbuild_cua_dotnet() {
+        let out = "  Determining projects to restore...\n/w/src/Api/Controllers/UsersController.cs(42,17): warning CS0168: The variable 'ex' is declared but never used [/w/src/Api/Api.csproj]\n/w/src/Api/Program.cs(7,1): error CS1002: ; expected [/w/src/Api/Api.csproj]\nsrc/Api/Startup.cs(3,5,3,20): warning CA2254: The logging message template should not vary between calls\n/w/src/Api/Program.cs(7,1): error WHITESPACE: Fix whitespace formatting. Replace 2 characters with '\\s'. [/w/src/Api/Api.csproj]\nBuild FAILED.\nTime Elapsed 00:00:03.12\nLog(1): not a diagnostic\n";
+        let got = parse(out);
+        assert_eq!(
+            got.iter()
+                .map(|(p, l, _)| (map_path(p, &[PathBuf::from("/w")]), *l))
+                .collect::<Vec<_>>(),
+            [
+                ("src/Api/Controllers/UsersController.cs", 42),
+                ("src/Api/Program.cs", 7),
+                ("src/Api/Startup.cs", 3),
+                ("src/Api/Program.cs", 7),
+            ]
+            .map(|(p, l)| (p.to_string(), l))
+        );
+        assert_eq!(
+            got[0].2,
+            "warning CS0168: The variable 'ex' is declared but never used"
+        );
+        // Dạng `file:dòng:` cũ vẫn đọc được bên cạnh dạng MSBuild.
+        assert_eq!(parse("a.rb:3:1: C: x\n").len(), 1);
+    }
+
+    #[test]
+    fn doc_dau_ra_clippy_message_format_short() {
+        // Đầu ra thật của `cargo clippy --quiet --all-targets --message-format=short`.
+        let out = "src/main.rs:2:9: warning: unused variable: `x`: help: if this is intentional, prefix it with an underscore: `_x`\nsrc/main.rs:4:8: warning: length comparison to zero: help: using `is_empty` is clearer and more explicit: `v.is_empty()`\n";
+        let got = parse(out);
+        assert_eq!(
+            got.iter()
+                .map(|(p, l, _)| (p.as_str(), *l))
+                .collect::<Vec<_>>(),
+            [("src/main.rs", 2), ("src/main.rs", 4)]
+        );
+        assert!(got[0].2.starts_with("warning: unused variable"));
     }
 
     #[test]

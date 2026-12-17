@@ -1,0 +1,362 @@
+# Luật Rust. Nguồn tham khảo: clippy (correctness / suspicious / restriction), RustSec, rustc lint theo edition.
+# Mức: lỗi chắc chắn / bảo mật / cú pháp mới hơn rust-version / edition của dự án là error; lint mà dự án tự
+# bật tắt được trong `[lints]` / clippy.toml là warning (`cargo clippy` chạy qua `linters` mới biết dự án
+# đã tắt hay chưa).
+# Module `#[cfg(test)]` nằm chung file nguồn không nhận ra được theo đường dẫn: luật `files: source` vẫn
+# chạy trong đó, nên luật nào cũng phải đúng (hoặc chỉ là warning) khi gặp code test.
+rules:
+  # --- Còn sót khi debug ---------------------------------------------------------------
+  - id: rust.dbg
+    category: debug
+    languages: [rust]
+    pattern: '\bdbg!\s*\('
+    message: Còn `dbg!` (clippy dbg_macro), in ra stderr và trả lại giá trị.
+    fix: Xoá trước khi commit; cần log thì dùng `tracing` / `log`.
+    examples:
+      bad: ['    let n = dbg!(a + b);', 'dbg!(&cfg);']
+      good: ['    let n = a + b;', 'tracing::debug!(?cfg);']
+
+  - id: rust.todo
+    category: debug
+    languages: [rust]
+    pattern: '\b(todo|unimplemented)!\s*\('
+    message: Còn `todo!()` / `unimplemented!()` (clippy todo, unimplemented), chạy tới là panic.
+    fix: Viết phần còn thiếu, hoặc trả lỗi rõ ràng (`bail!("chưa hỗ trợ ...")`).
+    examples:
+      bad: ['    todo!()', '        _ => unimplemented!("kind"),']
+      good: ['        _ => bail!("chưa hỗ trợ {kind}"),']
+
+  - id: rust.panic
+    severity: warning
+    category: reliability
+    languages: [rust]
+    files: source
+    exclude: ['**/build.rs', '**/benches/**', '**/examples/**']
+    pattern: '\bpanic!\s*\('
+    message: '`panic!` trong code thư viện / ứng dụng (clippy panic): người gọi không xử lý được, process dừng.'
+    fix: Trả `Result` (`bail!` / `Err(...)`); chỉ panic khi bất biến bị phá và ghi rõ lý do.
+    examples:
+      bad: ['        panic!("không đọc được cấu hình");']
+      good: ['        bail!("không đọc được cấu hình");']
+
+  - id: rust.unwrap
+    severity: warning
+    category: reliability
+    languages: [rust]
+    files: source
+    exclude: ['**/build.rs', '**/benches/**', '**/examples/**']
+    pattern: '\.(unwrap|unwrap_err)\(\)|\.(expect|expect_err)\(\s*[^)]'
+    message: '`.unwrap()` / `.expect()` trong code không phải test (clippy unwrap_used, expect_used): lỗi thật thành panic.'
+    fix: 'Dùng `?` kèm ngữ cảnh (`.context("đọc cấu hình")?`). Giá trị chắc chắn có (regex cố định) thì `expect("lý do")` ghi rõ vì sao không lỗi.'
+    examples:
+      bad: ['    let cfg = std::fs::read_to_string(p).unwrap();', '    let n: u32 = s.parse().expect("số");']
+      good: ['    let cfg = std::fs::read_to_string(p).context("đọc cấu hình")?;', '    let n = x.unwrap_or(0);']
+
+  # --- unsafe / bộ nhớ -----------------------------------------------------------------
+  - id: rust.unsafe-without-safety
+    category: safety
+    languages: [rust]
+    pattern: '\bunsafe\s*\{|^\s*(pub(\([^)]*\))?\s+)?unsafe\s+impl\b'
+    not_pattern: 'SAFETY:'
+    not_before: '//\s*SAFETY:'
+    message: 'Khối `unsafe` / `unsafe impl` không có comment `// SAFETY:` ngay phía trên (clippy undocumented_unsafe_blocks).'
+    fix: 'Ghi `// SAFETY: <vì sao các điều kiện của API unsafe được thoả>` ngay trên khối; không chứng minh được thì đừng dùng unsafe.'
+    examples:
+      bad: ['    let v = unsafe { *ptr };', "fn f() {\n    let v = unsafe { *ptr };", 'unsafe impl Send for Handle {}']
+      good: ["    // SAFETY: ptr lấy từ Box::into_raw ở trên, chưa giải phóng.\n    let v = unsafe { *ptr };", "// SAFETY: Handle chỉ giữ fd, đóng bằng close() an toàn ở mọi luồng.\nunsafe impl Send for Handle {}", 'unsafe fn raw(ptr: *const u8) -> u8 {']
+
+  - id: rust.mem-transmute
+    severity: warning
+    category: safety
+    languages: [rust]
+    pattern: '\b(mem::)?transmute(_copy)?\s*(::<[^>]*>)?\s*\('
+    message: '`mem::transmute` (clippy transmute_*): đổi kiểu bằng cách diễn giải lại bit, sai layout / lifetime là hành vi không xác định.'
+    fix: Dùng chuyển đổi an toàn (`from_ne_bytes`, `as`, `From`, `bytemuck::cast`), `pointer::cast`.
+    examples:
+      bad: ['    let f: f32 = unsafe { std::mem::transmute(bits) };', '    let r = transmute::<u32, char>(x);']
+      good: ['    let f = f32::from_bits(bits);']
+
+  - id: rust.mem-forget
+    severity: warning
+    category: reliability
+    languages: [rust]
+    pattern: '\b(std::|core::)?mem::forget\s*\('
+    message: '`mem::forget` (clippy mem_forget) bỏ qua Drop: rò rỉ bộ nhớ, file / lock không được đóng.'
+    fix: Để giá trị tự drop; cần giữ sống thì `ManuallyDrop` và ghi rõ ai giải phóng.
+    examples:
+      bad: ['    std::mem::forget(guard);']
+      good: ['    drop(guard);']
+
+  # --- Lách kiểm tra -----------------------------------------------------------------
+  # `#[allow(` đã do `universal.bypass.lint-suppress` bắt (error). Ở đây bắt các cách còn lại.
+  - id: rust.bypass.allow-crate
+    category: bypass
+    languages: [rust]
+    scope: any
+    pattern: '#!\[\s*allow\s*\('
+    message: Tắt lint cho cả crate / module bằng `#![allow(...)]`.
+    fix: Sửa nguyên nhân; thật sự cần thì tắt hẹp ở đúng item với lý do (`#[expect(lint, reason = "...")]`) và để người review xác nhận.
+    examples:
+      bad: ['#![allow(clippy::all)]', '#![allow(dead_code, unused)]']
+      good: ['#![forbid(unsafe_code)]', '#![deny(clippy::unwrap_used)]']
+
+  - id: rust.bypass.expect-or-cfg-allow
+    severity: warning
+    category: bypass
+    languages: [rust]
+    scope: any
+    pattern: '#!?\[\s*expect\s*\(|#!?\[\s*cfg_attr\s*\(.*\ballow\s*\('
+    not_pattern: '\breason\s*=\s*"[^"][^"][^"][^"]'
+    message: 'Tắt lint bằng `#[expect(...)]` / `cfg_attr(..., allow(...))` không ghi `reason`.'
+    fix: 'Ghi `reason = "<vì sao>"` để người review xác nhận, hoặc sửa nguyên nhân.'
+    examples:
+      bad: ['#[expect(clippy::too_many_arguments)]', '#[cfg_attr(not(feature = "x"), allow(dead_code))]']
+      good: ['#[expect(clippy::too_many_arguments, reason = "giữ chữ ký giống API C")]']
+
+  - id: rust.bypass.cargo-lints-allow
+    severity: warning
+    category: bypass
+    languages: [config]
+    paths: ['**/Cargo.toml', 'Cargo.toml', '**/clippy.toml', 'clippy.toml']
+    pattern: '^\s*[A-Za-z_][A-Za-z0-9_:-]*\s*=\s*("allow"|\{[^}]*\blevel\s*=\s*"allow")'
+    message: Tắt lint cho cả crate trong `[lints]` của Cargo.toml.
+    fix: Sửa nguyên nhân; tắt có chủ đích thì ghi lý do bên cạnh và để người review xác nhận.
+    examples:
+      bad: ['unwrap_used = "allow"', 'dead_code = { level = "allow", priority = 1 }']
+      good: ['all = { level = "warn", priority = -1 }', 'unsafe_code = "forbid"']
+
+  # --- Bảo mật -----------------------------------------------------------------------
+  - id: rust.security.sql-format
+    category: security
+    languages: [rust]
+    pattern: '\b(query|query_as|query_scalar|query_with|query_as_with|execute|execute_batch|prepare|prepare_cached|sql_query|raw_sql|batch_execute|simple_query|query_row|query_one|query_opt)\s*(::<[^>]*>)?\s*\(\s*&?\s*(format!\s*\(|&?[A-Za-z_][A-Za-z0-9_]*\s*\+\s*&?)'
+    message: 'SQL dựng bằng `format!` / ghép chuỗi rồi đưa thẳng vào query (sqlx / diesel / rusqlite / postgres): SQL injection.'
+    fix: 'Dùng tham số bind: `sqlx::query("... WHERE id = $1").bind(id)`, `query!` / `query_as!`, `diesel::sql_query(...).bind::<Integer, _>(id)`, `conn.execute("... ?1", params![id])`.'
+    examples:
+      bad: ['    let rows = sqlx::query(&format!("SELECT * FROM users WHERE name = ''{name}''")).fetch_all(&pool).await?;', '    conn.execute(&format!("DELETE FROM t WHERE id = {}", id), [])?;', '    diesel::sql_query(format!("SELECT * FROM t WHERE c = {c}"))']
+      good: ['    let rows = sqlx::query("SELECT * FROM users WHERE name = $1").bind(name).fetch_all(&pool).await?;', '    conn.execute("DELETE FROM t WHERE id = ?1", params![id])?;']
+
+  - id: rust.security.sql-format-string
+    severity: warning
+    category: security
+    languages: [rust]
+    pattern: '(?i)format!\s*\(\s*r?#*"\s*(SELECT\s|INSERT\s+INTO\s|UPDATE\s+[A-Za-z_."`]+\s+SET\s|DELETE\s+FROM\s)[^"]*\{'
+    message: Câu SQL dựng bằng `format!` có nội suy giá trị; nếu chuỗi này được chạy thì là SQL injection.
+    fix: Giữ câu SQL cố định với placeholder (`$1` / `?1`) và bind giá trị; tên bảng / cột động thì chọn từ danh sách cố định.
+    examples:
+      bad: ['    let sql = format!("SELECT * FROM users WHERE email = ''{}''", email);']
+      good: ['    let sql = "SELECT * FROM users WHERE email = $1";', '    let msg = format!("selected {n} rows");']
+
+  - id: rust.security.shell-exec
+    category: security
+    languages: [rust]
+    pattern: 'Command::new\(\s*"(sh|bash|zsh|/bin/sh|/bin/bash|cmd|cmd\.exe|powershell|pwsh)"\s*\).*"(-c|/c|/C|-Command)".*(format!|\.arg\(\s*&?[a-z_][A-Za-z0-9_.]*\s*\))|\.args?\(\s*\[?\s*"(-c|/c|/C)"\s*[,\]]\s*&?\s*format!|\.arg\(\s*"(-c|/c|/C)"\s*\)\s*\.arg\(\s*&?\s*format!'
+    message: 'Chạy lệnh qua shell (`sh -c`) với chuỗi ghép từ biến: chèn lệnh.'
+    fix: 'Gọi thẳng chương trình, mỗi tham số một `.arg(...)`: `Command::new("git").arg("log").arg(&rev)`.'
+    examples:
+      bad: ['    Command::new("sh").arg("-c").arg(format!("convert {file} out.png")).status()?;', '    Command::new("bash").args(["-c", &cmd_line]).arg(user).status()?;', '    cmd.args(["-c", &format!("ls {dir}")]);']
+      good: ['    Command::new("convert").arg(&file).arg("out.png").status()?;', '    Command::new("sh").arg("-c").arg("ls -la").status()?;']
+
+  - id: rust.security.tls-verify-off
+    category: security
+    languages: [rust]
+    pattern: '\.danger_accept_invalid_(certs|hostnames)\s*\(\s*true\s*\)|\bSslVerifyMode::NONE\b|\.dangerous\(\)\s*\.set_certificate_verifier\b|\bNoCertificateVerification\b'
+    message: Tắt kiểm tra chứng chỉ TLS (reqwest / openssl / rustls).
+    fix: Giữ kiểm tra mặc định; CA nội bộ thì thêm bằng `add_root_certificate`.
+    examples:
+      bad: ['    let client = reqwest::Client::builder().danger_accept_invalid_certs(true).build()?;', '    builder.set_verify(SslVerifyMode::NONE);']
+      good: ['    let client = reqwest::Client::builder().add_root_certificate(ca).build()?;']
+
+  - id: rust.security.weak-hash
+    severity: warning
+    category: security
+    languages: [rust]
+    pattern: '\b(Md5|Sha1)::(new|digest)\b|\bmd5::compute\s*\(|^\s*use\s+(md5|md-5|sha1)\b'
+    message: 'Băm bằng MD5 / SHA1 (RustSec khuyến cáo): dò ngược / tạo va chạm được. Chỉ dùng cho checksum không liên quan bảo mật.'
+    fix: Mật khẩu dùng `argon2` / `bcrypt`; token / chữ ký dùng SHA-256 / HMAC-SHA256 (`sha2`, `hmac`).
+    examples:
+      bad: ['    let d = md5::compute(password);', '    let mut h = Sha1::new();']
+      good: ['    let mut h = Sha256::new();']
+
+  - id: rust.security.insecure-random
+    category: security
+    languages: [rust]
+    pattern: '(?i)(token|secret|password|passwd|nonce|salt|otp|api_?key)[A-Za-z0-9_]*\s*(:\s*[A-Za-z0-9_<>]+\s*)?=.*(\bfastrand::|\bSmallRng\b|\bseed_from_u64\s*\(|\bStdRng::seed)'
+    message: Token / mật khẩu / OTP sinh bằng bộ sinh không an toàn mật mã (`fastrand`, `SmallRng`, seed cố định).
+    fix: 'Dùng `rand::rngs::OsRng` / `rand::rng()` (ChaCha, an toàn) hoặc `getrandom`; token ít nhất 128 bit.'
+    examples:
+      bad: ['    let token = fastrand::u64(..).to_string();', '    let otp: u32 = SmallRng::from_entropy().gen_range(0..1_000_000);']
+      good: ['    let token: [u8; 32] = rand::random();', '    let jitter = fastrand::u64(0..100);']
+
+  # --- Test ---------------------------------------------------------------------------
+  # `#[ignore]` đã do `universal.test.skipped` bắt.
+  - id: rust.test.trivial-assertion
+    category: test-gaming
+    languages: [rust]
+    pattern: '\bassert!\s*\(\s*true\s*[,)]|\bassert_eq!\s*\(\s*true\s*,\s*true\s*[,)]|\bassert!\s*\(\s*!\s*false\s*[,)]'
+    message: Assertion luôn đúng, test không kiểm tra gì.
+    fix: Assert kết quả thật của code đang test.
+    examples:
+      bad: ['    assert!(true);', '    assert_eq!(true, true);']
+      good: ['    assert!(result.is_ok());']
+
+  - id: rust.discarded-result
+    severity: warning
+    category: reliability
+    languages: [rust]
+    files: source
+    pattern: '^\s*let\s+_\s*=\s*.*\b(fs::(write|remove_file|remove_dir|remove_dir_all|create_dir|create_dir_all|rename|copy|set_permissions)|\.(write_all|flush|sync_all|sync_data|commit|rollback|send|kill|wait|join|shutdown|set_len))\s*\('
+    message: '`let _ =` bỏ qua `Result` của thao tác có thể lỗi (ghi file, gửi, commit...); lỗi thật bị nuốt (clippy let_underscore_must_use).'
+    fix: Dùng `?` / xử lý lỗi; bỏ qua có chủ đích (dọn dẹp best-effort) thì ghi comment lý do ngay trên.
+    examples:
+      bad: ['    let _ = std::fs::remove_file(&tmp);', '    let _ = tx.commit().await;']
+      good: ['    std::fs::remove_file(&tmp)?;', '    let _guard = lock.lock();']
+
+  # --- Cú pháp / API theo version (rust-version / rust-toolchain, edition) ---------------
+  - id: rust.compat.inline-format-args
+    category: compat
+    languages: [rust]
+    requires: {rust: "<1.58"}
+    pattern: '\b(format|print|println|eprint|eprintln|write|writeln|panic|format_args|assert|assert_eq|bail|anyhow)!\s*\([^"]*"[^"]*\{[a-z_][A-Za-z0-9_]*(:[^}]*)?\}'
+    message: Biến trong chuỗi format (`"{name}"`) cần Rust 1.58.
+    fix: 'Truyền tham số: `format!("{}", name)`.'
+    examples:
+      bad: ['    println!("xin chào {name}");', '    let s = format!("{id:>5}");']
+      good: ['    println!("xin chào {}", name);']
+
+  - id: rust.compat.let-else
+    category: compat
+    languages: [rust]
+    requires: {rust: "<1.65"}
+    pattern: '^\s*let\s+[^=]+=\s*[^;]*[^}\s]\s+else\s*\{'
+    not_pattern: '=\s*(if|match)\b'
+    message: '`let ... else { ... }` cần Rust 1.65.'
+    fix: Dùng `match` / `if let` hoặc `let x = match ... { Some(v) => v, None => return ... };`.
+    examples:
+      bad: ['    let Some(x) = map.get(k) else {']
+      good: ['    let x = if a { 1 } else {', '    let x = match map.get(k) {']
+
+  - id: rust.compat.once-lock
+    category: compat
+    languages: [rust]
+    requires: {rust: "<1.70"}
+    pattern: '\bOnceLock\b|\.is_(some|ok)_and\s*\(|\bIsTerminal\b'
+    message: '`OnceLock`, `is_some_and` / `is_ok_and`, `IsTerminal` cần Rust 1.70.'
+    fix: Dùng crate `once_cell`, `map_or(false, ...)`, crate `is-terminal`.
+    examples:
+      bad: ['static RE: OnceLock<Regex> = OnceLock::new();', '    if v.is_some_and(|x| x > 0) {']
+      good: ['static RE: once_cell::sync::OnceCell<Regex> = OnceCell::new();']
+
+  - id: rust.compat.lazy-lock
+    category: compat
+    languages: [rust]
+    requires: {rust: "<1.80"}
+    pattern: '\bLazy(Lock|Cell)\b'
+    message: '`LazyLock` / `LazyCell` cần Rust 1.80.'
+    fix: Dùng `once_cell::sync::Lazy` hoặc `OnceLock` + hàm khởi tạo.
+    examples:
+      bad: ['static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new("x").unwrap());']
+      good: ['static RE: OnceLock<Regex> = OnceLock::new();']
+
+  - id: rust.compat.expect-attribute
+    category: compat
+    languages: [rust]
+    requires: {rust: "<1.81"}
+    scope: any
+    pattern: '#!?\[\s*expect\s*\('
+    message: 'Attribute `#[expect(...)]` cần Rust 1.81.'
+    fix: Sửa nguyên nhân của lint.
+    examples:
+      bad: ['#[expect(dead_code)]']
+      good: ['#[must_use]']
+
+  - id: rust.compat.is-none-or
+    category: compat
+    languages: [rust]
+    requires: {rust: "<1.82"}
+    pattern: '\.is_none_or\s*\(|&raw\s+(const|mut)\b'
+    message: '`Option::is_none_or`, `&raw const` / `&raw mut` cần Rust 1.82.'
+    fix: Dùng `map_or(true, ...)`, `ptr::addr_of!` / `addr_of_mut!`.
+    examples:
+      bad: ['    if v.is_none_or(|x| x > 0) {', '    let p = &raw const s.field;']
+      good: ['    if v.map_or(true, |x| x > 0) {']
+
+  - id: rust.compat.async-closure
+    category: compat
+    languages: [rust]
+    requires: {rust: "<1.85"}
+    pattern: '\basync\s+(move\s+)?\|'
+    message: Async closure (`async || ...`) cần Rust 1.85.
+    fix: 'Dùng closure trả future: `|| async move { ... }`.'
+    examples:
+      bad: ['    let f = async |x| x + 1;', '    let g = async move || run().await;']
+      good: ['    let f = |x| async move { x + 1 };']
+
+  - id: rust.compat.let-chains-edition
+    category: compat
+    languages: [rust]
+    requires: {edition: "<2024"}
+    pattern: '\b(if|while)\s+(let\s[^{]*&&|[^{]*&&\s*let\s)'
+    message: Let chains (`if let ... && ...`) chỉ có ở edition 2024 (Rust 1.88).
+    fix: Lồng `if let` hoặc dùng `match`.
+    examples:
+      bad: ['    if let Some(x) = a && x > 0 {', '    if ready && let Ok(v) = rx.try_recv() {']
+      good: ['    if let Some(x) = a {', '    if a && b {']
+
+  - id: rust.compat.let-chains-version
+    category: compat
+    languages: [rust]
+    requires: {edition: ">=2024", rust: "<1.88"}
+    pattern: '\b(if|while)\s+(let\s[^{]*&&|[^{]*&&\s*let\s)'
+    message: Let chains (`if let ... && ...`) cần Rust 1.88; rust-version của dự án thấp hơn.
+    fix: Lồng `if let` hoặc nâng rust-version.
+    examples:
+      bad: ['    if let Some(x) = a && x > 0 {']
+      good: ['    if let Some(x) = a {']
+
+  - id: rust.compat.async-edition-2015
+    category: compat
+    languages: [rust]
+    requires: {edition: "<2018"}
+    pattern: '\basync\s+(fn|move|\{)|\.await\b'
+    message: '`async` / `.await` cần edition 2018 trở lên; crate đang ở edition 2015 (Cargo.toml không ghi edition).'
+    fix: Ghi `edition = "2021"` (hoặc mới hơn) trong Cargo.toml.
+    examples:
+      bad: ['async fn load() -> Result<()> {', '    let r = fut.await;']
+      good: ['fn load() -> Result<()> {']
+
+  - id: rust.edition2024.gen-keyword
+    category: compat
+    languages: [rust]
+    requires: {edition: ">=2024"}
+    pattern: '[.:]\s*gen\s*(::<[^>]*>)?\s*\(|\blet\s+(mut\s+)?gen\b|\bfn\s+gen\b'
+    not_pattern: 'r#gen\b'
+    message: '`gen` là từ khoá dành riêng từ edition 2024; dùng làm tên (`rng.gen()`) không biên dịch được.'
+    fix: 'Viết `r#gen` (`rng.r#gen()`), hoặc dùng `random()` (rand 0.9).'
+    examples:
+      bad: ['    let x: u8 = rng.gen();', '    let gen = 1;']
+      good: ['    let x: u8 = rng.r#gen();', '    let x: u8 = rng.random();']
+
+  - id: rust.edition2024.unsafe-attribute
+    category: compat
+    languages: [rust]
+    requires: {edition: ">=2024"}
+    scope: any
+    pattern: '#\[\s*(no_mangle|export_name|link_section)\b'
+    message: Edition 2024 bắt buộc bọc `#[no_mangle]` / `#[export_name]` / `#[link_section]` trong `unsafe(...)`.
+    fix: 'Viết `#[unsafe(no_mangle)]`.'
+    examples:
+      bad: ['#[no_mangle]', '#[export_name = "foo"]']
+      good: ['#[unsafe(no_mangle)]']
+
+  - id: rust.edition2024.unsafe-env
+    category: compat
+    languages: [rust]
+    requires: {edition: ">=2024"}
+    pattern: '\benv::(set_var|remove_var)\s*\('
+    not_pattern: '\bunsafe\b'
+    message: Edition 2024 coi `env::set_var` / `remove_var` là unsafe (đua dữ liệu với luồng khác đọc biến môi trường).
+    fix: 'Truyền cấu hình qua tham số; bắt buộc thì `unsafe { env::set_var(..) }` kèm `// SAFETY:` (chỉ gọi khi còn một luồng). Process con: `Command::env(..)`.'
+    examples:
+      bad: ['    std::env::set_var("RUST_LOG", "debug");']
+      good: ['    unsafe { std::env::set_var("RUST_LOG", "debug") };', '    Command::new("x").env("RUST_LOG", "debug");']

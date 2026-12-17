@@ -1,0 +1,519 @@
+# Luật C# / .NET. Nguồn tham khảo: Roslyn analyzers (CAxxxx), Microsoft.VisualStudio.Threading.Analyzers
+# (VSTHRD), SonarC# (Sxxxx), Security Code Scan (SCSxxxx).
+# Mức: lỗi chắc chắn / bảo mật / cú pháp mới hơn LangVersion của dự án là error; luật mà dự án tự bật tắt
+# được trong .editorconfig / analyzer là warning (regex không biết dự án đã tắt hay chưa; `dotnet build`
+# chạy qua `linters` mới biết).
+rules:
+  # --- Async ------------------------------------------------------------------------
+  - id: csharp.async-void
+    category: correctness
+    languages: [csharp]
+    pattern: '\basync\s+void\s+[A-Za-z_]'
+    not_pattern: '\(\s*object\??\s+[A-Za-z_][A-Za-z0-9_]*\s*,\s*[A-Za-z_.]*EventArgs\b'
+    message: '`async void` (VSTHRD100, S3168): ngoại lệ bên trong làm sập process, người gọi không await được nên không biết khi nào xong.'
+    fix: Trả `Task` (`async Task DoAsync()`); chỉ event handler `(object sender, EventArgs e)` mới được `async void`.
+    examples:
+      bad: ['    public async void SaveAsync(User user)', '    private async void Load()']
+      good: ['    public async Task SaveAsync(User user)', '    private async void Button_Click(object sender, EventArgs e)']
+
+  - id: csharp.blocking-wait
+    category: correctness
+    languages: [csharp]
+    files: source
+    pattern: 'Async\([^;]*\)\.(Result\b|Wait\s*\()|\.GetAwaiter\(\)\.GetResult\(\)|\bTask\.(WaitAll|WaitAny)\s*\(|\b[A-Za-z_]*[Tt]ask\.(Result\b|Wait\s*\()'
+    message: Chặn luồng chờ Task (`.Result`, `.Wait()`, `GetAwaiter().GetResult()`; VSTHRD002, S4462) gây deadlock (UI, ASP.NET cũ) và cạn thread pool (ASP.NET Core).
+    fix: '`await` từ đầu tới cuối chuỗi gọi (đổi hàm gọi thành async). Main dùng `static async Task Main`.'
+    examples:
+      bad: ['var user = _repo.GetUserAsync(id).Result;', 'client.SendAsync(req).Wait();', 'var x = LoadAsync().GetAwaiter().GetResult();', 'return task.Result;']
+      good: ['var user = await _repo.GetUserAsync(id);', 'var r = validationResult.Result;']
+
+  - id: csharp.thread-sleep
+    severity: warning
+    category: performance
+    languages: [csharp]
+    files: source
+    pattern: '\bThread\.Sleep\s*\('
+    message: '`Thread.Sleep` giữ luồng đứng yên; trong code async / web làm cạn thread pool.'
+    fix: Dùng `await Task.Delay(ms, cancellationToken)`.
+    examples:
+      bad: ['        Thread.Sleep(1000);']
+      good: ['        await Task.Delay(1000, ct);']
+
+  # --- Nuốt lỗi -----------------------------------------------------------------------
+  - id: csharp.empty-catch
+    category: reliability
+    languages: [csharp]
+    pattern: '\bcatch\s*(\([^)]*\))?\s*\{\s*\}|\bcatch\s*(\(\s*(System\.)?Exception(\s+[A-Za-z_][A-Za-z0-9_]*)?\s*\))?\s*\{\s*return\s*(null|default|false|0)?\s*;\s*\}'
+    message: catch rỗng, hoặc bắt mọi lỗi rồi trả giá trị rỗng (CA1031, S2486, S108); người gọi tưởng thành công.
+    fix: Bắt loại lỗi hẹp nhất, log kèm ngữ cảnh rồi ném lại hoặc trả lỗi rõ ràng.
+    examples:
+      bad: ['try { Save(); } catch { }', '} catch (Exception) { return null; }', 'catch (IOException ex) {}', '} catch { return false; }']
+      good: ['} catch (IOException ex) { _logger.LogError(ex, "save"); throw; }', 'catch (JsonException) { return null; }']
+
+  - id: csharp.rethrow-loses-stack
+    severity: warning
+    category: reliability
+    languages: [csharp]
+    pattern: '^\s*throw\s+(ex|e|exc|exception|err|error)\s*;'
+    message: '`throw ex;` (CA2200) làm mất stack trace gốc.'
+    fix: Dùng `throw;` để ném lại, hoặc bọc `throw new XException("ngữ cảnh", ex);`.
+    examples:
+      bad: ['        throw ex;']
+      good: ['        throw;', '        throw new AppException("save user", ex);']
+
+  # --- Lách kiểm tra -----------------------------------------------------------------
+  - id: csharp.bypass.suppress-message
+    category: bypass
+    languages: [csharp, razor]
+    scope: any
+    pattern: '\[\s*(assembly:\s*|module:\s*)?(System\.Diagnostics\.CodeAnalysis\.)?SuppressMessage(Attribute)?\s*\(|ReSharper\s+disable\b'
+    not_pattern: 'Justification\s*=\s*"[^"][^"][^"][^"]'
+    message: Tắt cảnh báo analyzer bằng `[SuppressMessage]` không ghi lý do, hoặc comment `ReSharper disable`.
+    fix: 'Sửa nguyên nhân. Thật sự cần thì ghi `Justification = "<lý do>"` và để người review xác nhận.'
+    examples:
+      bad: ['[SuppressMessage("Usage", "CA2254")]', '[assembly: SuppressMessage("Style", "IDE0005", Scope = "module")]', '// ReSharper disable once UnusedMember.Global']
+      good: ['[SuppressMessage("Design", "CA1031", Justification = "Ranh giới plugin: lỗi được ghi log và báo về UI")]']
+
+  - id: csharp.bypass.msbuild-nowarn
+    severity: warning
+    category: bypass
+    languages: [msbuild]
+    pattern: '<NoWarn>|<TreatWarningsAsErrors>\s*false|<WarningLevel>\s*0\s*<|<RunAnalyzers(DuringBuild)?>\s*false|<EnableNETAnalyzers>\s*false|<AnalysisMode>\s*None|<Nullable>\s*disable'
+    message: Tắt cảnh báo / analyzer / nullable cho cả project trong file MSBuild.
+    fix: Sửa cảnh báo trong code; tắt có chủ đích thì ghi lý do bên cạnh và để người review xác nhận.
+    examples:
+      bad: ['    <NoWarn>$(NoWarn);CS8618</NoWarn>', '    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>', '    <Nullable>disable</Nullable>']
+      good: ['    <Nullable>enable</Nullable>', '    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>']
+
+  # --- Debug / log --------------------------------------------------------------------
+  - id: csharp.debugger-break
+    category: debug
+    languages: [csharp, razor]
+    pattern: '\bDebugger\.(Break|Launch)\s*\('
+    message: Còn `Debugger.Break()` / `Debugger.Launch()`.
+    fix: Xoá trước khi commit.
+    examples:
+      bad: ['        Debugger.Break();', 'System.Diagnostics.Debugger.Launch();']
+      good: ['        if (Debugger.IsAttached) { }']
+
+  - id: csharp.console-write
+    severity: warning
+    category: debug
+    languages: [csharp, razor]
+    files: source
+    exclude: ['**/Program.cs', '**/tools/**', '**/Tools/**', '**/scripts/**', '**/*.Cli/**', '**/*Cli/**']
+    pattern: '\bConsole\.(Write|WriteLine)\s*\('
+    message: In ra console bằng `Console.WriteLine` trong code ứng dụng (không qua logger, không có mức log / ngữ cảnh).
+    fix: Dùng `ILogger<T>` của dự án.
+    examples:
+      bad: ['        Console.WriteLine($"user {id}");']
+      good: ['        _logger.LogInformation("user {Id}", id);']
+
+  - id: csharp.log-interpolation
+    severity: warning
+    category: convention
+    languages: [csharp]
+    pattern: '\.Log(Trace|Debug|Information|Warning|Error|Critical)\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*\s*,\s*)?\$@?"'
+    message: 'Message log dựng bằng chuỗi nội suy (CA2254): mất structured logging, luôn tốn công format kể cả khi mức log tắt.'
+    fix: 'Dùng template: `_logger.LogInformation("Saved {UserId}", id)`.'
+    examples:
+      bad: ['_logger.LogInformation($"Saved {id}");', '_logger.LogError(ex, $"Failed {id}");']
+      good: ['_logger.LogInformation("Saved {UserId}", id);']
+
+  - id: csharp.datetime-now
+    severity: warning
+    category: correctness
+    languages: [csharp]
+    files: source
+    pattern: '\bDateTime\.Now\b'
+    message: '`DateTime.Now` (S6563) là giờ địa phương của máy chủ: lệch khi server / container đổi múi giờ, lỗi so sánh quanh giờ chuyển mùa, khó test.'
+    fix: Dùng `DateTime.UtcNow` / `DateTimeOffset.UtcNow`, hoặc `TimeProvider` được inject (test giả được giờ).
+    examples:
+      bad: ['var created = DateTime.Now;']
+      good: ['var created = DateTime.UtcNow;', 'var now = _timeProvider.GetUtcNow();']
+
+  # --- HTTP / tài nguyên ------------------------------------------------------------
+  - id: csharp.new-http-client
+    severity: warning
+    category: performance
+    languages: [csharp]
+    files: source
+    pattern: '\bnew\s+HttpClient\s*[({]'
+    not_pattern: '\bstatic\b'
+    message: '`new HttpClient()` trong hàm: mỗi lần mở socket mới, dưới tải bị cạn port (socket exhaustion); không theo DNS đổi khi giữ lâu.'
+    fix: 'Inject `IHttpClientFactory` / typed client (`services.AddHttpClient<T>()`), hoặc dùng một `static readonly HttpClient`.'
+    examples:
+      bad: ['        using var client = new HttpClient();', '        var client = new HttpClient { BaseAddress = baseUri };']
+      good: ['    private static readonly HttpClient Client = new HttpClient();', '        var client = _httpClientFactory.CreateClient("partner");']
+
+  # --- Bảo mật ------------------------------------------------------------------------
+  # Chỉ bắt chỗ nội suy biến cục bộ / tham số (`{name}`, `{req.Code}`: chữ thường đầu). Hằng / hàm dựng đoạn
+  # SQL đặt tên PascalCase (`{ShiftCols}`, `{InScopeSql("i")}`) là quy ước phổ biến của Dapper, không bắt.
+  - id: csharp.security.sql-interpolation
+    category: security
+    languages: [csharp]
+    pattern: '\b(FromSqlRaw|ExecuteSqlRaw|ExecuteSqlRawAsync|SqlQueryRaw)\s*(<[^>]*>)?\s*\(\s*((\$@?|@\$)"[^"]*\{\s*[a-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*\s*[},:]|"[^"]*"\s*\+|string\.Format\s*\(|[A-Za-z_][A-Za-z0-9_.]*\s*\+)|\bnew\s+(Sql|Npgsql|MySql|Oracle|Sqlite|SQLite|OleDb|Odbc)Command\s*\(\s*((\$@?|@\$)"[^"]*\{\s*[a-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*\s*[},:]|"[^"]*"\s*\+|string\.Format\s*\()|\bCommandText\s*=\s*((\$@?|@\$)"[^"]*\{\s*[a-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*\s*[},:]|"[^"]*"\s*\+)|\.(Query|QueryAsync|QueryFirst|QueryFirstAsync|QueryFirstOrDefault|QueryFirstOrDefaultAsync|QuerySingle|QuerySingleAsync|QuerySingleOrDefault|QuerySingleOrDefaultAsync|Execute|ExecuteAsync|ExecuteScalar|ExecuteScalarAsync)\s*(<[^>]*>)?\s*\(\s*((\$@?|@\$)"[^"]*\{\s*[a-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*\s*[},:])'
+    message: 'SQL dựng bằng chuỗi nội suy biến / ghép chuỗi rồi chạy thô (CA2100, SCS0002, EF1002): SQL injection.'
+    fix: 'EF Core: `FromSql($"... {id}")` / `FromSqlInterpolated` / `ExecuteSql` (tự tham số hoá). ADO.NET / Dapper: placeholder `@id` + tham số.'
+    examples:
+      bad: ['var users = db.Users.FromSqlRaw($"SELECT * FROM users WHERE name = ''{name}''").ToList();', 'await db.Database.ExecuteSqlRawAsync("DELETE FROM t WHERE id = " + id);', 'using var cmd = new NpgsqlCommand($"SELECT * FROM t WHERE id = {id}", conn);', 'var rows = await conn.QueryAsync<User>($"SELECT * FROM users WHERE id = {id}");', 'cmd.CommandText = "SELECT * FROM t WHERE code = ''" + code + "''";']
+      good: ['var users = db.Users.FromSqlInterpolated($"SELECT * FROM users WHERE name = {name}").ToList();', 'await db.Database.ExecuteSqlRawAsync("DELETE FROM t WHERE id = {0}", id);', 'var rows = await conn.QueryAsync<User>("SELECT * FROM users WHERE id = @id", new { id });', 'var rows = await sql.QueryAsync($"SELECT {ShiftCols} FROM inv.shift WHERE {InScopeSql("s")} AND id = @id", new { id });']
+
+  - id: csharp.security.tls-validation-off
+    category: security
+    languages: [csharp]
+    pattern: '(ServerCertificateCustomValidationCallback|ServerCertificateValidationCallback|RemoteCertificateValidationCallback|CertificateValidationCallback)\s*\+?=.*=>\s*true\b|DangerousAcceptAnyServerCertificateValidator'
+    message: 'Tắt kiểm tra chứng chỉ TLS (CA5359, SCS0004): ai đứng giữa đường cũng đọc / sửa được dữ liệu.'
+    fix: Giữ kiểm tra mặc định; dùng CA nội bộ thì thêm vào trust store hoặc kiểm đúng thumbprint.
+    examples:
+      bad: ['handler.ServerCertificateCustomValidationCallback = (m, c, ch, e) => true;', 'ServicePointManager.ServerCertificateValidationCallback += (s, c, ch, e) => true;', 'ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator']
+      good: ['handler.ServerCertificateCustomValidationCallback = (m, c, ch, e) => c?.Thumbprint == pinned;']
+
+  - id: csharp.security.weak-hash
+    severity: warning
+    category: security
+    languages: [csharp]
+    files: source
+    pattern: '\b(MD5|SHA1)\.(Create|HashData|HashDataAsync)\b|\bnew\s+(MD5CryptoServiceProvider|SHA1CryptoServiceProvider|SHA1Managed)\b|\bHashAlgorithmName\.(MD5|SHA1)\b'
+    message: 'Băm bằng MD5 / SHA1 (CA5350, CA5351): dò ngược / tạo va chạm được. Chỉ chấp nhận cho checksum không liên quan bảo mật.'
+    fix: Mật khẩu dùng `PasswordHasher<T>` / PBKDF2 (`Rfc2898DeriveBytes.Pbkdf2`) / Argon2; token / chữ ký dùng SHA256 / HMACSHA256 trở lên.
+    examples:
+      bad: ['using var md5 = MD5.Create();', 'var h = SHA1.HashData(bytes);']
+      good: ['var h = SHA256.HashData(bytes);']
+
+  - id: csharp.security.broken-cipher
+    category: security
+    languages: [csharp]
+    files: source
+    pattern: '\b(DES|TripleDES|RC2)\.Create\s*\(|\bnew\s+(DESCryptoServiceProvider|TripleDESCryptoServiceProvider|RC2CryptoServiceProvider|RijndaelManaged)\b|\bCipherMode\.ECB\b'
+    message: Mã hoá bằng thuật toán / chế độ đã bị phá (DES, 3DES, RC2, ECB; CA5351, CA5358).
+    fix: Dùng `AesGcm` (mã hoá có xác thực), hoặc AES-CBC + HMAC; khoá và IV ngẫu nhiên bằng `RandomNumberGenerator`.
+    examples:
+      bad: ['using var des = DES.Create();', 'aes.Mode = CipherMode.ECB;']
+      good: ['using var aes = new AesGcm(key, tagSizeInBytes: 16);']
+
+  - id: csharp.security.insecure-random
+    category: security
+    languages: [csharp]
+    files: source
+    pattern: '(?i)(token|password|passwd|secret|otp|salt|nonce|apikey|api_key|resetcode|verifycode|verificationcode)[A-Za-z0-9_]*\s*=.*\b(new\s+Random\s*\(|Random\.Shared\b)|\b(new\s+Random\s*\(|Random\.Shared\b).*(token|password|secret|otp|salt|nonce)'
+    message: 'Token / mật khẩu / OTP sinh bằng `System.Random` (CA5394, SCS0005): đoán được từ vài giá trị đã thấy.'
+    fix: Dùng `RandomNumberGenerator.GetBytes(32)` / `RandomNumberGenerator.GetInt32(...)` (ít nhất 128 bit cho token).
+    examples:
+      bad: ['var otp = new Random().Next(100000, 999999).ToString();', 'var resetToken = Random.Shared.Next().ToString("x");']
+      good: ['var otp = RandomNumberGenerator.GetInt32(100000, 1000000).ToString();', 'var delay = new Random().Next(100, 500);']
+
+  - id: csharp.security.insecure-deserialization
+    category: security
+    languages: [csharp]
+    pattern: '\b(BinaryFormatter|NetDataContractSerializer|SoapFormatter|LosFormatter|ObjectStateFormatter)\b|TypeNameHandling\s*=\s*TypeNameHandling\.(All|Auto|Objects|Arrays)\b'
+    message: 'Deserialize kiểu tuỳ ý (BinaryFormatter, TypeNameHandling của Newtonsoft; CA2300, CA2326, SCS0028): dữ liệu lạ chạy được code trên server.'
+    fix: Dùng `System.Text.Json` / DTO kiểu cố định; Newtonsoft để `TypeNameHandling.None`.
+    examples:
+      bad: ['var obj = new BinaryFormatter().Deserialize(stream);', 'TypeNameHandling = TypeNameHandling.All,']
+      good: ['var obj = JsonSerializer.Deserialize<OrderDto>(json);', 'TypeNameHandling = TypeNameHandling.None,']
+
+  - id: csharp.security.connection-string-password
+    category: security
+    languages: [csharp, config, msbuild]
+    files: source
+    scope: any
+    pattern: '(?i)"[^"]*\b(server|host|data source|datasource|addr|address)\s*=[^"]*\b(password|pwd)\s*=\s*[^;"{$%<*\s][^;"]*'
+    not_pattern: '(?i)\b(password|pwd)\s*=\s*(\$\{|\{\{|%|<|\*|your|changeme|change_me|placeholder|example|xxx)'
+    message: Connection string có mật khẩu viết thẳng trong code / appsettings (S2068, SCS0015).
+    fix: Đọc từ biến môi trường / user-secrets / Secret Manager (`builder.Configuration.GetConnectionString("Default")`), không commit mật khẩu.
+    examples:
+      bad: ['"Default": "Host=db;Database=app;Username=app;Password=Sup3rS3cret"', 'var cs = "Server=.;Database=x;User Id=sa;Pwd=abc123;";']
+      good: ['"Default": "Host=db;Database=app;Username=app;Password=${DB_PASSWORD}"', '"Default": "Host=db;Database=app;Username=app"']
+
+  - id: csharp.security.shell-exec
+    category: security
+    languages: [csharp]
+    files: source
+    pattern: '\bProcess\.Start\s*\(\s*"(cmd|cmd\.exe|sh|bash|/bin/sh|/bin/bash|powershell|powershell\.exe|pwsh)"\s*,\s*(\$@?"[^"]*\{|"[^"]*"\s*\+|[A-Za-z_][A-Za-z0-9_.]*\s*[+)])'
+    message: 'Chạy lệnh qua shell với chuỗi ghép từ biến (CA3006, SCS0001): chèn lệnh.'
+    fix: Gọi thẳng chương trình bằng `ProcessStartInfo` + `ArgumentList.Add(...)` từng tham số, không qua shell.
+    examples:
+      bad: ['Process.Start("bash", $"-c convert {file}");', 'Process.Start("cmd.exe", "/c dir " + path);']
+      good: ['var psi = new ProcessStartInfo("convert"); psi.ArgumentList.Add(file);']
+
+  - id: csharp.security.cors-any-origin-credentials
+    category: security
+    languages: [csharp]
+    pattern: '\.SetIsOriginAllowed\s*\(\s*(_|[A-Za-z_][A-Za-z0-9_]*|\([^)]*\))\s*=>\s*true\s*\)'
+    message: CORS chấp nhận mọi origin (`SetIsOriginAllowed(_ => true)`); đi cùng AllowCredentials thì trang bất kỳ gọi API bằng cookie của người dùng.
+    fix: Liệt kê origin được phép (`WithOrigins(...)` lấy từ cấu hình).
+    examples:
+      bad: ['policy.SetIsOriginAllowed(_ => true).AllowCredentials();']
+      good: ['policy.WithOrigins(allowedOrigins).AllowCredentials();']
+
+  - id: csharp.security.cors-any-origin
+    severity: warning
+    category: security
+    languages: [csharp]
+    pattern: '\.AllowAnyOrigin\s*\(\s*\)'
+    message: 'CORS `AllowAnyOrigin()`: mọi trang web gọi được API (S5122).'
+    fix: Liệt kê origin được phép bằng `WithOrigins(...)`; API công khai thật sự thì ghi rõ lý do.
+    examples:
+      bad: ['policy.AllowAnyOrigin().AllowAnyHeader();']
+      good: ['policy.WithOrigins(origins).AllowAnyHeader();']
+
+  - id: csharp.security.jwt-validation-off
+    category: security
+    languages: [csharp]
+    pattern: '\b(ValidateIssuerSigningKey|ValidateLifetime|RequireSignedTokens|RequireExpirationTime)\s*=\s*false\b|\bSignatureValidator\s*=.*=>'
+    message: 'Tắt kiểm chữ ký / hạn của JWT (S5659): token giả hoặc hết hạn vẫn được nhận.'
+    fix: Giữ `ValidateIssuerSigningKey` / `ValidateLifetime` = true và cấu hình đúng khoá ký.
+    examples:
+      bad: ['    ValidateLifetime = false,', '    ValidateIssuerSigningKey = false,']
+      good: ['    ValidateLifetime = true,']
+
+  - id: csharp.security.jwt-issuer-audience-off
+    severity: warning
+    category: security
+    languages: [csharp]
+    pattern: '\b(ValidateIssuer|ValidateAudience|RequireHttpsMetadata)\s*=\s*false\b'
+    message: 'Không kiểm issuer / audience của JWT (hoặc tắt HTTPS metadata): token cấp cho dịch vụ khác cũng được nhận.'
+    fix: Bật kiểm và cấu hình `ValidIssuer` / `ValidAudience`; chỉ tắt `RequireHttpsMetadata` ở môi trường dev.
+    examples:
+      bad: ['    ValidateAudience = false,', 'options.RequireHttpsMetadata = false;']
+      good: ['    ValidateAudience = true,']
+
+  - id: csharp.security.open-redirect
+    severity: warning
+    category: security
+    languages: [csharp]
+    files: source
+    pattern: '\bRedirect\s*\(\s*(returnUrl|returnURL|redirectUrl|redirectUri|url|next|target|Request\.)'
+    not_pattern: '\bUrl\.IsLocalUrl\b'
+    message: 'Redirect tới URL lấy từ request (S5146, SCS0027): open redirect, dùng để lừa đảo đăng nhập.'
+    fix: Dùng `LocalRedirect(returnUrl)` hoặc kiểm `Url.IsLocalUrl(returnUrl)` / danh sách host được phép.
+    examples:
+      bad: ['return Redirect(returnUrl);']
+      good: ['return LocalRedirect(returnUrl);', 'if (Url.IsLocalUrl(returnUrl)) return Redirect(returnUrl);']
+
+  - id: csharp.razor.html-raw
+    severity: warning
+    category: security
+    languages: [razor]
+    scope: any
+    pattern: '\bHtml\.Raw\s*\(|\(\s*MarkupString\s*\)'
+    message: 'Xuất HTML thô trong Razor (`Html.Raw`, `(MarkupString)`): XSS nếu nội dung có phần người dùng nhập.'
+    fix: Để Razor tự encode; cần HTML thì sanitize (HtmlSanitizer) trước.
+    examples:
+      bad: ['<div>@Html.Raw(Model.Body)</div>', '@((MarkupString)comment.Text)']
+      good: ['<div>@Model.Body</div>']
+
+  # --- Test ---------------------------------------------------------------------------
+  - id: csharp.test.trivial-assertion
+    category: test-gaming
+    languages: [csharp]
+    files: test
+    pattern: '\bAssert\.(True|IsTrue|That)\s*\(\s*true\s*[,)]|\bAssert\.(False|IsFalse)\s*\(\s*false\s*[,)]|\bAssert\.Pass\s*\(|\btrue\.Should\(\)\.BeTrue\(\)'
+    message: Assertion luôn đúng, test không kiểm tra gì.
+    fix: Assert kết quả thật của code đang test.
+    examples:
+      bad: ['        Assert.True(true);', '        Assert.IsTrue(true, "ok");', '        Assert.Pass();']
+      good: ['        Assert.True(result.IsSuccess);']
+
+  - id: csharp.test.ignored
+    category: test-gaming
+    languages: [csharp]
+    files: test
+    pattern: '\bAssert\.(Ignore|Inconclusive)\s*\(|\bSkip\.(If|IfNot|Unless|When)\s*\(|\[\s*Explicit\b'
+    message: Test bị tắt / bỏ qua lúc chạy (Assert.Ignore, Assert.Inconclusive, Skip.If, [Explicit]).
+    fix: Sửa code hoặc assertion, không tắt test.
+    examples:
+      bad: ['        Assert.Ignore("flaky");', '    [Explicit]', '        Skip.If(ci, "slow");']
+      good: ['    [Fact]']
+
+  # --- Cú pháp theo version C# (LangVersion / TargetFramework của dự án) -------------
+  # Mặc định theo TargetFramework: .NET Framework / netstandard2.0 = 7.3, netcoreapp3.x = 8,
+  # net5 = 9, net6 = 10, net7 = 11, net8 = 12, net9 = 13, net10 = 14.
+  - id: csharp.compat.null-coalescing-assignment
+    category: compat
+    languages: [csharp]
+    requires: {csharp: "<8"}
+    pattern: '\?\?='
+    message: '`??=` cần C# 8; dự án dùng C# thấp hơn, không biên dịch được.'
+    fix: Viết `if (x == null) x = y;` hoặc `x = x ?? y;`.
+    examples:
+      bad: ['_cache ??= new Dictionary<string, int>();']
+      good: ['_cache = _cache ?? new Dictionary<string, int>();']
+
+  - id: csharp.compat.using-declaration
+    category: compat
+    languages: [csharp]
+    requires: {csharp: "<8"}
+    pattern: '^\s*(await\s+)?using\s+(var|[A-Z][A-Za-z0-9_.<>]*)\s+[A-Za-z_][A-Za-z0-9_]*\s*='
+    message: Khai báo `using var x = ...;` cần C# 8.
+    fix: 'Dùng khối `using (var x = ...) { ... }`.'
+    examples:
+      bad: ['        using var conn = new SqlConnection(cs);', '        await using var tx = await db.BeginTransactionAsync();']
+      good: ['        using (var conn = new SqlConnection(cs))', 'using System.Linq;']
+
+  - id: csharp.compat.switch-expression
+    category: compat
+    languages: [csharp]
+    requires: {csharp: "<8"}
+    pattern: '[A-Za-z0-9_)\]]\s+switch\s*(\{|$)'
+    message: Switch expression (`x switch { ... }`) cần C# 8.
+    fix: 'Dùng câu lệnh `switch (x) { case ...: return ...; }`.'
+    examples:
+      bad: ['        return status switch', '        var n = kind switch {']
+      good: ['        switch (status)']
+
+  - id: csharp.compat.index-range
+    category: compat
+    languages: [csharp]
+    requires: {csharp: "<8"}
+    pattern: '\[\s*\^[A-Za-z0-9_]|\[\s*[A-Za-z0-9_]*\s*\.\.\s*\^?[A-Za-z0-9_]*\s*\]'
+    message: Index / range (`a[^1]`, `a[1..3]`) cần C# 8 và .NET Core 3.0+.
+    fix: Dùng `a[a.Length - 1]`, `Substring` / `Skip().Take()`.
+    examples:
+      bad: ['var last = items[^1];', 'var head = s[..3];']
+      good: ['var last = items[items.Length - 1];']
+
+  - id: csharp.compat.record
+    category: compat
+    languages: [csharp]
+    requires: {csharp: "<9"}
+    pattern: '^\s*((public|internal|private|protected|sealed|abstract|partial|readonly|file)\s+)*record\s+(class\s+|struct\s+)?[A-Z][A-Za-z0-9_]*\s*(\(|<|\{|:|$)'
+    message: '`record` cần C# 9 (`record struct` cần C# 10).'
+    fix: Dùng class với property chỉ đọc và tự viết Equals / GetHashCode nếu cần.
+    examples:
+      bad: ['public record User(string Name, int Age);', 'public sealed record Money', 'internal record struct Point(int X, int Y);']
+      good: ['public class User', 'var record = repo.Find(id);']
+
+  - id: csharp.compat.init-accessor
+    category: compat
+    languages: [csharp]
+    requires: {csharp: "<9"}
+    pattern: '\{\s*(get\s*;\s*)?init\s*;'
+    message: Accessor `init` cần C# 9.
+    fix: Dùng `{ get; }` và gán trong constructor.
+    examples:
+      bad: ['    public string Name { get; init; }']
+      good: ['    public string Name { get; }']
+
+  - id: csharp.compat.target-typed-new
+    category: compat
+    languages: [csharp]
+    requires: {csharp: "<9"}
+    pattern: '(=|\breturn|\(|,|=>)\s*new\s*\('
+    not_pattern: '\bwhere\s+[A-Za-z_][A-Za-z0-9_]*\s*:'
+    message: '`new()` không ghi kiểu (target-typed new) cần C# 9.'
+    fix: Ghi rõ kiểu `new List<int>()`.
+    examples:
+      bad: ['    private readonly List<int> _ids = new();', '        Foo(new(1, 2));']
+      good: ['    private readonly List<int> _ids = new List<int>();', 'public T Create<T>() where T : class, new()']
+
+  - id: csharp.compat.pattern-combinators
+    category: compat
+    languages: [csharp]
+    requires: {csharp: "<9"}
+    pattern: '[A-Za-z0-9_)\]]\s+is\s+not\s+(null\b|[A-Z][A-Za-z0-9_.<>]*\s*[)&|?]|[A-Z][A-Za-z0-9_.<>]*\s+[a-z_][A-Za-z0-9_]*\s*\))|\bis\s+(<=|>=|<|>)\s*[A-Za-z0-9_\-]|[A-Za-z0-9_)\]]\s+is\s+([0-9''"\-][^\s()]*|null|[A-Z][A-Za-z0-9_.]*)\s+(or|and)\s'
+    message: Pattern `is not` / so sánh / `or` / `and` cần C# 9.
+    fix: 'Dùng `!(x is T)`, `x != null`, hoặc so sánh thường `x >= 0 && x < 10`.'
+    examples:
+      bad: ['if (user is not null)', 'if (n is >= 0 and < 10)', 'if (c is ''a'' or ''b'')']
+      good: ['if (user != null)', 'if (!(obj is User))', 'throw new KeyNotFoundException("User is not found");']
+
+  - id: csharp.compat.file-scoped-namespace
+    category: compat
+    languages: [csharp]
+    requires: {csharp: "<10"}
+    pattern: '^\s*namespace\s+[A-Za-z_][A-Za-z0-9_.]*\s*;'
+    message: Namespace theo file (`namespace X;`) cần C# 10.
+    fix: 'Dùng khối `namespace X { ... }`.'
+    examples:
+      bad: ['namespace Bsg.Mes.Api;']
+      good: ['namespace Bsg.Mes.Api']
+
+  - id: csharp.compat.global-using
+    category: compat
+    languages: [csharp]
+    requires: {csharp: "<10"}
+    pattern: '^\s*global\s+using\s'
+    message: '`global using` cần C# 10.'
+    fix: Thêm `using` ở từng file.
+    examples:
+      bad: ['global using System.Linq;']
+      good: ['using System.Linq;']
+
+  - id: csharp.compat.raw-string
+    category: compat
+    languages: [csharp]
+    requires: {csharp: "<11"}
+    pattern: '"""'
+    message: Raw string literal (`"""..."""`) cần C# 11.
+    fix: Dùng verbatim string `@"..."` (nhân đôi dấu nháy bên trong).
+    examples:
+      bad: ['var sql = """']
+      good: ['var sql = @"SELECT 1";']
+
+  - id: csharp.compat.required-member
+    category: compat
+    languages: [csharp]
+    requires: {csharp: "<11"}
+    pattern: '^\s*((public|internal|protected|private|new|virtual|override|sealed)\s+)*required\s+[A-Za-z_]'
+    message: Thành viên `required` cần C# 11 (và .NET 7+).
+    fix: Bắt buộc qua constructor.
+    examples:
+      bad: ['    public required string Name { get; set; }']
+      good: ['    public string Name { get; }']
+
+  - id: csharp.compat.list-pattern
+    category: compat
+    languages: [csharp]
+    requires: {csharp: "<11"}
+    pattern: '\bis\s+\[|\bcase\s+\['
+    message: List pattern (`is [a, ..]`) cần C# 11.
+    fix: Kiểm `Length` / `Count` và từng phần tử.
+    examples:
+      bad: ['if (args is [var first, ..])']
+      good: ['if (args.Length > 0)']
+
+  - id: csharp.compat.primary-constructor
+    category: compat
+    languages: [csharp]
+    requires: {csharp: "<12"}
+    pattern: '^\s*((public|internal|private|protected|sealed|abstract|partial|static|file|readonly)\s+)*(class|struct)\s+[A-Z][A-Za-z0-9_]*\s*(<[^>]*>)?\s*\('
+    message: Primary constructor trên class / struct cần C# 12.
+    fix: Khai báo field và constructor thường.
+    examples:
+      bad: ['public class UserService(IUserRepo repo) : IUserService', 'internal sealed class Handler<T>(ILogger<T> log)']
+      good: ['public class UserService : IUserService', 'public record User(string Name);']
+
+  - id: csharp.compat.collection-expression
+    category: compat
+    languages: [csharp]
+    requires: {csharp: "<12"}
+    pattern: '([^=!<>]=|\breturn|=>)\s*\[\s*(\]|[^\]=]*\]\s*[;,)])'
+    message: Collection expression (`[1, 2]`, `[]`) cần C# 12.
+    fix: 'Dùng `new[] { 1, 2 }`, `new List<int>()`, `Array.Empty<T>()`.'
+    examples:
+      bad: ['int[] ids = [1, 2, 3];', '        return [];', '    public List<string> Tags { get; set; } = [];']
+      good: ['int[] ids = new[] { 1, 2, 3 };', 'var x = arr[0];', '[HttpGet]']
+
+  - id: csharp.compat.params-collection
+    category: compat
+    languages: [csharp]
+    requires: {csharp: "<13"}
+    pattern: '\bparams\s+(ReadOnlySpan|Span|IEnumerable|IReadOnlyList|IReadOnlyCollection|List|IList|ICollection)\s*<'
+    message: '`params` kiểu khác mảng (Span, IEnumerable...) cần C# 13.'
+    fix: Dùng `params T[]`.
+    examples:
+      bad: ['public void Log(params ReadOnlySpan<string> parts)']
+      good: ['public void Log(params string[] parts)']
+
+  - id: csharp.compat.field-keyword
+    category: compat
+    languages: [csharp]
+    requires: {csharp: "<14"}
+    pattern: '\b(get|set|init)\s*(=>|\{)[^;]*\bfield\b\s*[;=?.)]'
+    message: Từ khoá `field` trong accessor cần C# 14.
+    fix: Khai báo backing field riêng.
+    examples:
+      bad: ['    public string Name { get; set => field = value.Trim(); }']
+      good: ['    public string Name { get => _name; set => _name = value.Trim(); }']

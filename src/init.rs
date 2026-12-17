@@ -265,7 +265,20 @@ const MANIFESTS: &[&str] = &[
     "pyproject.toml",
     "requirements.txt",
     "composer.json",
+    "global.json",
+    "Cargo.toml",
+    "Cargo.lock",
 ];
+
+/// File solution .NET: project nằm dưới thư mục có solution thuộc workspace của solution đó (version
+/// lấy thấp nhất trong các project solution liệt kê), không tách mỗi project thành một workspace.
+fn is_solution(name: &str) -> bool {
+    name.ends_with(".sln") || name.ends_with(".slnx")
+}
+
+fn is_manifest(name: &str) -> bool {
+    MANIFESTS.contains(&name) || is_solution(name) || name.ends_with(".csproj")
+}
 
 /// Workspace tự nhận diện: thư mục (rỗng = gốc), số file theo module (xếp giảm dần), file khai báo tìm thấy.
 pub struct Detected {
@@ -274,22 +287,58 @@ pub struct Detected {
     pub manifests: Vec<String>,
 }
 
+/// Cargo.toml có bảng `[workspace]`: crate thành viên nằm dưới nó thuộc workspace đó (cargo chạy từ gốc
+/// workspace, đường dẫn trong đầu ra clippy tính từ gốc).
+fn is_cargo_workspace(root: &Path, rel: &str) -> Result<bool> {
+    let text = std::fs::read_to_string(root.join(rel)).with_context(|| format!("đọc {rel}"))?;
+    Ok(text.lines().any(|l| {
+        l.trim_start().starts_with("[workspace]") || l.trim_start().starts_with("[workspace.")
+    }))
+}
+
 /// Tìm workspace theo file khai báo dự án; mỗi file nguồn thuộc workspace sâu nhất chứa nó.
 pub fn detect_workspaces(root: &Path) -> Result<Vec<Detected>> {
     let engine = Engine::load_with(root, Config::default())?;
     let files = engine.all_files()?;
     let mut dirs = std::collections::BTreeSet::from([String::new()]);
     let mut manifests: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut group_dirs = std::collections::BTreeSet::new();
+    let mut project_dirs = Vec::new();
     for f in &files {
         let (dir, name) = f.rsplit_once('/').unwrap_or(("", f.as_str()));
-        if MANIFESTS.contains(&name) {
-            dirs.insert(dir.to_string());
-            manifests
-                .entry(dir.to_string())
-                .or_default()
-                .push(name.to_string());
+        if !is_manifest(name) {
+            continue;
+        }
+        manifests
+            .entry(dir.to_string())
+            .or_default()
+            .push(name.to_string());
+        if name.ends_with(".csproj") || name == "Cargo.toml" || name == "Cargo.lock" {
+            if name == "Cargo.toml" && is_cargo_workspace(root, f)? {
+                group_dirs.insert(dir.to_string());
+                dirs.insert(dir.to_string());
+            } else {
+                project_dirs.push(dir.to_string());
+            }
+            continue;
+        }
+        if is_solution(name) {
+            group_dirs.insert(dir.to_string());
+        }
+        dirs.insert(dir.to_string());
+    }
+    // Project .NET dưới thư mục có solution, crate dưới Cargo workspace: thuộc workspace đó.
+    let grouped = |d: &str| {
+        group_dirs
+            .iter()
+            .any(|s| s.is_empty() || d == s || d.starts_with(&format!("{s}/")))
+    };
+    for d in project_dirs {
+        if !grouped(&d) {
+            dirs.insert(d);
         }
     }
+    manifests.retain(|d, _| dirs.contains(d));
     let mut deepest_first: Vec<&String> = dirs.iter().collect();
     deepest_first.sort_by_key(|d| std::cmp::Reverse(d.len()));
     let mut counts: BTreeMap<&str, BTreeMap<&'static str, usize>> = BTreeMap::new();
@@ -489,6 +538,45 @@ fn suggest_linters(versions: &BTreeMap<String, String>) -> Vec<SuggestedLinter> 
             "golangci-lint",
             &["golangci-lint", "run", "./..."],
             &["**/*.go"],
+            false,
+        ));
+    }
+    if has("dotnet") || has("netstandard") || has("csharp") || has("dotnet-framework") {
+        // `dotnet build` in lỗi biên dịch + cảnh báo analyzer dạng MSBuild `file(dòng,cột): warning
+        // CODE: ...`; nhận project / solution chứ không nhận file nên chạy cả workspace, aiguard
+        // lọc lại dòng mới. `-clp:NoSummary`: không in lại danh sách lỗi ở cuối.
+        let mut l = s(
+            "dotnet-build",
+            &["dotnet", "build", "-nologo", "-v:q", "-clp:NoSummary"],
+            &[
+                "**/*.cs",
+                "**/*.cshtml",
+                "**/*.razor",
+                "**/*.csproj",
+                "**/*.props",
+            ],
+            false,
+        );
+        if !has("dotnet") && !has("netstandard") && has("dotnet-framework") {
+            l.needs = Some(
+                "dự án .NET Framework: project kiểu cũ (không phải SDK-style) cần MSBuild của Visual Studio; đổi run thành [msbuild, -nologo, -v:q, -clp:NoSummary] nếu `dotnet build` không chạy được, rồi bật",
+            );
+        }
+        out.push(l);
+    }
+    if has("rust") || has("edition") {
+        // `--message-format=short` in `file:dòng:cột: warning: ...`; cargo nhận package chứ không nhận
+        // file nên chạy cả workspace, aiguard lọc lại dòng mới.
+        out.push(s(
+            "clippy",
+            &[
+                "cargo",
+                "clippy",
+                "--quiet",
+                "--all-targets",
+                "--message-format=short",
+            ],
+            &["**/*.rs", "**/Cargo.toml"],
             false,
         ));
     }
@@ -773,6 +861,17 @@ mod tests {
         assert!(!cfg.linters[2].append_files);
         let (y, notes) = yaml_linters("", &BTreeMap::new(), &|_: &str| true).unwrap();
         assert!(y.is_empty() && notes.is_empty());
+        // .NET: `dotnet build` chạy theo project / solution (không truyền file); máy không có
+        // `dotnet` thì ghi dạng comment.
+        let v: BTreeMap<String, String> = [("dotnet".to_string(), "8.0".to_string())].into();
+        let (y, _) = yaml_linters("app/backend", &v, &|_: &str| false).unwrap();
+        assert!(
+            y.contains("# - name: dotnet-build") && y.contains("#   append_files: false"),
+            "{y}"
+        );
+        let (y, _) = yaml_linters("app/backend", &v, &|p: &str| p == "dotnet").unwrap();
+        let cfg: Config = serde_yaml::from_str(&format!("linters:\n{y}")).unwrap();
+        assert_eq!(cfg.linters[0].run[..2], ["dotnet", "build"]);
     }
 
     #[test]
@@ -926,6 +1025,118 @@ mod tests {
             vec!["ruby.compat.safe-navigation"]
         );
         assert!(ids("api/app/b.rb", "x = u&.name\n").is_empty());
+    }
+
+    #[cfg(all(feature = "csharp", feature = "javascript"))]
+    #[test]
+    fn init_tim_workspace_dotnet_theo_solution() {
+        let d = tempfile::tempdir().unwrap();
+        let w = |rel: &str, body: &str| {
+            let p = d.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        let csproj = |tfm: &str| {
+            format!(
+                "<Project Sdk=\"Microsoft.NET.Sdk.Web\">\n  <PropertyGroup>\n    <TargetFramework>{tfm}</TargetFramework>\n  </PropertyGroup>\n</Project>\n"
+            )
+        };
+        w(
+            "app/backend/App.sln",
+            "Microsoft Visual Studio Solution File, Format Version 12.00\nProject(\"{X}\") = \"Api\", \"src\\Api\\Api.csproj\", \"{1}\"\nEndProject\nProject(\"{X}\") = \"Old\", \"src\\Old\\Old.csproj\", \"{2}\"\nEndProject\n",
+        );
+        w("app/backend/src/Api/Api.csproj", &csproj("net8.0"));
+        w("app/backend/src/Api/Program.cs", "x\n");
+        w("app/backend/src/Old/Old.csproj", &csproj("net6.0"));
+        w("app/backend/src/Old/A.cs", "x\n");
+        // Project không thuộc solution nào: workspace riêng.
+        w("tools/Gen/Gen.csproj", &csproj("net9.0"));
+        w("tools/Gen/Gen.cs", "x\n");
+        w(
+            "app/frontend/package.json",
+            r#"{"dependencies": {"vue": "^3.4.0"}}"#,
+        );
+        w("app/frontend/src/a.ts", "x\n");
+        let found: Vec<(String, Vec<&str>)> = detect_workspaces(d.path())
+            .unwrap()
+            .into_iter()
+            .map(|w| (w.path, w.modules.into_iter().map(|(m, _)| m).collect()))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                (String::new(), vec![]),
+                ("app/backend".into(), vec!["csharp"]),
+                ("app/frontend".into(), vec!["javascript"]),
+                ("tools/Gen".into(), vec!["csharp"]),
+            ]
+        );
+        let opts = Options {
+            git_hook: false,
+            claude: false,
+            languages: None,
+            ask: false,
+        };
+        let mut no_ask = |_: &str| -> Result<String> { panic!("không được hỏi") };
+        init(d.path(), &opts, &mut no_ask).unwrap();
+        let cfg = std::fs::read_to_string(d.path().join(".aiguard.yml")).unwrap();
+        // Version thấp nhất trong các project của solution: net6.0 = C# 10.
+        assert!(
+            cfg.contains("  - path: \"app/backend\"\n    languages: [csharp]\n    versions: {aspnetcore: \"6.0\", csharp: \"10.0\", dotnet: \"6.0\"}"),
+            "{cfg}"
+        );
+        let e = crate::engine::Engine::load(d.path()).unwrap();
+        let ids = |rel: &str, t: &str| -> Vec<String> {
+            e.scan_text(rel, t, crate::rule::Stage::Ci)
+                .into_iter()
+                .map(|f| f.rule_id)
+                .collect()
+        };
+        assert_eq!(
+            ids("app/backend/src/Api/A.cs", "int[] ids = [1, 2];\n"),
+            vec!["csharp.compat.collection-expression"]
+        );
+        assert!(ids("tools/Gen/B.cs", "int[] ids = [1, 2];\n").is_empty());
+    }
+
+    #[cfg(feature = "rust")]
+    #[test]
+    fn init_cargo_workspace_gom_crate_thanh_vien() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join(".git")).unwrap();
+        let w = |rel: &str, body: &str| {
+            let p = d.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        w(
+            "svc/Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nedition = \"2021\"\nrust-version = \"1.70\"\n",
+        );
+        w("svc/Cargo.lock", "version = 3\n");
+        w(
+            "svc/crates/a/Cargo.toml",
+            "[package]\nname = \"a\"\nedition.workspace = true\nrust-version.workspace = true\n",
+        );
+        w("svc/crates/a/src/lib.rs", "pub fn f() {}\n");
+        w(
+            "tool/Cargo.toml",
+            "[package]\nname = \"tool\"\nedition = \"2024\"\n",
+        );
+        w("tool/src/main.rs", "fn main() {}\n");
+        let found: Vec<String> = detect_workspaces(d.path())
+            .unwrap()
+            .into_iter()
+            .map(|w| w.path)
+            .collect();
+        assert_eq!(found, vec!["", "svc", "tool"]);
+        let (v, _) = detect_versions(&d.path().join("svc"), &["rust"]).unwrap();
+        assert_eq!(v.get("rust").map(String::as_str), Some("1.70"));
+        let (y, _) = yaml_linters("svc", &v, &|_: &str| false).unwrap();
+        assert!(
+            y.contains("# - name: clippy") && y.contains("--message-format=short"),
+            "{y}"
+        );
     }
 
     #[test]

@@ -41,6 +41,7 @@ pub fn new_def(id: String, pattern: String, message: String) -> RuleDef {
         stages: vec![Stage::Edit, Stage::Session, Stage::Commit, Stage::Ci],
         pattern,
         not_pattern: None,
+        not_before: None,
         message,
         fix: None,
         examples: Examples::default(),

@@ -203,7 +203,7 @@ aiguard baseline            # khoá nợ cũ (cho `check --all` / CI)
 
 | File | Nội dung |
 |---|---|
-| `.aiguard.yml` | `languages:` (bạn xác nhận), `versions:` (tự đọc từ `.ruby-version`, `Gemfile.lock`, `package.json`, `go.mod`, `pyproject.toml`, `composer.json`) |
+| `.aiguard.yml` | `languages:` (bạn xác nhận), `versions:` (tự đọc từ `.ruby-version`, `Gemfile.lock`, `package.json`, `go.mod`, `pyproject.toml`, `composer.json`, `*.csproj` / `*.sln` / `Directory.Build.props` / `global.json`, `Cargo.toml` / `rust-toolchain.toml`) |
 | `.aiguard/rules/project.yml` | Luật riêng của dự án |
 | `.mcp.json` | MCP server `aiguard serve` |
 | `.claude/settings.json` | Hook `PreToolUse`, `PostToolUse`, `Stop` + `permissions.ask` cho `aiguard_promote_rule` (gộp, không ghi đè cấu hình đang có) |
@@ -213,13 +213,31 @@ aiguard baseline            # khoá nợ cũ (cho `check --all` / CI)
 
 Không chạy trong terminal (CI, AI chạy hộ): `aiguard init --languages ruby,javascript` hoặc `--yes`.
 
+### Module ngôn ngữ
+
+| Module | File | Version đọc từ |
+|---|---|---|
+| `ruby` | `.rb`, `.erb`, `Gemfile`... | `.ruby-version`, `Gemfile.lock` (Rails, rubocop, ccru) |
+| `javascript` | `.js`, `.ts`, `.vue`... | `.nvmrc`, `package.json` (TypeScript, Vue, ESLint...) |
+| `python` | `.py` | `pyproject.toml`, `.python-version`... |
+| `go` | `.go` | `go.mod`, cấu hình golangci-lint |
+| `php` | `.php` | `composer.json` |
+| `csharp` | `.cs`, `.cshtml`, `.razor`, `.csproj` / `.props` | TargetFramework / LangVersion (`*.csproj`, `Directory.Build.props`), SDK (`global.json`), EF Core / ASP.NET Core / xUnit... |
+| `rust` | `.rs` | `rust-version` / `edition` (Cargo.toml, cả `[workspace.package]`), `rust-toolchain.toml` |
+
+Luật cú pháp theo version chạy khi biết version: C# theo LangVersion, không ghi thì version mặc định của
+TargetFramework (net8.0 = C# 12, .NET Framework / netstandard2.0 = C# 7.3); `LangVersion` `latest` mà không có
+`global.json` thì không đoán. Rust theo `rust-version` (MSRV), không có thì theo `rust-toolchain.toml`.
+
 ### Nhiều ngôn ngữ, monorepo
 
 - Nhiều ngôn ngữ chung một gốc: `languages: [ruby, javascript]`. Mỗi file chỉ chịu luật của đúng ngôn ngữ của nó
   (theo đuôi file); luật chung áp mọi file.
 - Monorepo, mỗi thư mục một version: `init` tìm thư mục có `Gemfile.lock`, `package.json`, `go.mod`,
-  `pyproject.toml`, `composer.json`... (bỏ qua `node_modules`, `vendor`) và ghi thành `workspaces:`. Mỗi file thuộc
-  workspace sâu nhất chứa nó; file ngoài mọi workspace dùng cấu hình gốc.
+  `pyproject.toml`, `composer.json`, `*.sln`, `*.csproj`, `global.json`, `Cargo.toml`... (bỏ qua `node_modules`,
+  `vendor`) và ghi thành `workspaces:`. Mỗi file thuộc workspace sâu nhất chứa nó; file ngoài mọi workspace dùng cấu
+  hình gốc. Project .NET nằm dưới thư mục có `*.sln` thuộc workspace của solution (version lấy thấp nhất trong các
+  project); crate nằm dưới Cargo.toml có `[workspace]` thuộc workspace đó.
 
 ```yaml
 languages: [javascript]
@@ -319,7 +337,9 @@ checkpoints:
       miss: ['app/models/user.rb']
 ```
 
-Linter CI (`init` tự thêm nếu thấy tool; đầu ra phải có dạng `file:dòng[:cột]: thông báo`):
+Linter CI (`init` tự thêm nếu thấy tool; đầu ra phải có dạng `file:dòng[:cột]: thông báo`, hoặc dạng MSBuild
+`file(dòng,cột): warning|error MÃ: thông báo` của `dotnet build`). .NET: `dotnet build -nologo -v:q -clp:NoSummary`;
+Rust: `cargo clippy --quiet --all-targets --message-format=short`; cả hai chạy theo project nên `append_files: false`:
 
 ```yaml
 linters:
@@ -338,7 +358,7 @@ lỗi mà không in dòng nào thuộc file đang lint thì là lỗi `linter.<t
 của chính dự án (`.rubocop.yml`, `.eslintrc.js`...) như CI. `aiguard check --base origin/master` lint mọi thay đổi
 của nhánh so với điểm rẽ nhánh, như CI chỉ lint phần mới của PR.
 
-Ngôn ngữ chưa có module (Rust, Java...) vẫn có luật chung, checkpoint review và `linters` tự khai báo.
+Ngôn ngữ chưa có module (Java, Kotlin...) vẫn có luật chung, checkpoint review và `linters` tự khai báo.
 
 Tắt hẳn câu hỏi ở hook Stop: `review_on_stop: false`; tắt một checkpoint: `severity: {review.cache: off}`.
 
