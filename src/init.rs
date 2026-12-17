@@ -304,7 +304,15 @@ fn detect_versions(
             found.insert(k.to_string(), v);
         }
         for r in crate::rule::parse_file(m.rules, m.id)? {
-            needed.extend(r.def.requires.keys().cloned());
+            // `>=0` = chỉ cần dự án có tool đó (eslint, ccru...): không có thì luật không chạy là
+            // đúng, không phải thiếu version cần điền tay.
+            needed.extend(
+                r.def
+                    .requires
+                    .iter()
+                    .filter(|(_, v)| v.split_whitespace().collect::<String>() != ">=0")
+                    .map(|(k, _)| k.clone()),
+            );
         }
     }
     let missing = needed
