@@ -8,10 +8,11 @@
 use crate::engine::{Engine, Source, decode};
 use crate::finding::Severity;
 use crate::rule::Stage;
-use crate::{lang, promote, report};
+use crate::{git, lang, promote, report};
 use anyhow::{Context, Result, bail};
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -38,13 +39,16 @@ fn tools() -> Value {
         {
             "name": "codeguard_check_changes",
             "description": "Kiểm tra mọi file đã đổi so với HEAD. Gọi trước khi báo hoàn thành.",
-            "inputSchema": {"type": "object", "properties": {}}
+            "inputSchema": {"type": "object", "properties": {
+                "repo": {"type": "string", "description": "Một đường dẫn nằm trong repo cần kiểm (tuyệt đối, hoặc tương đối từ thư mục Claude chạy). Bỏ trống: repo nơi Claude chạy."}
+            }}
         },
         {
             "name": "codeguard_review",
             "description": "Câu hỏi review theo vùng rủi ro mà diff chạm tới (endpoint, code dùng chung, migration, fallback, gọi ngoài, cache, test, lockfile, hạ tầng). Dùng trước khi báo hoàn thành và khi review PR (truyền base, ví dụ origin/main).",
             "inputSchema": {"type": "object", "properties": {
-                "base": {"type": "string", "description": "Ref gốc để so như diff của PR. Bỏ trống: working tree so với HEAD."}
+                "base": {"type": "string", "description": "Ref gốc để so như diff của PR. Bỏ trống: working tree so với HEAD."},
+                "repo": {"type": "string", "description": "Một đường dẫn nằm trong repo cần kiểm (tuyệt đối, hoặc tương đối từ thư mục Claude chạy). Bỏ trống: repo nơi Claude chạy."}
             }}
         },
         {
@@ -69,7 +73,8 @@ fn tools() -> Value {
                 "query": {"type": "string"},
                 "regex": {"type": "boolean", "description": "true = query là regex (cú pháp Rust). Mặc định tìm chuỗi thường."},
                 "path": {"type": "string", "description": "Chỉ tìm trong thư mục / file này."},
-                "limit": {"type": "integer", "description": "Số kết quả tối đa (mặc định 50, tối đa 400)."}
+                "limit": {"type": "integer", "description": "Số kết quả tối đa (mặc định 50, tối đa 400)."},
+                "repo": {"type": "string", "description": "Một đường dẫn nằm trong repo cần kiểm (tuyệt đối, hoặc tương đối từ thư mục Claude chạy). Bỏ trống: repo nơi Claude chạy."}
             }}
         },
         {
@@ -90,7 +95,8 @@ fn tools() -> Value {
                 "bad_examples": {"type": "array", "items": {"type": "string"}},
                 "good_examples": {"type": "array", "items": {"type": "string"}},
                 "requires": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Điều kiện version, ví dụ {\"rails\": \">=7\"}."},
-                "dry_run": {"type": "boolean", "description": "true = chỉ chạy thử, không ghi file."}
+                "dry_run": {"type": "boolean", "description": "true = chỉ chạy thử, không ghi file."},
+                "repo": {"type": "string", "description": "Một đường dẫn nằm trong repo cần kiểm (tuyệt đối, hoặc tương đối từ thư mục Claude chạy). Bỏ trống: repo nơi Claude chạy."}
             }}
         }
     ])
@@ -143,32 +149,70 @@ fn stamp(root: &Path) -> Result<Stamp> {
 }
 
 pub struct Server {
+    /// Thư mục Claude chạy (gốc repo nếu nằm trong repo): đường dẫn tương đối tính từ đây.
     root: PathBuf,
-    cache: Option<(Stamp, Engine)>,
+    /// Engine theo từng repo. Một server đăng ký ở mức user phục vụ mọi repo trên máy.
+    cache: HashMap<PathBuf, (Stamp, Engine)>,
 }
 
 impl Server {
     pub fn new(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
-            cache: None,
+            cache: HashMap::new(),
         }
     }
 
-    fn engine(&mut self) -> Result<&Engine> {
-        let now = stamp(&self.root)?;
-        if self.cache.as_ref().is_none_or(|(s, _)| *s != now) {
-            self.cache = Some((now, Engine::load(&self.root)?));
+    /// Repo chứa đường dẫn mà tool nhắc tới (`path`, hoặc `repo` cho tool không có `path`);
+    /// không nhắc tới đường dẫn nào thì là thư mục Claude chạy.
+    fn root_for(&self, a: &Value) -> Result<PathBuf> {
+        let raw = match str_arg(a, "path")? {
+            Some(p) if !p.is_empty() => p,
+            _ => match str_arg(a, "repo")? {
+                Some(p) if !p.is_empty() => p,
+                _ => return Ok(self.root.clone()),
+            },
+        };
+        let raw = crate::engine::expand_home(&raw);
+        let abs = crate::engine::resolve(&self.root.join(raw));
+        // Đường dẫn có thể chưa tồn tại (file sắp tạo): lấy thư mục gần nhất có thật.
+        let mut dir = Some(abs.as_path());
+        while let Some(d) = dir {
+            if d.is_dir() {
+                return Ok(git::toplevel(d)?.unwrap_or_else(|| self.root.clone()));
+            }
+            dir = d.parent();
         }
-        Ok(&self.cache.as_ref().expect("vừa nạp").1)
+        Ok(self.root.clone())
+    }
+
+    fn engine(&mut self, root: &Path) -> Result<&Engine> {
+        let now = stamp(root)?;
+        if self.cache.get(root).is_none_or(|(s, _)| *s != now) {
+            let engine = Engine::load(root)?;
+            self.cache.insert(root.to_path_buf(), (now, engine));
+        }
+        Ok(&self.cache[root].1)
     }
 
     fn call_tool(&mut self, name: &str, a: &Value) -> Result<String> {
-        let engine = self.engine()?;
+        let root = self.root_for(a)?;
+        if matches!(name, "codeguard_check_changes" | "codeguard_review")
+            && git::toplevel(&root)?.is_none()
+        {
+            bail!(
+                "{} không phải repo git: truyền `repo` là một đường dẫn trong repo cần kiểm",
+                root.display()
+            );
+        }
+        // Đường dẫn tương đối tính từ thư mục Claude chạy, không phải từ gốc repo tìm được.
+        let base = self.root.clone();
+        let engine = self.engine(&root)?;
         let rel_of = |key: &str| -> Result<String> {
             let p = required(a, key)?;
+            let abs = base.join(crate::engine::expand_home(&p));
             engine
-                .relative(&p)
+                .relative(&abs.to_string_lossy())
                 .with_context(|| format!("`{p}` nằm ngoài repo {}", engine.root.display()))
         };
         match name {
@@ -630,6 +674,45 @@ mod tests {
         );
         let (_, text) = call(&mut s, "codeguard_check_changes", json!({}));
         assert!(text.contains("ruby.debugger"), "{text}");
+    }
+
+    /// Server đăng ký ở mức user, Claude chạy ở thư mục cha của nhiều repo: mỗi lời gọi dùng repo
+    /// chứa đường dẫn được nhắc tới, với cấu hình của repo đó.
+    #[test]
+    fn mot_server_phuc_vu_nhieu_repo() {
+        let parent = tempfile::tempdir().unwrap();
+        for (name, cfg) in [
+            ("a", "version: 1\nlanguages: [ruby]\n"),
+            (
+                "b",
+                "version: 1\nlanguages: [ruby]\nseverity: {ruby.debugger: off}\n",
+            ),
+        ] {
+            let r = parent.path().join(name);
+            std::fs::create_dir_all(&r).unwrap();
+            git(&r, &["init", "-q"]);
+            git(&r, &["config", "user.email", "t@t"]);
+            git(&r, &["config", "user.name", "t"]);
+            std::fs::write(r.join(".codeguard.yml"), cfg).unwrap();
+            std::fs::write(r.join("x.rb"), "class X\n  def go\n  end\nend\n").unwrap();
+            git(&r, &["add", "."]);
+            git(&r, &["commit", "-qm", "i"]);
+            std::fs::write(r.join("x.rb"), "binding.pry\n").unwrap();
+        }
+        let mut s = Server::new(parent.path());
+        let (err, text) = call(&mut s, "codeguard_check_file", json!({"path": "a/x.rb"}));
+        assert!(!err && text.contains("ruby.debugger"), "{text}");
+        // Repo b tắt luật đó: cấu hình của đúng repo được dùng.
+        let (err, text) = call(&mut s, "codeguard_check_file", json!({"path": "b/x.rb"}));
+        assert!(!err && !text.contains("ruby.debugger"), "{text}");
+        let abs = parent.path().join("a").to_string_lossy().into_owned();
+        let (err, text) = call(&mut s, "codeguard_check_changes", json!({"repo": abs}));
+        assert!(!err && text.contains("ruby.debugger"), "{text}");
+        // File sắp tạo (chưa có) vẫn tìm được repo theo thư mục cha.
+        let (err, text) = call(&mut s, "codeguard_rules", json!({"path": "a/app/new.rb"}));
+        assert!(!err && text.contains("ruby."), "{text}");
+        // Ngoài mọi repo: báo lỗi, không đọc.
+        assert!(call(&mut s, "codeguard_outline", json!({"path": "/etc/hosts"})).0);
     }
 
     #[test]
