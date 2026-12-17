@@ -13,6 +13,14 @@ pub struct Options {
     pub mcp: bool,
     pub hooks: bool,
     pub uninstall: bool,
+    /// Sau khi cập nhật: chỉ làm mới phần đã cài (hook có sẵn, MCP đã đăng ký), không thêm phần mới.
+    pub refresh: bool,
+}
+
+/// settings đã có hook codeguard chưa.
+fn has_codeguard_hooks(settings: &Value) -> bool {
+    let mut probe = settings.clone();
+    remove_claude_hooks(&mut probe)
 }
 
 fn home() -> Result<PathBuf> {
@@ -73,8 +81,11 @@ fn mcp_add_command(prog: &str) -> String {
     )
 }
 
-fn setup_mcp(prog: &str, log: &mut Vec<String>) -> Result<()> {
+fn setup_mcp(prog: &str, refresh: bool, log: &mut Vec<String>) -> Result<()> {
     let Some(get) = claude(&["mcp", "get", "codeguard"])? else {
+        if refresh {
+            return Ok(());
+        }
         log.push(format!(
             "không thấy lệnh `claude` trong PATH: tự chạy `{}`",
             mcp_add_command(prog)
@@ -84,6 +95,9 @@ fn setup_mcp(prog: &str, log: &mut Vec<String>) -> Result<()> {
     let current = String::from_utf8_lossy(&get.stdout).into_owned();
     if get.status.success() && current.contains(prog) && current.contains("serve") {
         log.push("MCP server codeguard đã đăng ký (mức user), giữ nguyên".into());
+        return Ok(());
+    }
+    if refresh && !get.status.success() {
         return Ok(());
     }
     if get.status.success() {
@@ -147,10 +161,13 @@ pub fn setup(opts: &Options) -> Result<Vec<String>> {
         return Ok(log);
     }
     if opts.mcp {
-        setup_mcp(&prog, &mut log)?;
+        setup_mcp(&prog, opts.refresh, &mut log)?;
     }
     if opts.hooks {
         let mut s = read_json(&settings_path)?;
+        if opts.refresh && !has_codeguard_hooks(&s) {
+            return Ok(log);
+        }
         let hooks = merge_claude_hooks(&mut s, &prog)?;
         let ask = merge_ask_permissions(&mut s)?;
         if hooks || ask {

@@ -3231,6 +3231,7 @@ fn check_self(args: &[String]) -> Option<Verdict> {
     let why = match first_arg(args)? {
         "init" => "`codeguard init` ghi đè cấu hình guard",
         "setup" => "`codeguard setup` sửa hook / MCP của Claude Code",
+        "update" if !has(args, "--check") => "`codeguard update` thay binary của guard",
         "baseline" if has(args, "--allow-grow") => {
             "`codeguard baseline --allow-grow` khoá vi phạm mới thành nợ cũ"
         }
@@ -3671,6 +3672,7 @@ mod tests {
             ),
             ("codeguard init", "guard.self-modify"),
             ("codeguard setup --uninstall", "guard.self-modify"),
+            ("codeguard update", "guard.self-modify"),
             (
                 "claude mcp remove --scope user codeguard",
                 "guard.self-modify",

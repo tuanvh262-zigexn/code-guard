@@ -483,3 +483,46 @@ fn setup_cam_mcp_va_hook_muc_user_va_go_duoc() {
     assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 1);
     assert!(s["hooks"]["PreToolUse"].as_array().unwrap().is_empty());
 }
+
+/// `setup --refresh` (chạy sau `update`): không thêm gì khi người dùng chưa cài, làm mới khi đã cài.
+#[cfg(unix)]
+#[test]
+fn setup_refresh_chi_lam_moi_phan_da_cai() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_codeguard"))
+            .args(args)
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", text(&o));
+    };
+    write(home.path(), ".claude/settings.json", r#"{"model": "x"}"#);
+    run(&["setup", "--refresh"]);
+    let s = std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap();
+    assert!(!s.contains("codeguard"), "{s}");
+    // Đã có hook bản cũ (thiếu SessionStart, matcher thiếu Read): làm mới.
+    write(
+        home.path(),
+        ".claude/settings.json",
+        r#"{"hooks": {"PreToolUse": [{"matcher": "Bash|Write", "hooks": [{"type": "command", "command": "codeguard hook pre-tool-use"}]}]}}"#,
+    );
+    run(&["setup", "--refresh"]);
+    let s: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        s["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with("hook session-start")
+    );
+    assert_eq!(
+        s["hooks"]["PreToolUse"][0]["matcher"],
+        "Bash|Read|Write|Edit|MultiEdit|NotebookEdit"
+    );
+    assert_eq!(s["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+}

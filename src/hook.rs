@@ -17,10 +17,20 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Event {
+    SessionStart,
     PreToolUse,
     PostToolUse,
     Stop,
 }
+
+/// Hướng dẫn bắt buộc cho AI: nạp vào đầu mỗi phiên (hook SessionStart) và gửi kèm MCP server
+/// (`instructions`). Claude Code cắt hướng dẫn MCP ở 4.096 ký tự: giữ ngắn.
+pub const GUIDANCE: &str = "codeguard đang bật trên máy này (lớp chắn cho code AI viết). BẮT BUỘC:
+1. Trước khi tạo / sửa một file code: gọi MCP `codeguard_rules` với `path` của file đó, viết theo các luật trả về.
+2. Tìm hiểu code: dùng `codeguard_outline` (mục lục file / thư mục kèm số dòng) và `codeguard_search` trước, rồi đọc đúng đoạn cần bằng `codeguard_read_symbol` hoặc Read có `offset` / `limit`. Không Read nguyên một file code lớn (hook sẽ chặn).
+3. Trước khi báo xong: gọi `codeguard_check_changes` và `codeguard_review`; sửa hết lỗi, trả lời từng câu review bằng cách đọc code thật.
+4. Bị codeguard chặn thì sửa code theo gợi ý. Không thêm `codeguard-allow`, không sửa `.codeguard.yml` / hook / cấu hình Claude Code để né.
+Claude chạy ở thư mục cha của nhiều repo: truyền `repo` (một đường dẫn trong repo) cho `codeguard_check_changes` / `codeguard_review`.";
 
 const FILE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
 
@@ -63,6 +73,8 @@ pub fn run(event: Event, input: &Value) -> Result<String> {
     let tool = str_field(input, "tool_name");
     let file = target_file(input).filter(|_| FILE_TOOLS.contains(&tool));
     let out = match (event, file) {
+        (Event::SessionStart, _) => session_start(),
+        (Event::PreToolUse, None) if tool == "Read" => pre_read(input, &cwd),
         (Event::Stop, _) => match stop(&cwd, input) {
             Ok(v) => v,
             // Lỗi khi kiểm (git hỏng...) không được thành "không có vi phạm": chặn một lần để AI
@@ -92,6 +104,58 @@ pub fn run(event: Event, input: &Value) -> Result<String> {
         _ => None,
     };
     Ok(out.map(|v| v.to_string()).unwrap_or_default())
+}
+
+fn session_start() -> Option<Value> {
+    let mut context = GUIDANCE.to_string();
+    if let Some(n) = crate::update::notice() {
+        context.push_str("\n\n");
+        context.push_str(&n);
+    }
+    Some(json!({
+        "hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": context,
+        }
+    }))
+}
+
+/// Read nguyên một file code lớn (không `offset` / `limit`) thì chặn, chỉ cách xem outline rồi đọc
+/// đúng đoạn cần. Đây là để tiết kiệm token, không phải lớp bảo mật: có lỗi gì (không đọc được
+/// cấu hình, file) thì cho đọc.
+fn pre_read(input: &Value, cwd: &Path) -> Option<Value> {
+    let ti = input.get("tool_input")?;
+    if ti.get("offset").is_some_and(|v| !v.is_null())
+        || ti.get("limit").is_some_and(|v| !v.is_null())
+    {
+        return None;
+    }
+    let raw = ti.get("file_path").and_then(Value::as_str)?;
+    let abs = resolve(&cwd.join(crate::engine::expand_home(raw)));
+    let lang = lang::detect(&abs.to_string_lossy())?;
+    if lang.symbols.is_empty() {
+        return None;
+    }
+    let root = repo_of(&abs)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| cwd.to_path_buf());
+    let limit = crate::config::Config::load(&root).ok()?.read_outline_lines;
+    if limit == 0 {
+        return None;
+    }
+    let bytes = std::fs::read(&abs).ok()?;
+    let lines = bytecount_lines(&bytes);
+    if lines <= limit {
+        return None;
+    }
+    deny(format!(
+        "[codeguard read.large-file] `{raw}` có {lines} dòng. Đừng đọc cả file: gọi MCP `codeguard_outline` với path này để thấy class / hàm kèm số dòng, rồi Read với `offset` / `limit` quanh đoạn cần (hoặc `codeguard_read_symbol`). Cần cả file thì Read từng đoạn có `offset` / `limit`."
+    ))
+}
+
+fn bytecount_lines(b: &[u8]) -> usize {
+    b.iter().filter(|&&c| c == b'\n').count() + usize::from(b.last().is_some_and(|&c| c != b'\n'))
 }
 
 fn deny(reason: String) -> Option<Value> {
@@ -728,6 +792,49 @@ mod tests {
             std::fs::read_to_string(hooks.join("pre-commit")).unwrap(),
             "#!/bin/sh\nexec codeguard check --staged\n"
         );
+    }
+
+    #[test]
+    fn dau_phien_nap_huong_dan_va_chan_doc_ca_file_lon() {
+        let d = repo();
+        let out = run_at(d.path(), Event::SessionStart, json!({"source": "startup"}));
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+        assert!(
+            v["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .contains("codeguard_check_changes")
+        );
+        assert!(GUIDANCE.chars().count() < 4096);
+
+        let big: String = (0..500).map(|i| format!("def m{i}\nend\n")).collect();
+        std::fs::write(d.path().join("big.rb"), &big).unwrap();
+        std::fs::write(d.path().join("small.rb"), "x = 1\n").unwrap();
+        std::fs::write(d.path().join("big.md"), &big).unwrap();
+        let read = |args: Value| {
+            run_at(
+                d.path(),
+                Event::PreToolUse,
+                json!({"tool_name": "Read", "tool_input": args}),
+            )
+        };
+        let out = read(json!({"file_path": d.path().join("big.rb")}));
+        assert!(
+            out.contains("read.large-file") && out.contains("codeguard_outline"),
+            "{out}"
+        );
+        // Đọc từng đoạn, file nhỏ, file không phải code: cho qua.
+        assert_eq!(
+            read(json!({"file_path": d.path().join("big.rb"), "offset": 100, "limit": 50})),
+            ""
+        );
+        assert_eq!(read(json!({"file_path": d.path().join("small.rb")})), "");
+        assert_eq!(read(json!({"file_path": d.path().join("big.md")})), "");
+        assert_eq!(read(json!({"file_path": d.path().join("khong-co.rb")})), "");
+        // Tắt bằng cấu hình.
+        std::fs::write(d.path().join(".codeguard.yml"), "read_outline_lines: 0\n").unwrap();
+        assert_eq!(read(json!({"file_path": d.path().join("big.rb")})), "");
     }
 
     #[test]

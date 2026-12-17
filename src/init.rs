@@ -120,9 +120,10 @@ pub fn merge_ask_permissions(settings: &mut Value) -> Result<bool> {
 
 /// Hook của codeguard: (sự kiện, matcher, đối số sau tên chương trình).
 const HOOKS: &[(&str, Option<&str>, &str)] = &[
+    ("SessionStart", None, "hook session-start"),
     (
         "PreToolUse",
-        Some("Bash|Write|Edit|MultiEdit|NotebookEdit"),
+        Some("Bash|Read|Write|Edit|MultiEdit|NotebookEdit"),
         "hook pre-tool-use",
     ),
     (
@@ -171,18 +172,29 @@ pub fn merge_claude_hooks(settings: &mut Value, program: &str) -> Result<bool> {
             .as_array_mut()
             .with_context(|| format!("hooks.{event} phải là mảng"))?;
         let mut present = false;
-        for h in list
-            .iter_mut()
-            .filter_map(|e| e.get_mut("hooks").and_then(Value::as_array_mut))
-            .flatten()
-        {
-            let Some(c) = h.get("command").and_then(Value::as_str) else {
-                continue;
-            };
-            if is_codeguard_hook(c, args) {
+        for e in list.iter_mut() {
+            let mut mine = false;
+            if let Some(hs) = e.get_mut("hooks").and_then(Value::as_array_mut) {
+                for h in hs {
+                    let Some(c) = h.get("command").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if is_codeguard_hook(c, args) {
+                        mine = true;
+                        if c != command {
+                            h["command"] = json!(command);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            // Bản mới thêm tool vào matcher (Read): cập nhật nhóm hook của codeguard.
+            if mine {
                 present = true;
-                if c != command {
-                    h["command"] = json!(command);
+                if let Some(m) = matcher
+                    && e.get("matcher").and_then(Value::as_str) != Some(m)
+                {
+                    e["matcher"] = json!(m);
                     changed = true;
                 }
             }
@@ -773,7 +785,14 @@ mod tests {
         assert_eq!(s["hooks"]["Stop"][1]["hooks"][0]["timeout"], 600);
         assert_eq!(
             s["hooks"]["PreToolUse"][0]["matcher"],
-            "Bash|Write|Edit|MultiEdit|NotebookEdit"
+            "Bash|Read|Write|Edit|MultiEdit|NotebookEdit"
+        );
+        // Bản cũ thiếu Read trong matcher: cập nhật.
+        s["hooks"]["PreToolUse"][0]["matcher"] = json!("Bash|Write|Edit|MultiEdit|NotebookEdit");
+        assert!(merge_claude_hooks(&mut s, "codeguard").unwrap());
+        assert_eq!(
+            s["hooks"]["PreToolUse"][0]["matcher"],
+            "Bash|Read|Write|Edit|MultiEdit|NotebookEdit"
         );
         // Cài lại ở chỗ khác: cập nhật đường dẫn, không thêm hook thứ hai.
         assert!(merge_claude_hooks(&mut s, "/opt/my tools/codeguard").unwrap());

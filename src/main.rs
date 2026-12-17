@@ -14,6 +14,7 @@ mod report;
 mod review;
 mod rule;
 mod setup;
+mod update;
 mod version;
 mod workspace;
 
@@ -53,8 +54,17 @@ enum Cmd {
         #[arg(long)]
         no_mcp: bool,
         /// Gỡ: bỏ MCP server và hook codeguard (giữ cấu hình khác).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "refresh")]
         uninstall: bool,
+        /// Chỉ làm mới phần đã cài (sau `codeguard update`).
+        #[arg(long, hide = true)]
+        refresh: bool,
+    },
+    /// Cập nhật codeguard lên bản phát hành mới nhất trên GitHub (kiểm SHA256 trước khi thay).
+    Update {
+        /// Chỉ kiểm tra có bản mới không.
+        #[arg(long)]
+        check: bool,
     },
     /// Tạo .codeguard.yml, luật dự án, cắm hook + MCP vào Claude Code.
     Init {
@@ -184,20 +194,29 @@ fn run(cli: Cli) -> Result<ExitCode> {
         no_hooks,
         no_mcp,
         uninstall,
+        refresh,
     } = cli.cmd
     {
         let opts = setup::Options {
             mcp: !no_mcp,
             hooks: !no_hooks,
             uninstall,
+            refresh,
         };
         for line in setup::setup(&opts)? {
             println!("- {line}");
         }
-        if !uninstall {
+        if !uninstall && !refresh {
             println!(
                 "Xong. Mở lại Claude Code; gõ /mcp để thấy codeguard. Trong từng dự án: `codeguard init --git-hook --no-claude`."
             );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if let Cmd::Update { check } = cli.cmd {
+        for line in update::update(check)? {
+            println!("- {line}");
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -401,7 +420,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
         Cmd::Serve => mcp::serve(&root)?,
-        Cmd::Hook { .. } | Cmd::Setup { .. } => unreachable!("đã xử lý ở trên"),
+        Cmd::Hook { .. } | Cmd::Setup { .. } | Cmd::Update { .. } => {
+            unreachable!("đã xử lý ở trên")
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

@@ -311,6 +311,7 @@ impl Server {
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "codeguard", "version": env!("CARGO_PKG_VERSION")},
+                    "instructions": crate::hook::GUIDANCE,
                 }))
             }
             "ping" => Ok(json!({})),
@@ -628,6 +629,12 @@ mod tests {
         let mut s = Server::new(d.path());
         let init = s.handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})).unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+        assert!(
+            init["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("codeguard_rules")
+        );
         let init = s.handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "1999-01-01"}})).unwrap();
         assert_eq!(init["result"]["protocolVersion"], SUPPORTED_VERSIONS[0]);
         assert!(

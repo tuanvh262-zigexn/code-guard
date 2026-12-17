@@ -57,7 +57,12 @@ Lệnh này:
 
 - đăng ký MCP server `codeguard` cho mọi dự án (`claude mcp add --scope user`);
 - thêm hook vào `~/.claude/settings.json` (giữ nguyên cấu hình đang có, sao lưu bản cũ thành
-  `settings.json.codeguard-bak`).
+  `settings.json.codeguard-bak`):
+  - đầu mỗi phiên: nạp hướng dẫn bắt buộc để Claude **tự dùng** công cụ codeguard (đọc luật trước khi viết, xem
+    mục lục thay vì đọc cả file, kiểm tra và tự review trước khi báo xong);
+  - trước khi ghi file / chạy lệnh: chặn vi phạm; Claude đọc nguyên một file code trên 400 dòng thì bị chặn, phải
+    xem mục lục rồi đọc đúng đoạn (tiết kiệm token);
+  - trước khi báo xong: chạy linter, hỏi review.
 
 Chỉ muốn công cụ MCP, không muốn chặn: `codeguard setup --no-hooks`. Chạy lại `setup` lúc nào cũng được (không
 thêm trùng).
@@ -136,10 +141,24 @@ Bắt nhầm cả loại: báo người quản lý repo codeguard, hoặc hạ m
 `review_on_stop: false` trong `.codeguard.yml`.
 
 **AI có tự tắt được codeguard không?** Không: AI không được sửa `.codeguard.yml`, `~/.claude/settings.json`,
-`~/.claude.json`, `.git/hooks`, không được chạy `codeguard init` / `setup` hay `claude mcp remove codeguard`. Chỉ bạn
+`~/.claude.json`, `.git/hooks`, không được chạy `codeguard init` / `setup` / `update` hay `claude mcp remove codeguard`. Chỉ bạn
 sửa được.
 
-**Cập nhật bản mới:** làm lại bước 1 (ghi đè binary). Không cần chạy lại `setup` nếu vẫn để ở chỗ cũ.
+**Claude không tự dùng codeguard?** Kiểm tra đã chạy `codeguard setup` (không có `--no-hooks`) và đã mở lại Claude
+Code. Đầu mỗi phiên hook nạp hướng dẫn bắt buộc; MCP server cũng gửi kèm hướng dẫn đó. Các phần chặn (ghi file,
+lệnh shell, đọc cả file lớn, kiểm tra trước khi báo xong) chạy bằng hook nên không phụ thuộc Claude có nhớ hay không.
+Đổi ngưỡng đọc file lớn trong `.codeguard.yml`: `read_outline_lines: 800` (0 = tắt).
+
+**Cập nhật bản mới:** đầu mỗi phiên (tối đa một lần mỗi ngày) codeguard kiểm tra GitHub; có bản mới thì Claude báo
+bạn. Cập nhật bằng:
+
+```bash
+codeguard update          # tải bản mới nhất, kiểm SHA256, thay binary, làm mới hook / MCP đã cài
+codeguard update --check  # chỉ xem có bản mới không
+```
+
+Rồi mở lại Claude Code. Không muốn kiểm tra tự động (máy không ra mạng): đặt biến môi trường
+`CODEGUARD_NO_UPDATE_CHECK=1`. Cài bằng `cargo install` thì cập nhật bằng lệnh `cargo install ... --force`.
 
 **Gỡ:** `codeguard setup --uninstall` (bỏ MCP và hook, giữ cấu hình khác), rồi xoá `~/.local/bin/codeguard`. Trong
 dự án: xoá `.git/hooks/pre-commit` và `.codeguard.yml` nếu không dùng nữa.
@@ -207,9 +226,10 @@ workspaces:
 | `codeguard review [--base REF]` | Câu hỏi review cho file đã đổi (mặc định so HEAD; `--base origin/main`: như diff của PR) |
 | `codeguard rules [--test]` | Liệt kê luật (và luật không chạy vì version); `--test` kiểm ví dụ bad/good của luật và checkpoint |
 | `codeguard promote --id .. --pattern .. --message .. --bad ..` | Biến lỗi review thành luật (`.codeguard/rules/promoted.yml`); có `--requires 'rails=>=6.1'`, `--paths`, `--exclude`, `--files`, `--scope`, `--dry-run` |
-| `codeguard hook <pre-tool-use\|post-tool-use\|stop>` | Hook cho Claude Code |
+| `codeguard hook <session-start\|pre-tool-use\|post-tool-use\|stop>` | Hook cho Claude Code |
 | `codeguard serve` | MCP server (stdio) |
 | `codeguard setup [--no-hooks\|--no-mcp\|--uninstall]` | Cắm / gỡ MCP + hook Claude Code mức người dùng (mọi dự án) |
+| `codeguard update [--check]` | Cập nhật lên bản phát hành mới nhất |
 
 ## MCP tools
 

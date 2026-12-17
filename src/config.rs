@@ -49,6 +49,9 @@ pub struct Config {
     /// Hook Stop hỏi AI các câu hỏi review khi diff chạm vùng rủi ro (mỗi checkpoint / file một lần).
     /// Tắt riêng một checkpoint: `severity: {review.cache: off}`.
     pub review_on_stop: bool,
+    /// AI Read nguyên một file code dài hơn số dòng này thì bị chặn, phải xem outline rồi đọc đúng
+    /// đoạn (tiết kiệm token). 0 = tắt.
+    pub read_outline_lines: usize,
     /// Linter thật của dự án chạy trên file đã đổi (chỉ giữ lỗi ở dòng mới), để khớp CI.
     pub linters: Vec<LinterConfig>,
 }
@@ -194,6 +197,7 @@ impl Default for Config {
             max_commit_bytes: 5_000_000,
             bash_guard: BashGuard::default(),
             review_on_stop: true,
+            read_outline_lines: 400,
             linters: Vec::new(),
         }
     }
