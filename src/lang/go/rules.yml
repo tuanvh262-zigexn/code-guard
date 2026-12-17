@@ -96,6 +96,7 @@ rules:
 
   # --- Lỗi (errcheck / errorlint) ------------------------------------------------
   - id: go.errcheck.os-call
+    severity: warning
     category: reliability
     languages: [go]
     requires: {golangci-lint: ">=0"}
