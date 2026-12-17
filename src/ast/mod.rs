@@ -30,6 +30,7 @@
 mod go;
 #[cfg(feature = "javascript")]
 mod javascript;
+pub mod metrics;
 #[cfg(feature = "php")]
 mod php;
 #[cfg(feature = "python")]
@@ -315,15 +316,29 @@ fn parse(spec: &Spec, src: &str) -> Result<Tree> {
 /// Khai báo của file theo AST. `None` = ngôn ngữ không có grammar trong bản build (nơi gọi tự chọn
 /// cách khác); có grammar thì luôn là kết quả của tree-sitter.
 pub fn symbols(path: &str, text: &str) -> Option<Result<Vec<Symbol>>> {
+    each_unit(path, text, collect_symbols, |s: &Symbol| s)
+}
+
+/// Parse từng đoạn của file rồi gom kết quả của `f`, xếp theo vị trí tên khai báo (`symbol_of`).
+/// `None` = không có grammar.
+fn each_unit<T>(
+    path: &str,
+    text: &str,
+    mut f: impl FnMut(&Unit, &Tree, &str, &[usize], &mut Vec<T>),
+    symbol_of: impl Fn(&T) -> &Symbol,
+) -> Option<Result<Vec<T>>> {
     let units = units(path, text)?;
     Some((|| {
         let starts = line_starts(text);
         let mut out = Vec::new();
         for u in &units {
             let tree = parse(u.spec, u.src)?;
-            collect_symbols(u, &tree, text, &starts, &mut out);
+            f(u, &tree, text, &starts, &mut out);
         }
-        out.sort_by_key(|s| (s.line, s.name_bytes.start));
+        out.sort_by_key(|x| {
+            let s = symbol_of(x);
+            (s.line, s.name_bytes.start)
+        });
         Ok(out)
     })())
 }
@@ -343,6 +358,17 @@ fn line_text<'a>(text: &'a str, starts: &[usize], row: usize) -> &'a str {
 }
 
 fn collect_symbols(u: &Unit, tree: &Tree, text: &str, starts: &[usize], out: &mut Vec<Symbol>) {
+    walk_decls(u, tree, text, starts, |s, _| out.push(s));
+}
+
+/// Duyệt cây, gọi `f` cho mọi khai báo có tên: (symbol, node khai báo của grammar).
+fn walk_decls<'t>(
+    u: &Unit,
+    tree: &'t Tree,
+    text: &str,
+    starts: &[usize],
+    mut f: impl FnMut(Symbol, &Decl<'t>),
+) {
     let mut ctxs = vec![Ctx::default()];
     // Duyệt bằng stack thay vì đệ quy: code lồng rất sâu (mảng dữ liệu lớn) không tràn stack.
     let mut stack = vec![(tree.root_node(), 0usize)];
@@ -361,7 +387,7 @@ fn collect_symbols(u: &Unit, tree: &Tree, text: &str, starts: &[usize], out: &mu
                 } else {
                     end.row
                 };
-                out.push(Symbol {
+                let sym = Symbol {
                     kind: d.kind,
                     name: d.name.clone(),
                     container: container.clone(),
@@ -372,7 +398,8 @@ fn collect_symbols(u: &Unit, tree: &Tree, text: &str, starts: &[usize], out: &mu
                     signature: line_text(text, starts, row).to_string(),
                     name_bytes: d.name_node.start_byte() + u.byte_offset
                         ..d.name_node.end_byte() + u.byte_offset,
-                });
+                };
+                f(sym, &d);
             }
             if let Some(seg) = d.scope {
                 child = Some(Ctx {

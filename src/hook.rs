@@ -27,7 +27,7 @@ pub enum Event {
 /// (`instructions`). Claude Code cắt hướng dẫn MCP ở 4.096 ký tự: giữ ngắn.
 pub const GUIDANCE: &str = "aiguard đang bật trên máy này (lớp chắn cho code AI viết). BẮT BUỘC:
 1. Trước khi tạo / sửa một file code: gọi MCP `aiguard_rules` với `path` của file đó, viết theo các luật trả về.
-2. Tìm hiểu code: dùng `aiguard_outline` (mục lục file / thư mục kèm số dòng) và `aiguard_search` trước, rồi đọc đúng đoạn cần bằng `aiguard_read_symbol` hoặc Read có `offset` / `limit`. Không Read nguyên một file code lớn (hook sẽ chặn). Trước khi đổi tên, đổi chữ ký / tham số, xoá hay đổi hành vi một hàm / class / hằng: gọi `aiguard_references` với tên đó (chỗ dùng theo AST, không tính comment / chuỗi) và sửa đủ mọi chỗ gọi.
+2. Tìm hiểu code: dùng `aiguard_outline` (mục lục file / thư mục kèm số dòng) và `aiguard_search` trước, rồi đọc đúng đoạn cần bằng `aiguard_read_symbol` hoặc Read có `offset` / `limit`. Không Read nguyên một file code lớn (hook sẽ chặn). Trước khi đổi tên, đổi chữ ký / tham số, xoá hay đổi hành vi một hàm / class / hằng: gọi `aiguard_references` với tên đó (chỗ dùng theo AST, không tính comment / chuỗi) và sửa đủ mọi chỗ gọi. Trước khi thêm hàm mới: tìm hàm có sẵn để dùng lại (không chép code); sửa trong hàm đã phức tạp (`aiguard_complexity`) thì tách hàm thay vì thêm nhánh.
 3. Trước khi báo xong: gọi `aiguard_check_changes` và `aiguard_review`; sửa hết lỗi, trả lời từng câu review bằng cách đọc code thật.
 4. Bị aiguard chặn thì sửa code theo gợi ý. Không thêm `aiguard-allow`, không sửa `.aiguard.yml` / hook / cấu hình Claude Code để né.
 Claude chạy ở thư mục cha của nhiều repo: truyền `repo` (một đường dẫn trong repo) cho `aiguard_check_changes` / `aiguard_review`.";
@@ -293,7 +293,7 @@ fn pre_file(engine: &Engine, input: &Value, tool: &str, abs: &Path) -> Result<Op
         )));
     }
     let errors: Vec<Finding> = engine
-        .edit_findings(&rel, &before, &after)
+        .edit_findings(&rel, &before, &after)?
         .into_iter()
         .filter(|f| f.severity == Severity::Error)
         .collect();
@@ -339,10 +339,7 @@ fn post_file(engine: &Engine, abs: &Path) -> Result<Option<Value>> {
         Source::Missing | Source::Unsupported => return Ok(None),
     };
     let prev = engine.head_content(&rel)?;
-    let mut new = engine.delta(&rel, &text, prev.as_deref(), Stage::Session);
-    if let Some(prev) = &prev {
-        new.extend(engine.test_shrink(&rel, &text, prev, Stage::Session));
-    }
+    let new = engine.file_findings(&rel, &text, prev.as_deref(), Stage::Session)?;
     if new.is_empty() {
         return Ok(None);
     }
@@ -377,63 +374,126 @@ fn stop_roots(cwd: &Path) -> Result<Vec<PathBuf>> {
     Ok(roots)
 }
 
+/// Kết quả kiểm khi dừng, gom qua mọi repo.
+#[derive(Default)]
+struct StopFindings {
+    errors: Vec<Finding>,
+    /// Cảnh báo chất lượng chưa hỏi lần nào.
+    quality: Vec<Finding>,
+    questions: String,
+}
+
+/// Kiểm một repo khi dừng; `prefix` = đường dẫn repo con tính từ `cwd`.
+fn stop_root(root: &Path, prefix: &str, active: bool, acc: &mut StopFindings) -> Result<()> {
+    let engine =
+        Engine::load(root).with_context(|| format!("nạp cấu hình aiguard ở {}", root.display()))?;
+    // Lấy danh sách thay đổi một lần, dùng cho cả kiểm tra lẫn câu hỏi review.
+    let changes = git::changed_files(root)?;
+    let mut warnings = Vec::new();
+    for mut f in engine.check_changes(Stage::Session, "HEAD", &changes)? {
+        if f.severity == Severity::Error {
+            f.file = format!("{prefix}{}", f.file);
+            acc.errors.push(f);
+        } else if f.category == crate::quality::CATEGORY {
+            warnings.push(f);
+        }
+    }
+    // Đã chặn một lần trong lượt này thì không hỏi thêm (tránh vòng lặp); để lượt sau.
+    if active {
+        return Ok(());
+    }
+    // Cảnh báo chất lượng (hàm phức tạp, code chép, code chết) không chặn mãi: hỏi AI một lần
+    // cho mỗi cảnh báo để sửa hoặc giải thích.
+    acc.quality.extend(fresh_quality(warnings, root, prefix)?);
+    if engine.cfg.review_on_stop {
+        let hits = engine
+            .review_hits(&engine.review_changes_of(changes)?)
+            .into_iter()
+            .filter(|h| h.checkpoint.def.stop)
+            .collect();
+        acc.questions
+            .push_str(&review_questions(hits, root, prefix)?);
+    }
+    Ok(())
+}
+
 fn stop(cwd: &Path, input: &Value) -> Result<Option<Value>> {
-    let mut errors: Vec<Finding> = Vec::new();
-    let mut questions = String::new();
     let active = input.get("stop_hook_active").and_then(Value::as_bool) == Some(true);
+    let mut acc = StopFindings::default();
     for root in stop_roots(cwd)? {
-        let engine = Engine::load(&root)
-            .with_context(|| format!("nạp cấu hình aiguard ở {}", root.display()))?;
         let prefix = root
             .strip_prefix(cwd)
             .ok()
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| format!("{}/", p.display()))
             .unwrap_or_default();
-        // Lấy danh sách thay đổi một lần, dùng cho cả kiểm tra lẫn câu hỏi review.
-        let changes = git::changed_files(&root)?;
-        for mut f in engine.check_changes(Stage::Session, "HEAD", &changes)? {
-            if f.severity == Severity::Error {
-                f.file = format!("{prefix}{}", f.file);
-                errors.push(f);
-            }
-        }
-        // Đã chặn một lần trong lượt này thì không hỏi thêm (tránh vòng lặp); để lượt sau.
-        if engine.cfg.review_on_stop && !active {
-            let hits = engine
-                .review_hits(&engine.review_changes_of(changes)?)
-                .into_iter()
-                .filter(|h| h.checkpoint.def.stop)
-                .collect();
-            questions.push_str(&review_questions(hits, &root, &prefix)?);
-        }
+        stop_root(&root, &prefix, active, &mut acc)?;
     }
-    if errors.is_empty() && questions.is_empty() {
-        return Ok(None);
-    }
-    if errors.is_empty() {
-        return Ok(Some(json!({
-            "decision": "block",
-            "reason": format!("aiguard review: thay đổi chạm vùng rủi ro mà máy không tự kết luận được. Trả lời từng câu dưới đây bằng cách đọc code thật (sửa code nếu phát hiện lỗi), báo ngắn kết quả cho người dùng, rồi mới kết thúc. Mỗi câu chỉ hỏi một lần cho mỗi file.\n{questions}"),
-        })));
-    }
+    let StopFindings {
+        errors,
+        quality,
+        questions,
+    } = acc;
     // Đã bị chặn một lần mà vẫn còn lỗi: cho dừng để tránh vòng lặp, báo cho người dùng.
-    if active {
+    if active && !errors.is_empty() {
         return Ok(Some(json!({
             "systemMessage": format!("aiguard: AI kết thúc khi còn {} vi phạm trong file đã đổi; người dùng cần xem lại (`aiguard check`). Pre-commit / CI chặn lỗi thường, còn `aiguard-allow` mới và test bị xoá chỉ hiện cảnh báo khi commit.", errors.len()),
         })));
     }
-    let mut reason = format!(
-        "aiguard: còn {} vi phạm mới trong các file đã đổi. Sửa trước khi kết thúc:\n{}",
-        errors.len(),
-        report::for_agent(&errors)
-    );
-    if !questions.is_empty() {
-        reason.push_str(&format!(
-            "\n\nNgoài ra, tự review các điểm sau (đọc code thật, sửa nếu cần):\n{questions}"
+    let mut parts = Vec::new();
+    if !errors.is_empty() {
+        parts.push(format!(
+            "aiguard: còn {} vi phạm mới trong các file đã đổi. Sửa trước khi kết thúc:\n{}",
+            errors.len(),
+            report::for_agent(&errors)
         ));
     }
-    Ok(Some(json!({ "decision": "block", "reason": reason })))
+    if !questions.is_empty() {
+        parts.push(if errors.is_empty() {
+            format!(
+                "aiguard review: thay đổi chạm vùng rủi ro mà máy không tự kết luận được. Trả lời từng câu dưới đây bằng cách đọc code thật (sửa code nếu phát hiện lỗi), báo ngắn kết quả cho người dùng, rồi mới kết thúc. Mỗi câu chỉ hỏi một lần cho mỗi file.\n{questions}"
+            )
+        } else {
+            format!("Ngoài ra, tự review các điểm sau (đọc code thật, sửa nếu cần):\n{questions}")
+        });
+    }
+    if !quality.is_empty() {
+        parts.push(format!(
+            "aiguard chất lượng (mỗi cảnh báo chỉ hỏi một lần): sửa theo gợi ý (tách hàm, dùng lại code có sẵn, xoá code không dùng); chỗ nào có lý do giữ nguyên thì giải thích ngắn cho người dùng.\n{}",
+            report::for_agent(&quality)
+        ));
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        json!({ "decision": "block", "reason": parts.join("\n\n") }),
+    ))
+}
+
+/// File ghi vân tay các cảnh báo chất lượng đã hỏi AI.
+const QUALITY_STATE: &str = "aiguard-quality-asked";
+
+/// Cảnh báo chất lượng chưa hỏi lần nào; ghi nhớ để lượt sau không hỏi lại. Cảnh báo không còn
+/// (đã sửa, hoặc file về như cũ) thì quên, xuất hiện lại sẽ được hỏi lại.
+fn fresh_quality(warnings: Vec<Finding>, root: &Path, prefix: &str) -> Result<Vec<Finding>> {
+    let state = git::git_path(root, QUALITY_STATE)?;
+    let asked = load_asked(&state)?;
+    let current: BTreeSet<String> = warnings
+        .iter()
+        .map(|f| asked_key(&f.fingerprint, &f.file))
+        .collect();
+    if current != asked {
+        save_asked(&state, &current)?;
+    }
+    Ok(warnings
+        .into_iter()
+        .filter(|f| !asked.contains(&asked_key(&f.fingerprint, &f.file)))
+        .map(|mut f| {
+            f.file = format!("{prefix}{}", f.file);
+            f
+        })
+        .collect())
 }
 
 /// File ghi các cặp (checkpoint, file) đã hỏi, trong thư mục git (không lẫn vào working tree).
@@ -672,6 +732,33 @@ mod tests {
             out.contains("api/b.rb") && out.contains("\"block\""),
             "{out}"
         );
+    }
+
+    #[cfg(feature = "ruby")]
+    #[test]
+    fn stop_hoi_canh_bao_chat_luong_mot_lan() {
+        let d = repo();
+        std::fs::write(
+            d.path().join("app/b.rb"),
+            "class Lonely\n  def go\n  end\nend\n",
+        )
+        .unwrap();
+        let out = run_at(d.path(), Event::Stop, json!({}));
+        assert!(
+            out.contains("quality.deadcode") && out.contains("\"block\""),
+            "{out}"
+        );
+        // Đã hỏi: lượt sau không chặn lại vì cùng cảnh báo.
+        assert_eq!(run_at(d.path(), Event::Stop, json!({})), "");
+        // Cảnh báo được sửa rồi xuất hiện lại thì hỏi lại.
+        std::fs::remove_file(d.path().join("app/b.rb")).unwrap();
+        assert_eq!(run_at(d.path(), Event::Stop, json!({})), "");
+        std::fs::write(
+            d.path().join("app/b.rb"),
+            "class Lonely\n  def go\n  end\nend\n",
+        )
+        .unwrap();
+        assert!(run_at(d.path(), Event::Stop, json!({})).contains("quality.deadcode"));
     }
 
     #[test]

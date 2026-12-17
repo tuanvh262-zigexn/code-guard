@@ -6,7 +6,7 @@
 //!   grammar), chỗ dùng một tên theo AST, tìm chuỗi có giới hạn, để AI không phải đọc cả file lớn
 //!   chỉ để tìm một đoạn.
 
-use crate::engine::{Engine, Source, decode};
+use crate::engine::{Engine, Source};
 use crate::finding::Severity;
 use crate::rule::Stage;
 use crate::{ast, git, lang, promote, report};
@@ -88,29 +88,49 @@ fn tools() -> Value {
                 "repo": {"type": "string", "description": "Một đường dẫn nằm trong repo cần kiểm (tuyệt đối, hoặc tương đối từ thư mục Claude chạy). Bỏ trống: repo nơi Claude chạy."}
             }}
         },
-        {
-            "name": "aiguard_promote_rule",
-            "description": "Biến lỗi bắt được khi review thành luật MỚI trong promoted.yml (không sửa được luật đã có). Bắt buộc có ví dụ bad; trả về số chỗ đang khớp trong repo để soát bắt nhầm. Chỉ dùng khi người dùng yêu cầu; nên chạy dry_run trước.",
-            "inputSchema": {"type": "object", "required": ["id", "pattern", "message", "bad_examples"], "properties": {
-                "id": {"type": "string", "description": "Dạng project.<nhóm>.<tên>"},
-                "pattern": {"type": "string", "description": "Regex cú pháp Rust (không lookaround), so từng dòng."},
-                "not_pattern": {"type": "string"},
-                "message": {"type": "string"},
-                "fix": {"type": "string", "description": "Cách sửa đúng."},
-                "severity": {"type": "string", "enum": ["error", "warning"]},
-                "languages": {"type": "array", "items": {"type": "string"}},
-                "paths": {"type": "array", "items": {"type": "string"}},
-                "exclude": {"type": "array", "items": {"type": "string"}},
-                "files": {"type": "string", "enum": ["all", "source", "test"]},
-                "scope": {"type": "string", "enum": ["code", "comment", "any"]},
-                "bad_examples": {"type": "array", "items": {"type": "string"}},
-                "good_examples": {"type": "array", "items": {"type": "string"}},
-                "requires": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Điều kiện version, ví dụ {\"rails\": \">=7\"}."},
-                "dry_run": {"type": "boolean", "description": "true = chỉ chạy thử, không ghi file."},
-                "repo": {"type": "string", "description": "Một đường dẫn nằm trong repo cần kiểm (tuyệt đối, hoặc tương đối từ thư mục Claude chạy). Bỏ trống: repo nơi Claude chạy."}
-            }}
-        }
+        complexity_tool(),
+        promote_tool(),
     ])
+}
+
+/// Mô tả tool `aiguard_promote_rule` (tách khỏi `tools` cho gọn).
+fn promote_tool() -> Value {
+    json!({
+        "name": "aiguard_promote_rule",
+        "description": "Biến lỗi bắt được khi review thành luật MỚI trong promoted.yml (không sửa được luật đã có). Bắt buộc có ví dụ bad; trả về số chỗ đang khớp trong repo để soát bắt nhầm. Chỉ dùng khi người dùng yêu cầu; nên chạy dry_run trước.",
+        "inputSchema": {"type": "object", "required": ["id", "pattern", "message", "bad_examples"], "properties": {
+            "id": {"type": "string", "description": "Dạng project.<nhóm>.<tên>"},
+            "pattern": {"type": "string", "description": "Regex cú pháp Rust (không lookaround), so từng dòng."},
+            "not_pattern": {"type": "string"},
+            "message": {"type": "string"},
+            "fix": {"type": "string", "description": "Cách sửa đúng."},
+            "severity": {"type": "string", "enum": ["error", "warning"]},
+            "languages": {"type": "array", "items": {"type": "string"}},
+            "paths": {"type": "array", "items": {"type": "string"}},
+            "exclude": {"type": "array", "items": {"type": "string"}},
+            "files": {"type": "string", "enum": ["all", "source", "test"]},
+            "scope": {"type": "string", "enum": ["code", "comment", "any"]},
+            "bad_examples": {"type": "array", "items": {"type": "string"}},
+            "good_examples": {"type": "array", "items": {"type": "string"}},
+            "requires": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Điều kiện version, ví dụ {\"rails\": \">=7\"}."},
+            "dry_run": {"type": "boolean", "description": "true = chỉ chạy thử, không ghi file."},
+            "repo": {"type": "string", "description": "Một đường dẫn nằm trong repo cần kiểm (tuyệt đối, hoặc tương đối từ thư mục Claude chạy). Bỏ trống: repo nơi Claude chạy."}
+        }}
+    })
+}
+
+/// Mô tả tool `aiguard_complexity` (tách khỏi `tools` cho gọn).
+fn complexity_tool() -> Value {
+    json!({
+        "name": "aiguard_complexity",
+        "description": "Xếp hạng hàm / method phức tạp nhất theo AST: độ phức tạp vòng (cc), độ lồng if / loop, số dòng, số tham số, đánh dấu cái vượt ngưỡng. Dùng để biết hàm nào cần tách trước khi sửa thêm vào; không tính file test.",
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string", "description": "Chỉ trong thư mục / file này. Bỏ trống: cả repo."},
+            "top": {"type": "integer", "description": "Số hàm trả về (mặc định 20, tối đa 400)."},
+            "min_cc": {"type": "integer", "description": "Chỉ hàm có cc từ mức này (mặc định 10)."},
+            "repo": {"type": "string", "description": "Một đường dẫn nằm trong repo cần kiểm (tuyệt đối, hoặc tương đối từ thư mục Claude chạy). Bỏ trống: repo nơi Claude chạy."}
+        }}
+    })
 }
 
 fn str_arg(a: &Value, key: &str) -> Result<Option<String>> {
@@ -129,13 +149,18 @@ fn required(a: &Value, key: &str) -> Result<String> {
 
 /// `limit` của tool đọc: 1..MAX_LINES, bỏ trống thì `default`.
 fn limit_arg(a: &Value, default: usize) -> Result<usize> {
-    match a.get("limit") {
+    num_arg(a, "limit", default, MAX_LINES)
+}
+
+/// Tham số số nguyên 1..`max`, bỏ trống thì `default`.
+fn num_arg(a: &Value, key: &str, default: usize, max: usize) -> Result<usize> {
+    match a.get(key) {
         None | Some(Value::Null) => Ok(default),
-        Some(v) => Ok(v
-            .as_u64()
-            .filter(|n| (1..=MAX_LINES as u64).contains(n))
-            .with_context(|| format!("`limit` phải là số 1..{MAX_LINES}"))?
-            as usize),
+        Some(v) => {
+            Ok(v.as_u64()
+                .filter(|n| (1..=max as u64).contains(n))
+                .with_context(|| format!("`{key}` phải là số 1..{max}"))? as usize)
+        }
     }
 }
 
@@ -238,12 +263,16 @@ impl Server {
                 .relative(&abs.to_string_lossy())
                 .with_context(|| format!("`{p}` nằm ngoài repo {}", engine.root.display()))
         };
+        // `path` tuỳ chọn (phạm vi tìm / file): `None` = không truyền.
+        let scope = || -> Result<Option<String>> {
+            match str_arg(a, "path")? {
+                Some(_) => Ok(Some(rel_of("path")?)),
+                None => Ok(None),
+            }
+        };
         match name {
             "aiguard_rules" => {
-                let rel = match str_arg(a, "path")? {
-                    Some(_) => Some(rel_of("path")?),
-                    None => None,
-                };
+                let rel = scope()?;
                 let language = match (&rel, str_arg(a, "language")?) {
                     (Some(r), _) => lang::detect(r),
                     (None, Some(id)) => Some(
@@ -261,10 +290,7 @@ impl Server {
                     );
                 };
                 let prev = engine.head_content(&rel)?;
-                let mut new = engine.delta(&rel, &text, prev.as_deref(), Stage::Session);
-                if let Some(prev) = &prev {
-                    new.extend(engine.test_shrink(&rel, &text, prev, Stage::Session));
-                }
+                let new = engine.file_findings(&rel, &text, prev.as_deref(), Stage::Session)?;
                 Ok(if new.is_empty() {
                     format!("`{rel}`: không có vi phạm mới.")
                 } else {
@@ -283,10 +309,7 @@ impl Server {
             "aiguard_outline" => outline(engine, &rel_of("path")?),
             "aiguard_read_symbol" => read_symbol(engine, &rel_of("path")?, &required(a, "name")?),
             "aiguard_search" => {
-                let scope = match str_arg(a, "path")? {
-                    Some(_) => Some(rel_of("path")?),
-                    None => None,
-                };
+                let scope = scope()?;
                 let limit = limit_arg(a, 50)?;
                 let is_regex = match a.get("regex") {
                     None | Some(Value::Null) => false,
@@ -300,18 +323,18 @@ impl Server {
                     limit,
                 )
             }
-            "aiguard_references" => {
-                let scope = match str_arg(a, "path")? {
-                    Some(_) => Some(rel_of("path")?),
-                    None => None,
-                };
-                references_text(
-                    engine,
-                    &required(a, "symbol")?,
-                    scope.as_deref(),
-                    limit_arg(a, 60)?,
-                )
-            }
+            "aiguard_references" => references_text(
+                engine,
+                &required(a, "symbol")?,
+                scope()?.as_deref(),
+                limit_arg(a, 60)?,
+            ),
+            "aiguard_complexity" => crate::quality::complexity::ranking(
+                engine,
+                scope()?.as_deref(),
+                num_arg(a, "top", 20, MAX_LINES)?,
+                num_arg(a, "min_cc", 10, 1000)?,
+            ),
             "aiguard_promote_rule" => {
                 let dry = match a.get("dry_run") {
                     None | Some(Value::Null) => false,
@@ -682,16 +705,11 @@ fn search(
     let mut out = Vec::new();
     let mut more = false;
     'files: for f in in_scope(engine.all_files()?, scope) {
-        let path = engine.root.join(&f);
-        let meta = std::fs::metadata(&path).with_context(|| format!("đọc {}", path.display()))?;
-        if meta.len() > engine.cfg.max_file_bytes {
+        // File quá lớn / nhị phân: bỏ qua.
+        let Some(text) = engine.read_text(&f)? else {
             continue;
-        }
-        let bytes = std::fs::read(&path).with_context(|| format!("đọc {}", path.display()))?;
-        if bytes.contains(&0) {
-            continue; // file nhị phân
-        }
-        for (i, l) in decode(bytes).lines().enumerate() {
+        };
+        for (i, l) in text.lines().enumerate() {
             if re.is_match(l) {
                 if out.len() == limit {
                     more = true;
