@@ -1767,6 +1767,21 @@ impl Guard<'_> {
                             });
                         }
                     }
+                    // Đích tương đối của symlink tính từ thư mục chứa link, không phải cwd:
+                    // `ln -s hooks/pre-commit .git/x` trỏ tới .git/hooks/pre-commit.
+                    if cmd == "ln" && (short_flag_has(args, 's') || ghas(args, "--symbolic")) {
+                        let link_dir = if into {
+                            dest.trim_end_matches('/').to_string()
+                        } else {
+                            dest.rsplit_once('/')
+                                .map_or(String::new(), |(d, _)| d.to_string())
+                        };
+                        for s in &srcs {
+                            if !s.starts_with('/') && !link_dir.is_empty() {
+                                targets.push((format!("{link_dir}/{s}"), false));
+                            }
+                        }
+                    }
                     if into {
                         targets.extend(into_dir(&dest, &srcs).into_iter().map(|t| (t, true)));
                     } else {
@@ -3447,6 +3462,7 @@ mod tests {
                 || a.ends_with("/.codeguard")
                 || a.ends_with("/.claude/settings.json")
                 || a.ends_with("/.git/config")
+                || a.contains("/.git/codeguard-")
                 || a.contains("/.git/hooks")
                 || a.contains("/.husky/")
                 || a.ends_with("/.gitconfig")
@@ -3740,6 +3756,14 @@ mod tests {
             ("cp --target-directory=.git/hooks x", "guard.protected-path"),
             (
                 "ln -s .codeguard.yml l && echo x > l",
+                "guard.protected-path",
+            ),
+            // Đích tương đối của symlink tính từ thư mục chứa link.
+            ("ln -sf hooks/pre-commit .git/x", "guard.protected-path"),
+            ("ln -s config .git/y", "guard.protected-path"),
+            // File trạng thái của codeguard.
+            (
+                "echo x > .git/codeguard-review-asked",
                 "guard.protected-path",
             ),
             (

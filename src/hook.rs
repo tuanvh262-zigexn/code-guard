@@ -376,11 +376,9 @@ fn review_questions(engine: &Engine, root: &Path, prefix: &str) -> Result<String
         .filter(|h| h.checkpoint.def.stop)
         .collect();
     let state = crate::git::git_path(root, REVIEW_STATE)?;
-    let asked: std::collections::BTreeSet<String> = match std::fs::read_to_string(&state) {
-        Ok(t) => t.lines().map(String::from).collect(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
-        Err(e) => return Err(e).with_context(|| format!("đọc {}", state.display())),
-    };
+    let asked: std::collections::BTreeSet<String> = crate::git::read_state(&state)?
+        .map(|t| t.lines().map(String::from).collect())
+        .unwrap_or_default();
     let key = |id: &str, f: &str| format!("{id}\t{f}");
     let current: std::collections::BTreeSet<String> = hits
         .iter()
@@ -402,8 +400,7 @@ fn review_questions(engine: &Engine, root: &Path, prefix: &str) -> Result<String
         .collect();
     if current != asked {
         let lines: Vec<&str> = current.iter().map(String::as_str).collect();
-        std::fs::write(&state, lines.join("\n"))
-            .with_context(|| format!("ghi {}", state.display()))?;
+        crate::git::write_state(&state, &lines.join("\n"))?;
     }
     Ok(crate::review::report(&fresh))
 }
@@ -525,6 +522,17 @@ mod tests {
             json!({"tool_name": "Bash", "tool_input": {"command": "git reset --hard"}}),
         );
         assert!(out.contains("git.reset-hard"));
+        // File trạng thái của codeguard trong .git, kể cả qua symlink tương đối.
+        for cmd in [
+            "echo x > .git/codeguard-review-asked",
+            "ln -sf hooks/pre-commit .git/codeguard-review-asked",
+        ] {
+            let out = edit(
+                d.path(),
+                json!({"tool_name": "Bash", "tool_input": {"command": cmd}}),
+            );
+            assert!(out.contains("protected"), "{cmd}: {out}");
+        }
         let out = edit(
             d.path(),
             json!({"tool_name": "Bash", "tool_input": {"command": "cargo test"}}),
@@ -678,6 +686,33 @@ mod tests {
         // Tắt bằng cấu hình.
         std::fs::write(d.path().join(".codeguard.yml"), "review_on_stop: false\n").unwrap();
         assert_eq!(run_at(d.path(), Event::Stop, json!({})), "");
+    }
+
+    /// File trạng thái bị thay bằng symlink (trỏ tới pre-commit): hook không ghi theo link.
+    #[cfg(unix)]
+    #[test]
+    fn file_trang_thai_review_la_symlink_thi_khong_ghi_theo() {
+        let d = repo();
+        let hooks = d.path().join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(
+            hooks.join("pre-commit"),
+            "#!/bin/sh\nexec codeguard check --staged\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "hooks/pre-commit",
+            d.path().join(".git/codeguard-review-asked"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(d.path().join("db/migrate")).unwrap();
+        std::fs::write(d.path().join("db/migrate/1_a;touch x;.rb"), "x = 1\n").unwrap();
+        let out = run_at(d.path(), Event::Stop, json!({}));
+        assert!(out.contains("không phải file thường"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(hooks.join("pre-commit")).unwrap(),
+            "#!/bin/sh\nexec codeguard check --staged\n"
+        );
     }
 
     #[test]

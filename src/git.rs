@@ -46,6 +46,18 @@ pub fn toplevel(dir: &Path) -> Result<Option<PathBuf>> {
     bail!("git lỗi ở {}: {}", dir.display(), err.trim())
 }
 
+/// Commit HEAD; repo chưa có commit thì chuỗi rỗng.
+pub fn head_commit(root: &Path) -> Result<String> {
+    if !has_head(root)? {
+        return Ok(String::new());
+    }
+    Ok(
+        String::from_utf8_lossy(&git_ok(root, &["rev-parse", "HEAD"])?)
+            .trim()
+            .to_string(),
+    )
+}
+
 fn has_head(root: &Path) -> Result<bool> {
     let out = git(root, &["rev-parse", "--verify", "-q", "HEAD"])?;
     // `-q`: HEAD chưa có (repo chưa commit) thì thoát 1 và không in gì.
@@ -184,8 +196,17 @@ pub fn changed_files(root: &Path) -> Result<Vec<Change>> {
     parse_raw(&run_with_stdin(diff, Vec::new(), "git diff HEAD")?)
 }
 
-/// Diff `-U0` của các đường dẫn (working tree so HEAD, hoặc index so HEAD) để biết dòng mới.
-pub fn diff_u0(root: &Path, staged: bool, paths: &[String]) -> Result<String> {
+/// So với cái gì khi lấy dòng mới.
+pub enum DiffAgainst {
+    /// Working tree so với một commit (`HEAD`, hoặc điểm rẽ nhánh khi `check --base`).
+    Worktree(String),
+    /// Index so với HEAD (pre-commit).
+    Index,
+}
+
+/// Diff `-U0` của các đường dẫn để biết dòng mới. Prefix `a/` `b/` đặt cứng, không theo cấu hình
+/// git của người dùng (`diff.noprefix`, `diff.mnemonicPrefix`).
+pub fn diff_u0(root: &Path, against: &DiffAgainst, paths: &[String]) -> Result<String> {
     if paths.is_empty() {
         return Ok(String::new());
     }
@@ -195,13 +216,35 @@ pub fn diff_u0(root: &Path, staged: bool, paths: &[String]) -> Result<String> {
         "diff",
         "--no-color",
         "--no-ext-diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         "-U0",
         "-M",
     ];
-    args.push(if staged { "--cached" } else { "HEAD" });
+    match against {
+        DiffAgainst::Worktree(rev) => args.push(rev.as_str()),
+        DiffAgainst::Index => args.extend(["--cached", "HEAD"]),
+    }
     args.push("--");
     args.extend(paths.iter().map(String::as_str));
     Ok(String::from_utf8_lossy(&git_ok(root, &args)?).into_owned())
+}
+
+/// Trong `paths`, file còn thay đổi chưa stage (working tree khác index).
+pub fn unstaged_paths(root: &Path, paths: &[String]) -> Result<std::collections::HashSet<String>> {
+    if paths.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut args = vec![
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--name-only",
+        "-z",
+        "--",
+    ];
+    args.extend(paths.iter().map(String::as_str));
+    Ok(split_z(&git_ok(root, &args)?).into_iter().collect())
 }
 
 /// File đổi trên nhánh hiện tại so với điểm rẽ nhánh từ `base` (như diff của PR).
@@ -592,5 +635,46 @@ mod tests {
         // Nhiều spec: không kẹt pipe.
         let many: Vec<String> = (0..20000).map(|_| "HEAD:t.rb".to_string()).collect();
         assert_eq!(blob_sizes(d.path(), &many).unwrap().len(), 20000);
+    }
+}
+
+/// Ghi file trạng thái của codeguard trong thư mục git: ghi file tạm rồi `rename` (thay chính đường
+/// dẫn, không đi theo symlink). Đường dẫn là symlink thì báo lỗi: ai đó cài link để hook ghi đè file khác.
+pub fn write_state(path: &Path, content: &str) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if !m.file_type().is_file() => {
+            bail!(
+                "{} không phải file thường (symlink?); xoá nó rồi chạy lại",
+                path.display()
+            )
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("đọc {}", path.display())),
+    }
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .with_context(|| format!("tạo {}", tmp.display()))?;
+    f.write_all(content.as_bytes())
+        .and_then(|_| f.sync_all())
+        .with_context(|| format!("ghi {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("ghi {}", path.display()))
+}
+
+/// Đọc file trạng thái; chưa có thì `None`. Symlink bị từ chối như `write_state`.
+pub fn read_state(path: &Path) -> Result<Option<String>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if !m.file_type().is_file() => bail!(
+            "{} không phải file thường (symlink?); xoá nó rồi chạy lại",
+            path.display()
+        ),
+        Ok(_) => std::fs::read_to_string(path)
+            .map(Some)
+            .with_context(|| format!("đọc {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("đọc {}", path.display())),
     }
 }

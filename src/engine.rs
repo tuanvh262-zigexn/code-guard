@@ -34,6 +34,15 @@ pub struct Engine {
     pub linters: Vec<Linter>,
 }
 
+/// Cache kết quả linter trong thư mục git.
+const LINTER_CACHE: &str = "codeguard-linter-cache";
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct LinterCacheEntry {
+    key: String,
+    findings: Vec<Finding>,
+}
+
 /// Một file đổi để xét checkpoint: đường dẫn, nội dung mới, nội dung cũ (`None` = không có / không đọc).
 pub struct ReviewChange {
     pub path: String,
@@ -326,10 +335,11 @@ impl Engine {
     pub fn run_linters(
         &self,
         stage: Stage,
-        staged: bool,
+        against: git::DiffAgainst,
         changes: &[git::Change],
     ) -> Result<Vec<Finding>> {
         let active: Vec<&Linter> = self.linters.iter().filter(|l| l.runs_at(stage)).collect();
+        let all = changes;
         let changes: Vec<&git::Change> = changes
             .iter()
             .filter(|c| !c.deleted && !self.is_ignored(&c.path))
@@ -337,32 +347,91 @@ impl Engine {
         if active.is_empty() || changes.is_empty() {
             return Ok(Vec::new());
         }
-        let mut specs = Vec::new();
-        for c in &changes {
-            if let Some(b) = &c.base {
-                specs.push(b.clone());
-                if *b != c.path {
-                    specs.push(c.path.clone());
+        let specs = |cs: &[&git::Change]| -> Vec<String> {
+            let mut v = Vec::new();
+            for c in cs {
+                if let Some(b) = &c.base {
+                    v.push(b.clone());
+                    if *b != c.path {
+                        v.push(c.path.clone());
+                    }
+                }
+            }
+            v
+        };
+        let mut added = linter::added_lines(&git::diff_u0(&self.root, &against, &specs(&changes))?);
+        // Pre-commit: linter đọc file trên đĩa, nên file còn thay đổi chưa stage lấy dòng mới theo
+        // bản trên đĩa (so HEAD), không theo index; lỗi trên dòng chưa stage cũng bị báo.
+        let mut unstaged = std::collections::HashSet::new();
+        if matches!(against, git::DiffAgainst::Index) {
+            let paths: Vec<String> = changes.iter().map(|c| c.path.clone()).collect();
+            unstaged = git::unstaged_paths(&self.root, &paths)?;
+            if !unstaged.is_empty() {
+                let dirty: Vec<&git::Change> = changes
+                    .iter()
+                    .copied()
+                    .filter(|c| unstaged.contains(&c.path))
+                    .collect();
+                let worktree = linter::added_lines(&git::diff_u0(
+                    &self.root,
+                    &git::DiffAgainst::Worktree("HEAD".into()),
+                    &specs(&dirty),
+                )?);
+                for c in dirty {
+                    added.insert(
+                        c.path.clone(),
+                        worktree.get(&c.path).cloned().unwrap_or_default(),
+                    );
                 }
             }
         }
-        let added = linter::added_lines(&git::diff_u0(&self.root, staged, &specs)?);
         let targets: Vec<Target> = changes
             .iter()
             .map(|c| Target {
                 path: c.path.clone(),
-                lines: c
-                    .base
-                    .as_ref()
-                    .map(|_| added.get(&c.path).cloned().unwrap_or_default()),
+                // Có bản cũ mà diff không có mục cho file (đổi tên bằng `mv` chưa `git add`, chỉ
+                // đổi quyền file): lint cả file, chặt hơn chứ không im lặng bỏ qua.
+                lines: c.base.as_ref().and_then(|_| added.get(&c.path).cloned()),
             })
             .collect();
+        let head = git::head_commit(&self.root)?;
+        let all_changed: Vec<String> = all.iter().map(|c| c.path.clone()).collect();
+        let cache_path = git::git_path(&self.root, LINTER_CACHE)?;
+        let mut cache: std::collections::BTreeMap<String, LinterCacheEntry> =
+            match git::read_state(&cache_path)? {
+                // Cache hỏng (ghi dở, đổi định dạng) thì chạy lại linter, không dùng kết quả cũ.
+                Some(t) => serde_json::from_str(&t).unwrap_or_default(),
+                None => Default::default(),
+            };
+        let mut cache_dirty = false;
         let mut out = Vec::new();
         for l in active {
             // Linter hỏng (thiếu tool, Docker chưa chạy, quá giờ) là một vi phạm error riêng, không
             // làm mất kết quả của luật khác và không bị coi là sạch.
+            let key = self.linter_key(l, &targets, &head, &all_changed)?;
+            if let Some(hit) = cache.get(&l.cfg.name).filter(|c| c.key == key) {
+                out.extend(hit.findings.iter().cloned());
+                continue;
+            }
             match l.run(&self.root, &targets) {
-                Ok(f) => out.extend(f),
+                Ok(mut f) => {
+                    for x in &mut f {
+                        if unstaged.contains(&x.file) {
+                            x.message.push_str(
+                                " (file còn thay đổi chưa stage: linter đọc bản trên đĩa)",
+                            );
+                        }
+                    }
+                    cache.insert(
+                        l.cfg.name.clone(),
+                        LinterCacheEntry {
+                            key,
+                            findings: f.clone(),
+                        },
+                    );
+                    cache_dirty = true;
+                    out.extend(f);
+                }
                 Err(e) => {
                     let rule_id = format!("linter.{}", l.cfg.name);
                     let message = format!("{e:#}");
@@ -383,6 +452,9 @@ impl Engine {
                 }
             }
         }
+        if cache_dirty {
+            git::write_state(&cache_path, &serde_json::to_string(&cache)?)?;
+        }
         // `severity:` trong cấu hình áp cho cả lỗi linter (`linter.<tên>`).
         Ok(out
             .into_iter()
@@ -396,6 +468,38 @@ impl Engine {
                 Some(f)
             })
             .collect())
+    }
+
+    /// Khoá cache của một lần chạy linter: cấu hình linter, commit HEAD, dòng mới của từng file
+    /// và nội dung MỌI file đã đổi (sửa `.rubocop.yml` cũng làm khoá đổi). Không có gì đổi thì kết
+    /// quả linter không đổi, khỏi chạy lại mỗi lần AI dừng.
+    fn linter_key(
+        &self,
+        l: &Linter,
+        targets: &[Target],
+        head: &str,
+        changed: &[String],
+    ) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(serde_json::to_vec(&l.cfg)?);
+        h.update(head.as_bytes());
+        for t in targets {
+            h.update(t.path.as_bytes());
+            h.update(format!("{:?}\0", t.lines).as_bytes());
+        }
+        for p in changed {
+            h.update(p.as_bytes());
+            match std::fs::read(self.root.join(p)) {
+                Ok(b) => h.update(&b),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => h.update(b"\0missing"),
+                // Thư mục (submodule) hay file không đọc được: tên đã vào khoá.
+                Err(e) if e.kind() == std::io::ErrorKind::IsADirectory => h.update(b"\0dir"),
+                Err(e) => return Err(e).with_context(|| format!("đọc {p}")),
+            }
+            h.update(b"\0");
+        }
+        Ok(format!("{:x}", h.finalize()))
     }
 
     /// Checkpoint review bị kích hoạt bởi các thay đổi (bỏ file trong `ignore`).
@@ -843,7 +947,7 @@ impl Engine {
         let mut out = Vec::new();
         let mut files = Vec::new();
         let changes = git::changed_files(&self.root)?;
-        out.extend(self.run_linters(stage, false, &changes)?);
+        out.extend(self.run_linters(stage, git::DiffAgainst::Worktree("HEAD".into()), &changes)?);
         for c in changes {
             if c.deleted {
                 out.extend(self.test_deleted(&c.path, stage));
@@ -869,7 +973,7 @@ impl Engine {
         let mut out = Vec::new();
         let mut files = Vec::new();
         let changes = git::staged_files(&self.root)?;
-        out.extend(self.run_linters(stage, true, &changes)?);
+        out.extend(self.run_linters(stage, git::DiffAgainst::Index, &changes)?);
         for c in changes {
             if c.deleted {
                 out.extend(self.test_deleted(&c.path, stage));

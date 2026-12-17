@@ -65,6 +65,10 @@ pub struct LinterConfig {
     /// Thư mục chạy lệnh, tương đối từ gốc repo (workspace con). Mặc định: gốc.
     #[serde(default)]
     pub cwd: Option<String>,
+    /// Linter chạy trong container in đường dẫn tuyệt đối của container: thư mục ứng với `cwd`
+    /// trong container (ví dụ `/var/www/app/current`) để ánh xạ về file trong repo.
+    #[serde(default)]
+    pub path_prefix: Option<String>,
     #[serde(default = "linter_stages")]
     pub stages: Vec<Stage>,
     #[serde(default = "linter_timeout")]
@@ -144,6 +148,8 @@ impl Default for Config {
                 "**/.mcp.json",
                 "**/.git/hooks/**",
                 "**/.git/config",
+                // File trạng thái của codeguard trong thư mục git (câu hỏi review đã hỏi, cache linter).
+                "**/.git/codeguard-*",
                 "**/.githooks/**",
                 "**/.husky/**",
                 "**/.claude/hooks/**",

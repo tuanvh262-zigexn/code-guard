@@ -253,3 +253,83 @@ fn linter_that_chi_giu_loi_o_dong_moi_va_bao_loi_khi_hong() {
     let t = text(&codeguard(d.path(), &["check"]));
     assert!(t.contains("quá 1s"), "{t}");
 }
+
+#[test]
+fn linter_in_duong_dan_tuyet_doi_va_cache_va_stage_mot_phan() {
+    let d = repo();
+    // Linter giả in đường dẫn tuyệt đối (như rubocop --format emacs), đếm số lần chạy, và in thêm
+    // một dòng backtrace của gem (không thuộc file nào đang lint).
+    write(
+        d.path(),
+        ".codeguard.yml",
+        "version: 1\nlanguages: [ruby]\nlinters:\n  - name: abs\n    run: [sh, lint.sh]\n    files: ['**/*.rb']\n",
+    );
+    write(
+        d.path(),
+        "lint.sh",
+        "echo run >> .runs\necho '/usr/lib/gems/x.rb:12: warning: deprecated'\nfor f in \"$@\"; do awk -v f=\"$PWD/$f\" '/BAD/{print f\":\"NR\":1: W: Fake: bad\"}' \"$f\"; done\nexit 1\n",
+    );
+    write(d.path(), ".gitignore", ".runs\n");
+    write(d.path(), "app/a.rb", "x = 1\ny = 2\n");
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-qm", "init"]);
+    write(d.path(), "app/a.rb", "x = 1\nBAD\ny = 2\n");
+    // Tên file bắt đầu bằng `-` không thành option của linter.
+    write(d.path(), "-c.rb", "BAD\n");
+    let o = codeguard(d.path(), &["check"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("app/a.rb:2"), "{t}");
+    assert!(t.contains("-c.rb:1"), "{t}");
+    let runs = |d: &Path| {
+        std::fs::read_to_string(d.join(".runs"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    assert_eq!(runs(d.path()), 1);
+    // Không có gì đổi: dùng kết quả cũ, không chạy lại linter.
+    let t = text(&codeguard(d.path(), &["check"]));
+    assert!(t.contains("app/a.rb:2"), "{t}");
+    assert_eq!(runs(d.path()), 1);
+    std::fs::remove_file(d.path().join("-c.rb")).unwrap();
+
+    // Linter thoát lỗi, chỉ in dòng không thuộc file đang lint: là lỗi, không phải sạch.
+    write(d.path(), "app/a.rb", "x = 1\ny = 2\nz = 3\n");
+    let o = codeguard(d.path(), &["check"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("linter.abs"), "{t}");
+
+    // Pre-commit khi file còn thay đổi chưa stage: số dòng theo bản trên đĩa mà linter đọc.
+    write(d.path(), "app/a.rb", "x = 1\ny = 2\nBAD\n");
+    git(d.path(), &["add", "app/a.rb"]);
+    write(d.path(), "app/a.rb", "top = 0\nx = 1\ny = 2\nBAD\n");
+    let o = codeguard(d.path(), &["check", "--staged"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("app/a.rb:4") && t.contains("chưa stage"), "{t}");
+}
+
+#[test]
+fn linter_khong_doc_duoc_diff_theo_cau_hinh_git_nguoi_dung() {
+    let d = repo();
+    write(
+        d.path(),
+        ".codeguard.yml",
+        "version: 1\nlanguages: [ruby]\nlinters:\n  - name: fake\n    run: [sh, lint.sh]\n    files: ['**/*.rb']\n",
+    );
+    write(
+        d.path(),
+        "lint.sh",
+        "for f in \"$@\"; do awk -v f=\"$f\" '/BAD/{print f\":\"NR\":1: W: Fake: bad\"}' \"$f\"; done\nexit 1\n",
+    );
+    write(d.path(), "app/a.rb", "x = 1\n");
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-qm", "init"]);
+    git(d.path(), &["config", "diff.noprefix", "true"]);
+    git(d.path(), &["config", "diff.mnemonicPrefix", "true"]);
+    write(d.path(), "app/a.rb", "x = 1\nBAD\n");
+    let t = text(&codeguard(d.path(), &["check"]));
+    assert!(t.contains("app/a.rb:2"), "{t}");
+}
