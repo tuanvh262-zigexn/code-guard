@@ -333,3 +333,34 @@ fn linter_khong_doc_duoc_diff_theo_cau_hinh_git_nguoi_dung() {
     let t = text(&codeguard(d.path(), &["check"]));
     assert!(t.contains("app/a.rb:2"), "{t}");
 }
+
+#[test]
+fn check_base_bat_ca_phan_da_commit_nhu_ci() {
+    let d = repo();
+    write(
+        d.path(),
+        ".codeguard.yml",
+        "version: 1\nlanguages: [ruby]\nlinters:\n  - name: fake\n    run: [sh, lint.sh]\n    files: ['**/*.rb']\n",
+    );
+    write(
+        d.path(),
+        "lint.sh",
+        "for f in \"$@\"; do awk -v f=\"$f\" '/BAD/{print f\":\"NR\":1: W: Fake: bad\"}' \"$f\"; done\nexit 1\n",
+    );
+    write(d.path(), "app/a.rb", "BAD\nx = 1\n");
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-qm", "init"]);
+    git(d.path(), &["branch", "-M", "main"]);
+    git(d.path(), &["checkout", "-qb", "feature"]);
+    write(d.path(), "app/a.rb", "BAD\nx = 1\nBAD\n");
+    write(d.path(), "app/b.rb", "y = foo rescue nil\n");
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-qm", "feature"]);
+    // Đã commit hết: `check` thường không thấy gì.
+    assert!(codeguard(d.path(), &["check"]).status.success());
+    let o = codeguard(d.path(), &["check", "--base", "main"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("app/a.rb:3") && !t.contains("app/a.rb:1"), "{t}");
+    assert!(t.contains("ruby.rescue-nil"), "{t}");
+}

@@ -151,9 +151,14 @@ const DIFF_RAW: &[&str] = &["-M", "--raw", "-z", "--diff-filter=AMRTD"];
 /// File chưa track được đưa vào một index tạm bằng `add -N`, để git nhận cả đổi tên làm bằng `mv`
 /// thường (chưa `git add`); index thật không bị động tới.
 pub fn changed_files(root: &Path) -> Result<Vec<Change>> {
+    changed_files_vs(root, "HEAD")
+}
+
+/// Như `changed_files` nhưng so working tree với commit `rev` (điểm rẽ nhánh khi `check --base`).
+pub fn changed_files_vs(root: &Path, rev: &str) -> Result<Vec<Change>> {
     let untracked_raw = git_ok(root, &["ls-files", "-z", "--others", "--exclude-standard"])?;
     let untracked = split_z(&untracked_raw);
-    if !has_head(root)? {
+    if rev == "HEAD" && !has_head(root)? {
         let mut out: Vec<Change> = split_z(&git_ok(root, &["ls-files", "-z", "--cached"])?)
             .into_iter()
             .chain(untracked)
@@ -167,7 +172,7 @@ pub fn changed_files(root: &Path) -> Result<Vec<Change>> {
         out.dedup_by(|a, b| a.path == b.path);
         return Ok(out);
     }
-    let mut args = vec!["diff", "HEAD"];
+    let mut args = vec!["diff", rev];
     args.extend(DIFF_RAW);
     if untracked.is_empty() {
         return parse_raw(&git_ok(root, &args)?);
@@ -193,7 +198,11 @@ pub fn changed_files(root: &Path) -> Result<Vec<Change>> {
         .arg(root)
         .args(&args)
         .env("GIT_INDEX_FILE", &index.0);
-    parse_raw(&run_with_stdin(diff, Vec::new(), "git diff HEAD")?)
+    parse_raw(&run_with_stdin(
+        diff,
+        Vec::new(),
+        &format!("git diff {rev}"),
+    )?)
 }
 
 /// So với cái gì khi lấy dòng mới.
@@ -247,15 +256,20 @@ pub fn unstaged_paths(root: &Path, paths: &[String]) -> Result<std::collections:
     Ok(split_z(&git_ok(root, &args)?).into_iter().collect())
 }
 
-/// File đổi trên nhánh hiện tại so với điểm rẽ nhánh từ `base` (như diff của PR).
-/// Trả (commit điểm rẽ nhánh, các thay đổi).
-pub fn range_changes(root: &Path, base: &str) -> Result<(String, Vec<Change>)> {
+/// Commit điểm rẽ nhánh của HEAD từ `base` (như `git merge-base base HEAD`).
+pub fn merge_base(root: &Path, base: &str) -> Result<String> {
     if base.starts_with('-') {
         bail!("ref gốc không hợp lệ: {base}");
     }
     let mb = git_ok(root, &["merge-base", base, "HEAD"])
         .with_context(|| format!("không tìm được điểm rẽ nhánh với `{base}`"))?;
-    let mb = String::from_utf8_lossy(&mb).trim().to_string();
+    Ok(String::from_utf8_lossy(&mb).trim().to_string())
+}
+
+/// File đổi trên nhánh hiện tại so với điểm rẽ nhánh từ `base` (như diff của PR).
+/// Trả (commit điểm rẽ nhánh, các thay đổi).
+pub fn range_changes(root: &Path, base: &str) -> Result<(String, Vec<Change>)> {
+    let mb = merge_base(root, base)?;
     let mut args = vec!["diff", mb.as_str(), "HEAD"];
     args.extend(DIFF_RAW);
     let changes = parse_raw(&git_ok(root, &args)?)?;

@@ -924,10 +924,15 @@ impl Engine {
 
     /// Nội dung ở HEAD của nhiều file trong một lần gọi git.
     fn head_blobs(&self, bases: &[Option<String>]) -> Result<Vec<Option<String>>> {
+        self.blobs_at("HEAD", bases)
+    }
+
+    /// Nội dung cũ ở commit `rev` của các đường dẫn (`None` = không có bản cũ).
+    fn blobs_at(&self, rev: &str, bases: &[Option<String>]) -> Result<Vec<Option<String>>> {
         let specs: Vec<String> = bases
             .iter()
             .flatten()
-            .map(|b| format!("HEAD:{b}"))
+            .map(|b| format!("{rev}:{b}"))
             .collect();
         let mut got = git::blobs(&self.root, &specs)?.into_iter();
         bases
@@ -944,10 +949,21 @@ impl Engine {
 
     /// Vi phạm mới trong các file đã đổi so với HEAD (working tree).
     pub fn check_changed(&self, stage: Stage) -> Result<Vec<Finding>> {
+        self.check_changed_vs(stage, "HEAD")
+    }
+
+    /// Như CI kiểu "chỉ lint phần mới" của nhánh: mọi thay đổi (đã commit và chưa commit) so với
+    /// điểm rẽ nhánh từ `base`.
+    pub fn check_base(&self, base: &str) -> Result<Vec<Finding>> {
+        let mb = git::merge_base(&self.root, base)?;
+        self.check_changed_vs(Stage::Ci, &mb)
+    }
+
+    fn check_changed_vs(&self, stage: Stage, rev: &str) -> Result<Vec<Finding>> {
         let mut out = Vec::new();
         let mut files = Vec::new();
-        let changes = git::changed_files(&self.root)?;
-        out.extend(self.run_linters(stage, git::DiffAgainst::Worktree("HEAD".into()), &changes)?);
+        let changes = git::changed_files_vs(&self.root, rev)?;
+        out.extend(self.run_linters(stage, git::DiffAgainst::Worktree(rev.into()), &changes)?);
         for c in changes {
             if c.deleted {
                 out.extend(self.test_deleted(&c.path, stage));
@@ -958,7 +974,7 @@ impl Engine {
             }
         }
         let bases: Vec<Option<String>> = files.iter().map(|(c, _)| c.base.clone()).collect();
-        for ((c, text), prev) in files.iter().zip(self.head_blobs(&bases)?) {
+        for ((c, text), prev) in files.iter().zip(self.blobs_at(rev, &bases)?) {
             out.extend(self.delta(&c.path, text, prev.as_deref(), stage));
             if let Some(prev) = &prev {
                 out.extend(self.test_shrink(&c.path, text, prev, stage));

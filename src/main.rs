@@ -63,8 +63,12 @@ enum Cmd {
         #[arg(long, conflicts_with = "all")]
         staged: bool,
         /// Toàn repo, trừ baseline (dùng cho CI).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "base")]
         all: bool,
+        /// Mọi thay đổi của nhánh (đã và chưa commit) so với điểm rẽ nhánh từ ref này, ví dụ
+        /// `origin/master`: giống CI chỉ lint phần mới của PR (ccru, rubocop trên diff).
+        #[arg(long, conflicts_with = "staged")]
+        base: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -191,10 +195,17 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 "Xong. Chạy `codeguard audit` để xem hiện trạng, rồi `codeguard baseline` để khoá nợ cũ."
             );
         }
-        Cmd::Check { staged, all, json } => {
+        Cmd::Check {
+            staged,
+            all,
+            base,
+            json,
+        } => {
             let engine = Engine::load(&root)?;
             let findings = if staged {
                 engine.check_staged()?
+            } else if let Some(b) = base {
+                engine.check_base(&b)?
             } else if all {
                 let scan = engine.check_all()?;
                 report::skipped(&scan.too_large, engine.cfg.max_file_bytes);
