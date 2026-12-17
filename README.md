@@ -141,6 +141,7 @@ Không phải làm gì thêm: cứ làm việc với Claude Code như bình thư
 | AI chưa kết thúc, đang trả lời "aiguard review: ..." | Thay đổi chạm vùng rủi ro, AI tự soát lại code | Đọc phần AI báo; mỗi câu chỉ hỏi một lần cho mỗi file |
 | `git commit` bị chặn | Còn vi phạm mới trong file đã stage | Sửa, hoặc xem `aiguard check --staged` |
 | Lệnh shell của AI bị chặn | Lệnh nguy hiểm | Cần thật thì tự chạy trong terminal |
+| AI chưa kết thúc, đang trả lời "aiguard chất lượng: ..." | Code mới có hàm quá phức tạp, khối chép từ chỗ khác, hoặc symbol mới không ai dùng | AI sửa hoặc giải thích; mỗi cảnh báo chỉ hỏi một lần |
 
 Lệnh hay dùng:
 
@@ -149,6 +150,7 @@ aiguard check                      # vi phạm mới trong file đang sửa
 aiguard check --base origin/master # mọi thay đổi của nhánh, như CI (ccru) sẽ thấy khi tạo PR
 aiguard review --base origin/master   # câu hỏi review cho cả nhánh, dùng khi tự review trước khi tạo PR
 aiguard audit                      # xem toàn bộ lỗi cũ của repo (chỉ để tham khảo)
+aiguard complexity app/ --top 20   # hàm phức tạp nhất (chọn chỗ nên tách trước)
 ```
 
 ## Câu hỏi thường gặp
@@ -166,6 +168,10 @@ Bắt nhầm cả loại: báo người quản lý repo aiguard, hoặc hạ m�
 
 **Câu hỏi review khi AI dừng thấy phiền?** Tắt một nhóm: `severity: {review.cache: off}`; tắt hẳn:
 `review_on_stop: false` trong `.aiguard.yml`.
+
+**Cảnh báo độ phức tạp / code trùng / code chết bắt nhầm?** Một chỗ: `# aiguard-allow quality.deadcode -- gọi
+qua send` trên dòng khai báo (hoặc dòng đầu khối trùng). Cả loại: `severity: {quality.duplicate: off}`. Đổi ngưỡng
+hoặc thêm điểm vào: xem [Kiểm tra chất lượng](#kiểm-tra-chất-lượng).
 
 **AI có tự tắt được aiguard không?** Không: AI không được sửa `.aiguard.yml`, `~/.claude/settings.json`,
 `~/.claude.json`, `.git/hooks`, không được chạy `aiguard init` / `setup` / `update` hay `claude mcp remove aiguard`. Chỉ bạn
@@ -288,6 +294,7 @@ của file đoán theo tên / thư mục (`*_controller.rb`, `services/`, `compo
 | `aiguard refs <TÊN> [--path P] [--limit N]` | Mọi chỗ dùng một tên theo AST (như `aiguard_references`) |
 | `aiguard reuse <TỪ> [--kind K] [--path P] [--limit N]` | Tìm code có sẵn để dùng lại (như `aiguard_find_reuse`) |
 | `aiguard context <FILE>` | Ngữ cảnh cho file sắp tạo / sửa (như `aiguard_context`) |
+| `aiguard complexity [PATH] [--top N] [--min-cc N]` | Hàm phức tạp nhất (cyclomatic, độ lồng, số dòng, số tham số), mặc định 20 hàm có cc ≥ 10 |
 | `aiguard serve` | MCP server (stdio) |
 | `aiguard setup [--no-hooks\|--no-mcp\|--uninstall]` | Cắm / gỡ MCP + hook Claude Code mức người dùng (mọi dự án) |
 | `aiguard update [--check]` | Cập nhật lên bản phát hành mới nhất |
@@ -306,6 +313,7 @@ của file đoán theo tên / thư mục (`*_controller.rb`, `services/`, `compo
 | `aiguard_search` | Tìm chuỗi / regex trong repo, có giới hạn số kết quả: tìm theo chữ, chỗ gọi |
 | `aiguard_find_reuse` | Tìm code có sẵn trong kho symbol: component, composable / hook, service, helper, hàm, class, enum, hằng. Xếp: trùng tên > đầu tên > từ trong tên (tách camelCase / snake_case, số ít / nhiều) > chữ ký / doc comment > tên file; ưu tiên `reuse_roots`, file test xếp cuối. Lọc `kind` (loại hoặc vai trò file), `path`. Gọi trước khi viết hàm / component mới |
 | `aiguard_context` | Cho file sắp tạo / sửa: ngôn ngữ + version, luật, câu hỏi review sẽ hỏi, file mẫu (`golden_examples`), file cùng vai trò bên cạnh kèm mục lục, quy ước (kiểu tên file, hậu tố class, class trùng tên file, chỗ đặt test suy từ test của file bên cạnh), code có sẵn liên quan tới tên file. Gọi trước khi tạo file |
+| `aiguard_complexity` | Hàm phức tạp nhất trong repo / thư mục (`path`, `top`, `min_cc`): chọn chỗ nên tách trước khi sửa tiếp |
 | `aiguard_promote_rule` | Thêm luật MỚI từ lỗi review (bắt buộc ví dụ bad, chạy thử trên repo trước; không sửa được luật đã có) |
 
 Các tool đọc giúp AI tốn ít token hơn: xem outline rồi đọc đúng hàm cần sửa thay vì đọc cả file lớn.
@@ -322,6 +330,45 @@ server (vẫn nhanh từ lần gọi thứ hai).
 
 `path` tương đối tính từ thư mục Claude chạy, tuyệt đối thì dùng thẳng; tool không có `path` (`check_changes`,
 `review`, `search`, `references`, `find_reuse`, `promote_rule`) nhận `repo` để chọn repo khi Claude chạy ở thư mục cha của nhiều repo.
+
+## Kiểm tra chất lượng
+
+Ba kiểm tra dựa trên AST, chỉ báo cái **mới** do thay đổi đưa vào (nợ cũ không bị báo), mặc định mức warning:
+
+| Id | Báo khi | Chạy ở |
+|---|---|---|
+| `quality.complexity.cyclomatic` / `.nesting` / `.length` / `.params` | Hàm mới vượt ngưỡng, hoặc hàm cũ bị làm tệ hơn ở số đo đã vượt ngưỡng (`tăng 22 -> 24`) | AI sửa file, AI dừng, `check`, pre-commit |
+| `quality.duplicate` | Khối dòng mới thêm trùng (so theo token, đổi tên biến / giá trị vẫn tính) với code có sẵn: "Khối dòng 30-48 trùng với `x.rb:10-28`" | AI dừng, `check`, pre-commit |
+| `quality.deadcode` | Hàm / class / method mới thêm mà không chỗ nào dùng, hoặc chỉ test dùng | AI dừng, `check`, pre-commit |
+
+Khi AI dừng, mỗi cảnh báo chất lượng được hỏi AI một lần (sửa hoặc giải thích cho người dùng), không chặn mãi.
+`check --all` / `audit` / `baseline` không chạy trùng lặp và code chết (chỉ có nghĩa với thay đổi); `audit` in
+thêm 10 hàm phức tạp nhất.
+
+```yaml
+complexity:
+  max_cc: 15          # số nhánh độc lập (if / case / && / rescue...)
+  max_nesting: 4      # độ lồng của cấu trúc điều khiển
+  max_fn_lines: 80
+  max_params: 6
+  severity: warning
+  exclude: ["**/db/**"]   # mặc định đã bỏ db / migrate / migrations / *.min.* / generated
+duplicate:
+  min_lines: 8        # khối trùng tối thiểu (dòng có token)
+  min_tokens: 50
+  max_matches: 3      # trùng với hơn 3 chỗ = khuôn mẫu chung của dự án, không báo
+deadcode:
+  entrypoints: ["app/controllers/**", "lib/tasks/**"]   # thay danh sách mặc định (xem DESIGN.md)
+  entry_names: ["perform", "call"]                      # tên framework tự gọi
+workspaces:
+  - path: legacy
+    complexity: {max_cc: 25}   # ngưỡng riêng một thư mục
+```
+
+Code chết là ước lượng: gọi động (`send("x_#{k}")`, `getattr`, tên ghép chuỗi) không thấy được. aiguard bỏ qua
+symbol có dấu hiệu gọi động, file điểm vào (controller, job, migration, route...), method override lớp cha
+ngoài repo; view (`.erb`, `.haml`, template Vue) được tìm theo chữ. Comment chứa code đã có luật
+`universal.comment.commented-out-code`.
 
 ## Viết luật
 

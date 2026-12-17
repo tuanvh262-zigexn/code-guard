@@ -21,7 +21,11 @@ src/
   context.rs     ngữ cảnh cho file sắp tạo: luật, checkpoint, file mẫu, file bên cạnh, quy ước đặt tên / test
   ast/           tree-sitter: khai báo trong file (outline / read_symbol), chỗ dùng một tên (references)
     mod.rs       API chung (Symbol, Kind, symbols, occurrences, references), duyệt cây, chạy song song
+    metrics.rs   số đo từng hàm: cyclomatic, độ lồng, số dòng, số tham số
     ruby.rs  javascript.rs (JS / TS / TSX / khối <script> Vue)  python.rs  go.rs  php.rs  rust.rs
+  quality/       kiểm tra chất lượng trên thay đổi (AST): độ phức tạp, code trùng, code chết
+    mod.rs       dữ liệu thay đổi, đọc file song song, vân tay + aiguard-allow
+    complexity.rs  duplicate.rs  deadcode.rs
   linter.rs      chạy linter thật của dự án trên file đã đổi, chỉ giữ lỗi ở dòng mới (khớp CI)
   review.rs      checkpoint review: vùng rủi ro máy không kết luận được -> câu hỏi cho AI / người review
   promote.rs     lỗi review -> luật
@@ -116,6 +120,7 @@ viết ở checkpoint của dự án, không đưa vào core.
 | `universal.test.removed` | Bớt test case / assertion, hoặc xoá file test | error khi AI sửa / dừng; warning khi commit / CI |
 | `universal.file.sensitive` | Commit file bí mật (`sensitive_paths`, trừ `sensitive_allow`) | error |
 | `universal.file.large` | Commit file nhị phân hoặc lớn hơn `max_commit_bytes` (5 MB) | warning |
+| `quality.complexity.*`, `quality.duplicate`, `quality.deadcode` | Hàm mới / bị làm tệ hơn vượt ngưỡng, khối mới chép code có sẵn, symbol mới không ai dùng (xem Kiểm tra chất lượng) | warning |
 
 Đổi mức được bằng `severity:` như luật thường. Ngoài ra AI bị chặn ghi file bí mật và file được bảo vệ ngay ở
 PreToolUse (không phải vi phạm, không tắt được bằng allow).
@@ -268,13 +273,112 @@ Luật cho version mà binary chưa có: thêm vào `.aiguard/rules/` của dự
 
 | # | Nhược điểm | Cách xử lý ở đây | Trạng thái |
 |---|---|---|---|
-| 1 | Không hỗ trợ Ruby | Module `ruby` hạng nhất: luật Ruby/Rails, tìm version Ruby + Rails từ `.ruby-version` / `Gemfile.lock`, luật theo version (Ruby 2.1 cấm `&.`, `dig`; Rails ≥ 6.1 cấm `update_attributes`...). tree-sitter-ruby cho outline / read_symbol / references. Bước tiếp: độ phức tạp, code chết (không theo import vì Rails autoload, sẽ dựa vào quy ước Zeitwerk) | Luật + version + AST đọc code: xong. Độ phức tạp / code chết: bước sau |
+| 1 | Không hỗ trợ Ruby | Module `ruby` hạng nhất: luật Ruby/Rails, tìm version Ruby + Rails từ `.ruby-version` / `Gemfile.lock`, luật theo version (Ruby 2.1 cấm `&.`, `dig`; Rails ≥ 6.1 cấm `update_attributes`...). tree-sitter-ruby cho outline / read_symbol / references, độ phức tạp, code trùng, code chết (không theo import vì Rails autoload: theo tên + callback `before_action :x` + view) | Xong |
 | 2 | Repo non, không CI, không binary | CI chạy fmt, clippy `-D warnings`, test (cả test CLI trên repo git thật), build không module, `rules --test`; toolchain cố định. Workflow release build binary macOS arm64/x86_64 + Linux x86_64/arm64 kèm SHA256, kiểm tag khớp `Cargo.toml`, chỉ phát hành khi mọi target build xong | CI: xong. Binary: có workflow, chưa phát hành bản nào |
 | 3 | Giới thiệu nói quá | README chỉ ghi điều kiểm chứng được. Mỗi luật có ví dụ bad/good chạy trong test. Số đo thật ghi kèm ngày và repo | Xong |
 | 4 | Vòng lặp Stop hook | Có `stop_hook_active`: lần thứ hai chỉ báo cho người dùng (`systemMessage`), không chặn nữa. Có test | Xong |
 | 5 | Regex dễ bắt nhầm / bỏ sót | Chỉ chặn vi phạm mới; `scope` code/comment theo ký hiệu comment từng ngôn ngữ; `files` source/test; `not_pattern`; mức warning; `aiguard-allow` bắt buộc lý do; `promote` bắt buộc ví dụ và chạy thử trên repo; đo trên repo thật trước khi bật luật mới | Giảm được bắt nhầm; luật vẫn là regex theo dòng (xem Giới hạn). AST mới dùng cho tool đọc code |
-| 6 | Phạm vi quá rộng | Chỉ Claude Code + git (không 5 IDE). Không đọc config của 10 linter. Không tự tìm code chết / trùng lặp ở core. Ngôn ngữ là module độc lập, chỉ thêm khi có dự án cần | Xong |
+| 6 | Phạm vi quá rộng | Chỉ Claude Code + git (không 5 IDE). Không đọc config của 10 linter. Code chết / trùng lặp chỉ xét phần thay đổi đưa vào, không quét cả repo. Ngôn ngữ là module độc lập, chỉ thêm khi có dự án cần | Xong |
 | 7 | Rủi ro bảo mật | Không có `--deep`. Lệnh duy nhất lấy từ config là `linters` (mảng argv, không qua shell, tên file bắt đầu bằng `-` được thêm `./`); linter chạy với cấu hình của chính dự án (`.rubocop.yml`, `.eslintrc.js` có thể chứa code), như CI vẫn chạy. `.aiguard.yml` và file trạng thái `.git/aiguard-*` (ghi bằng file tạm + rename, từ chối symlink) được bảo vệ khỏi AI. `rules_dir` / `baseline` phải nằm trong repo. File cấu hình guard / hook / `.git/config` được bảo vệ khỏi AI qua Write/Edit và các lệnh ghi phổ biến qua Bash (đường dẫn chuẩn hoá `..`, symlink, không phân biệt hoa thường). AI không được tự chạy `aiguard init` / `promote` / `baseline --allow-grow`, không thêm `aiguard-allow` qua shell; MCP promote chỉ thêm luật mới và Claude Code luôn hỏi trước | Phần lớn; còn lỗ ở Giới hạn |
+
+## Kiểm tra chất lượng (`src/quality/`)
+
+Cùng mô hình "chỉ chặn cái mới": mỗi kiểm tra chỉ xét phần thay đổi đưa vào, ra `Finding` thường (vân tay,
+`aiguard-allow`, `severity`), nên đi chung đường với luật ở hook / `check` / pre-commit.
+
+| Chỗ chạy | Độ phức tạp | Trùng lặp | Code chết |
+|---|---|---|---|
+| PreToolUse (AI sắp ghi) | file đang sửa (chỉ chặn nếu nâng lên error) | không | không |
+| PostToolUse | file vừa ghi (báo cho AI) | không | không |
+| Stop / `check` / `check --base` / pre-commit (bản trong index) | có | có | có |
+| `check --all` / `audit` / `baseline` | `audit` in bảng xếp hạng | không | không |
+
+Trùng lặp và code chết cần nhìn cả repo nên không chạy mỗi lần ghi file. Không đưa vào `scan_all` / baseline:
+ở chế độ toàn repo "mới" không có nghĩa (mọi hàm đều "mới"), baseline sẽ phải khoá hàng nghìn mục. Hook Stop hỏi
+AI mỗi cảnh báo chất lượng một lần (vân tay lưu ở `.git/aiguard-quality-asked`, được bảo vệ như file trạng thái
+khác; cảnh báo biến mất thì quên); lượt đã bị chặn (`stop_hook_active`) không hỏi thêm.
+
+### Độ phức tạp
+
+- Đo theo AST (`ast::metrics`), mỗi hàm / method có grammar: cyclomatic = 1 + số nhánh (if / elsif / unless /
+  while / for / case-when / rescue / catch / `?:` / modifier `if` Ruby, mỗi `&&` `||` `and` `or` `??`, mỗi nhánh
+  `match` Rust trừ một); độ lồng = số cấu trúc điều khiển lồng nhau (else-if không tính thêm, block / closure không
+  tính); số dòng = dòng của khối khai báo; tham số bỏ `self` / `cls`. Hàm lồng có tên đo riêng; closure tính vào
+  hàm bao ngoài.
+- So với bản trước của file (HEAD, index, hoặc trước khi sửa) theo (tên đầy đủ, thứ tự xuất hiện). Báo khi hàm
+  mới vượt ngưỡng, hoặc hàm cũ có số đo **tăng** mà sau khi tăng vượt ngưỡng. Hàm cũ đã vượt mà không tệ hơn: im.
+  Vân tay theo tên hàm + số đo, nên sửa hàm lớn thêm một nhánh nữa lại được nhắc.
+- Ngưỡng mặc định và lý do:
+  - `max_cc: 15`: McCabe đề xuất 10, SonarQube mặc định 10 cho hàm (15 cho cognitive), RuboCop
+    `Metrics/CyclomaticComplexity` 7 / `PerceivedComplexity` 8. Chọn 15 vì chỉ chặn cái mới (không cần chặt để dọn
+    nợ) và trên ba dự án thật 10 bắt cả hàm switch / mapping phẳng dễ đọc; 15 vẫn bắt các hàm thật sự khó test.
+  - `max_nesting: 4`: Linux kernel coding style và nhiều style guide coi quá 3 tầng thụt là dấu hiệu tách hàm;
+    RuboCop `Metrics/BlockNesting` 3 (không tính hàm). 4 cho phép `loop > if > case > if` thường gặp.
+  - `max_fn_lines: 80`: vừa một màn hình; RuboCop mặc định 10 dòng quá chặt cho Rails thật, Pylint
+    `max-statements` 50 câu lệnh tương đương khoảng 70–80 dòng.
+  - `max_params: 6`: Pylint `max-args` 5, Clippy `too_many_arguments` 7; 6 ở giữa, cho phép hàm khởi tạo có nhiều
+    phụ thuộc.
+- Ngưỡng đổi theo workspace (`workspaces[].complexity`), ví dụ thư mục legacy nới ngưỡng.
+- Không đo file test, `ignore`, `complexity.exclude` (mặc định db / migrate / migrations / minified / generated),
+  khối `#[cfg(test)] mod` trong file Rust.
+
+### Trùng lặp (type-2)
+
+- Tách token theo ngôn ngữ (bỏ comment theo ký hiệu comment của ngôn ngữ); định danh -> `ID`, số -> `NUM`,
+  chuỗi -> `STR`; từ khoá và dấu giữ nguyên. Đổi tên biến / giá trị vẫn tính là trùng; đổi cấu trúc thì không.
+- Cửa sổ `min_tokens` token, băm lăn (đa thức, tràn số tự nhiên). Chỉ tra cửa sổ nằm hoàn toàn trên dòng mới
+  thêm (`git diff -U0`; file mới = mọi dòng). Quét song song mọi file cùng ngôn ngữ trong repo (đọc bản đang sửa
+  thay cho bản trên đĩa với pre-commit), so khớp token thật để loại va chạm băm, gộp cửa sổ liền nhau thành khối.
+- Bỏ: khối dưới `min_lines` dòng có token; khối lặp ít dạng dòng (nửa số dòng trở lên phải khác dạng: danh sách
+  hằng, gán lần lượt từng trường); hai khối chạm / chồng nhau trong cùng file (dãy dòng na ná liền mạch); khối
+  trùng với hơn `max_matches` chỗ (khuôn mẫu chung của framework); chỗ trùng với chính phần vừa thêm khác (chỉ báo
+  một lần); file cấu hình / văn bản / ERB / SQL / CSS; `duplicate.exclude` (mặc định như complexity).
+- Không có chỉ mục lưu đĩa: mỗi lần quét lại trong bộ nhớ. Chạy được trên repo chỉ đọc (mount `:ro`), không có
+  cache cũ / hỏng, đổi lại là đọc lại cả repo mỗi lần (xem số đo dưới).
+
+### Code chết
+
+- Ứng viên: symbol có trong bản mới mà bản cũ không có (theo loại + tên đầy đủ, đếm số lần), trừ file test, file
+  điểm vào (`deadcode.entrypoints`), tên framework tự gọi (`deadcode.entry_names`), `impl` / module, `__dunder__`,
+  tên Go viết hoa (export), hàm có decorator / attribute, `export default`, method trong `impl Trait for`.
+- Chỗ dùng: AST (`ast::occurrences`, bỏ chính khai báo) ở file có grammar; theo chữ (ranh giới từ) ở file không có
+  grammar (ERB, HAML, YAML, routes...) và template Vue; tên sát dấu nháy / `:` / `/` ở mọi file (`before_action
+  :x`, `send(:x)`, `render 'x'`); class thêm dạng snake / kebab, số ít / số nhiều (`has_many :user_profiles`,
+  `<user-profile>`).
+- Dấu hiệu gọi động trong code chạy thật thì coi là có dùng: `x_#{`, `x_${`, `"x_" +`, `x_%s`, `}_x`, `Ns::#{`...
+- Method của class có lớp cha không định nghĩa trong repo (gem / thư viện) có thể là override hook của thư viện:
+  không báo. Class chết thì chỉ báo class, không báo từng method bên trong.
+- Chỉ test dùng: báo riêng ("chỉ được dùng trong test (n dòng)").
+- Danh sách điểm vào mặc định: `main.*`, `*.config.*`, `bin/`, `cmd/`, `script(s)/`, `config/`, `db/`;
+  Rails `app/controllers|jobs|workers|sidekiq|mailers|helpers|channels|graphql|admin|decorators|serializers|policies|validators|inputs|views`,
+  `lib/tasks`, `*.rake`, `Rakefile`, `*.gemspec`; JS `pages|views|router|routes|layouts|plugins|middleware|store(s)`;
+  Python `__init__.py`, `manage.py`, `conftest.py`; Laravel `app/Http/Controllers|Console|Providers`; Rust
+  `build.rs`, `src/lib.rs`. Đặt `deadcode.entrypoints` là thay cả danh sách.
+- Comment chứa code: đã có luật `universal.comment.commented-out-code` (theo dòng, chỉ dòng mới), không làm lại.
+
+### Số đo
+
+17/12/2026, Docker Linux arm64, bản release, mỗi repo 60 commit gần nhất trên nhánh chính, `check --base <cha>`
+từng commit (repo mount chỉ đọc, chạy trên bản clone trong container), so với cùng lệnh khi tắt ba kiểm tra:
+
+| Repo | Thời gian `check --base` mỗi commit | Thêm do kiểm tra chất lượng | Độ phức tạp | Trùng | Code chết |
+|---|---|---|---|---|---|
+| Rails 3.2 lớn (6,7 nghìn file) | TB 0,14 s, max 0,78 s | +0,3–0,5 s ở commit 21–34 file (ấm); lạnh tới ~2,5 s | 18 | 5 | 0 |
+| Rails 7.1 API | TB 0,07 s, max 0,16 s | | 7 | 10 | 4 |
+| Rails 5.0 media | TB 0,06 s, max 0,12 s | | 3 | 2 | 0 |
+
+Soát tay:
+- Độ phức tạp: đều đúng. Phần lớn là hàm cũ rất lớn được thêm một nhánh (`tăng 22 -> 23`); đó là chủ đích (không
+  để hàm đã quá lớn lớn thêm), nhưng là chỗ ồn nhất.
+- Trùng: soát tất cả, đều là chép thật (cặp service v1 / v2 gần như nguyên file, `prefecture_type` / `city_type`,
+  `customer_information` / `admin_information`, ba hàm `fetch_*_counts` giống nhau).
+- Code chết: 4 method mới không dùng hoặc chỉ spec dùng, đúng.
+
+Bắt nhầm đã sửa trong lúc đo: helper `spec/support`, `send("register_#{key}")`, decorator Draper, override của
+gem, migration, boilerplate GraphQL, SCSS, danh sách gán lặp. Chạy trên chính repo aiguard: các hàm mới của
+`src/quality` từng vượt ngưỡng và đã được tách nhỏ theo cảnh báo.
+
+`aiguard complexity` cả repo Rails 3.2 lớn: 7.814 hàm / 1.434 file trong 0,44 s (ấm).
 
 ## Đo trên repo thật
 
@@ -328,3 +432,14 @@ chuỗi trong test; `.unwrap()` từ 326 xuống 37 cảnh báo nhờ coi phần
 - References theo tên, không theo kiểu: hai method cùng tên ở hai class đều được tính (chỗ định nghĩa cho thấy
   có mấy nơi khai báo). Template của Vue / ERB chưa được parse; gọi động (`send("na" + "me")`, `$obj->$m()`)
   không thấy được.
+- Kiểm tra chất lượng:
+  - Code chết dò chỗ dùng theo tên (không theo kiểu): một method trùng tên với method khác đang được gọi thì coi
+    là có dùng (bỏ sót, không bắt nhầm). Gọi động không có dấu hiệu chữ (`public_send(var)`, `$obj->$m()`,
+    reflection) không thấy được; khi đó dùng `aiguard-allow` hoặc `deadcode.entry_names`.
+  - Trùng lặp không có chỉ mục: mỗi lần đọc lại mọi file cùng ngôn ngữ (song song). Repo rất lớn, lần đầu lạnh
+    (chưa có trong page cache) có thể mất vài giây.
+  - Độ lồng không tính block / closure (`each do`, `map { }`): callback lồng sâu không bị báo.
+  - Hàm cũ đã vượt ngưỡng bị báo mỗi khi thêm một nhánh / một dòng: ồn ở file legacy; nới ngưỡng theo workspace
+    hoặc hạ `severity`.
+  - Không có trong `check --all` / baseline (chỉ xét thay đổi), nên CI chạy `check --all` không thấy; CI muốn thấy
+    thì chạy `check --base origin/main`.

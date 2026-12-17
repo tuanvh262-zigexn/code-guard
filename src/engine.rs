@@ -6,7 +6,7 @@ use crate::linter::{self, Linter, Target};
 use crate::review::{self, Checkpoint, Hit};
 use crate::rule::{self, Rule, Stage};
 use crate::workspace::{self, Workspace};
-use crate::{baseline::Baseline, git, lang};
+use crate::{baseline::Baseline, git, lang, quality};
 use anyhow::{Context, Result, bail};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::Regex;
@@ -67,7 +67,7 @@ pub struct Scan {
     pub too_large: Vec<String>,
 }
 
-fn build_globs(patterns: &[String], what: &str) -> Result<GlobSet> {
+pub(crate) fn build_globs(patterns: &[String], what: &str) -> Result<GlobSet> {
     let mut b = GlobSetBuilder::new();
     for p in patterns {
         b.add(
@@ -177,13 +177,57 @@ const FILE_LARGE: EngineCheck = EngineCheck {
     message: "Commit file nhị phân hoặc lớn hơn max_commit_bytes.",
     fix: "Đưa file lớn ra ngoài repo (GCS / Git LFS) hoặc thêm vào .gitignore.",
 };
+/// Kiểm tra chất lượng (src/quality): thông báo dựng theo từng vi phạm, ở đây chỉ để liệt kê.
+const fn quality_check(id: &'static str, message: &'static str) -> EngineCheck {
+    EngineCheck {
+        id,
+        category: quality::CATEGORY,
+        message,
+        fix: "",
+    }
+}
+const Q_CC: EngineCheck = quality_check(
+    quality::complexity::CYCLOMATIC,
+    "Hàm mới / bị sửa có độ phức tạp vòng vượt complexity.max_cc (hoặc tăng khi đã vượt).",
+);
+const Q_NESTING: EngineCheck = quality_check(
+    quality::complexity::NESTING,
+    "Hàm mới / bị sửa lồng if / loop sâu hơn complexity.max_nesting.",
+);
+const Q_LENGTH: EngineCheck = quality_check(
+    quality::complexity::LENGTH,
+    "Hàm mới / bị sửa dài hơn complexity.max_fn_lines dòng.",
+);
+const Q_PARAMS: EngineCheck = quality_check(
+    quality::complexity::PARAMS,
+    "Hàm mới / bị sửa có nhiều tham số hơn complexity.max_params.",
+);
+const Q_DUP: EngineCheck = quality_check(
+    quality::duplicate::ID,
+    "Code mới chép lại một khối đã có trong repo (duplicate.min_lines / min_tokens).",
+);
+const Q_DEAD: EngineCheck = quality_check(
+    quality::deadcode::ID,
+    "Hàm / class / hằng mới thêm mà không chỗ nào trong repo dùng.",
+);
+
 /// Để `aiguard rules` liệt kê đủ.
-pub const ENGINE_CHECKS: &[&EngineCheck] = &[&TEST_SHRUNK, &FILE_SENSITIVE, &FILE_LARGE];
+pub const ENGINE_CHECKS: &[&EngineCheck] = &[
+    &TEST_SHRUNK,
+    &FILE_SENSITIVE,
+    &FILE_LARGE,
+    &Q_CC,
+    &Q_NESTING,
+    &Q_LENGTH,
+    &Q_PARAMS,
+    &Q_DUP,
+    &Q_DEAD,
+];
 
 /// Luật không tắt được bằng aiguard-allow.
 const UNSUPPRESSIBLE: &[&str] = &["universal.bypass.aiguard-allow"];
 
-fn suppressed(rule_id: &str, line: &str) -> bool {
+pub(crate) fn suppressed(rule_id: &str, line: &str) -> bool {
     if UNSUPPRESSIBLE.contains(&rule_id) {
         return false;
     }
@@ -347,18 +391,7 @@ impl Engine {
         if active.is_empty() || changes.is_empty() {
             return Ok(Vec::new());
         }
-        let specs = |cs: &[&git::Change]| -> Vec<String> {
-            let mut v = Vec::new();
-            for c in cs {
-                if let Some(b) = &c.base {
-                    v.push(b.clone());
-                    if *b != c.path {
-                        v.push(c.path.clone());
-                    }
-                }
-            }
-            v
-        };
+        let specs = |cs: &[&git::Change]| diff_specs(cs.iter().copied());
         let mut added = linter::added_lines(&git::diff_u0(&self.root, &against, &specs(&changes))?);
         // Pre-commit: linter đọc file trên đĩa, nên file còn thay đổi chưa stage lấy dòng mới theo
         // bản trên đĩa (so HEAD), không theo index; lỗi trên dòng chưa stage cũng bị báo.
@@ -854,11 +887,55 @@ impl Engine {
         )
     }
 
-    /// Vi phạm mới khi sửa từ `before` thành `after` (dùng cho PreToolUse).
-    pub fn edit_findings(&self, rel: &str, before: &str, after: &str) -> Vec<Finding> {
+    /// Vi phạm mới khi sửa từ `before` thành `after` (dùng cho PreToolUse). Độ phức tạp chỉ tính
+    /// trên file đang sửa; trùng lặp / code chết cần cả repo nên để tới khi dừng / commit.
+    pub fn edit_findings(&self, rel: &str, before: &str, after: &str) -> Result<Vec<Finding>> {
         let mut out = self.delta(rel, after, Some(before), Stage::Edit);
         out.extend(self.test_shrink(rel, after, before, Stage::Edit));
-        out
+        out.extend(quality::complexity::check(self, rel, after, Some(before))?);
+        Ok(out)
+    }
+
+    /// Vi phạm mới của một file so với bản trước (`None` = file mới): luật regex, test bị bớt, độ
+    /// phức tạp của hàm. Dùng cho PostToolUse và MCP `aiguard_check_file`.
+    pub fn file_findings(
+        &self,
+        rel: &str,
+        text: &str,
+        prev: Option<&str>,
+        stage: Stage,
+    ) -> Result<Vec<Finding>> {
+        let mut out = self.delta(rel, text, prev, stage);
+        if let Some(prev) = prev {
+            out.extend(self.test_shrink(rel, text, prev, stage));
+        }
+        out.extend(quality::complexity::check(self, rel, text, prev)?);
+        Ok(out)
+    }
+
+    /// Trùng lặp + code chết của cả thay đổi: `files` là (thay đổi, nội dung mới, nội dung cũ);
+    /// dòng mới lấy theo `git diff -U0` so với `against`.
+    fn change_quality(
+        &self,
+        against: git::DiffAgainst,
+        files: &[(&git::Change, &str, Option<&str>)],
+    ) -> Result<Vec<Finding>> {
+        let specs = diff_specs(files.iter().map(|(c, ..)| *c));
+        let added = linter::added_lines(&git::diff_u0(&self.root, &against, &specs)?);
+        let changes: Vec<quality::Changed> = files
+            .iter()
+            .map(|(c, new, old)| quality::Changed {
+                path: &c.path,
+                new,
+                old: *old,
+                // Có bản cũ mà diff không có mục (chỉ đổi quyền file...): không có dòng mới.
+                added: c
+                    .base
+                    .as_ref()
+                    .map(|_| added.get(&c.path).cloned().unwrap_or_default()),
+            })
+            .collect();
+        quality::check_changes(self, &changes)
     }
 
     /// Đọc file trên đĩa để quét. Lỗi đọc (quyền...) là lỗi, không bị coi như "không có file".
@@ -884,6 +961,18 @@ impl Engine {
             return Ok(Source::Unsupported);
         }
         Ok(Source::Text(decode(bytes)))
+    }
+
+    /// Nội dung file văn bản `rel` để tìm kiếm; `None` = lớn hơn `max_file_bytes` hoặc nhị phân
+    /// (có byte NUL). Không lọc theo ngôn ngữ / `ignore` (nơi gọi đã lọc danh sách file).
+    pub fn read_text(&self, rel: &str) -> Result<Option<String>> {
+        let path = self.root.join(rel);
+        let meta = std::fs::metadata(&path).with_context(|| format!("đọc {}", path.display()))?;
+        if meta.len() > self.cfg.max_file_bytes {
+            return Ok(None);
+        }
+        let bytes = std::fs::read(&path).with_context(|| format!("đọc {}", path.display()))?;
+        Ok((!bytes.contains(&0)).then(|| decode(bytes)))
     }
 
     /// Mọi file trong repo không bị bỏ qua (tôn trọng .gitignore và `ignore`).
@@ -1066,12 +1155,16 @@ impl Engine {
             }
         }
         let bases: Vec<Option<String>> = files.iter().map(|(c, _)| c.base.clone()).collect();
-        for ((c, text), prev) in files.iter().zip(self.blobs_at(rev, &bases)?) {
-            out.extend(self.delta(&c.path, text, prev.as_deref(), stage));
-            if let Some(prev) = &prev {
-                out.extend(self.test_shrink(&c.path, text, prev, stage));
-            }
+        let prevs = self.blobs_at(rev, &bases)?;
+        for ((c, text), prev) in files.iter().zip(&prevs) {
+            out.extend(self.file_findings(&c.path, text, prev.as_deref(), stage)?);
         }
+        let triples: Vec<_> = files
+            .iter()
+            .zip(&prevs)
+            .map(|((c, text), prev)| (c, text.as_str(), prev.as_deref()))
+            .collect();
+        out.extend(self.change_quality(git::DiffAgainst::Worktree(rev.into()), &triples)?);
         Ok(out)
     }
 
@@ -1130,6 +1223,7 @@ impl Engine {
             }
         }
         let mut blobs = git::blobs(&self.root, &specs)?.into_iter();
+        let mut contents = Vec::new();
         for c in &scan {
             let text = blobs
                 .next()
@@ -1143,11 +1237,15 @@ impl Engine {
                     .map(decode),
                 None => None,
             };
-            out.extend(self.delta(&c.path, &text, prev.as_deref(), stage));
-            if let Some(prev) = &prev {
-                out.extend(self.test_shrink(&c.path, &text, prev, stage));
-            }
+            out.extend(self.file_findings(&c.path, &text, prev.as_deref(), stage)?);
+            contents.push((text, prev));
         }
+        let triples: Vec<_> = scan
+            .iter()
+            .zip(&contents)
+            .map(|(c, (text, prev))| (c, text.as_str(), prev.as_deref()))
+            .collect();
+        out.extend(self.change_quality(git::DiffAgainst::Index, &triples)?);
         Ok(out)
     }
 
@@ -1163,6 +1261,21 @@ impl Engine {
         }
         Ok(scan)
     }
+}
+
+/// Đường dẫn đưa cho `git diff` để lấy dòng mới: tên cũ (và tên mới nếu đổi tên) của file có bản
+/// cũ; file mới không cần diff (mọi dòng là mới).
+fn diff_specs<'a>(changes: impl Iterator<Item = &'a git::Change>) -> Vec<String> {
+    let mut v = Vec::new();
+    for c in changes {
+        if let Some(b) = &c.base {
+            v.push(b.clone());
+            if *b != c.path {
+                v.push(c.path.clone());
+            }
+        }
+    }
+    v
 }
 
 /// Mọi file dưới `p` (hoặc chính `p` nếu là file); bỏ qua symlink thư mục để không đi vòng.

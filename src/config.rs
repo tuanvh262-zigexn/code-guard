@@ -61,6 +61,267 @@ pub struct Config {
     /// File mẫu chuẩn theo vai trò (`controller: app/controllers/users_controller.rb`):
     /// `aiguard_context` đưa cho AI khi tạo file cùng vai trò. File phải tồn tại.
     pub golden_examples: BTreeMap<String, String>,
+    /// Ngưỡng độ phức tạp của hàm (chỉ báo hàm mới hoặc hàm bị làm tệ hơn).
+    pub complexity: ComplexityConfig,
+    /// Code mới chép lại một khối đã có trong repo.
+    pub duplicate: DuplicateConfig,
+    /// Hàm / class / hằng mới thêm mà không chỗ nào dùng.
+    pub deadcode: DeadcodeConfig,
+}
+
+/// Ngưỡng độ phức tạp của một hàm. Vượt ngưỡng chỉ bị báo khi hàm mới, hoặc số đo tăng so với bản
+/// trước (hàm cũ đã lớn mà không bị làm tệ hơn thì không báo).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ComplexityConfig {
+    /// Độ phức tạp vòng (1 + số nhánh if / loop / case / && ...).
+    pub max_cc: usize,
+    /// Số tầng if / loop / switch / try lồng nhau.
+    pub max_nesting: usize,
+    /// Số dòng của hàm.
+    pub max_fn_lines: usize,
+    pub max_params: usize,
+    /// off | warning | error. `severity:` theo id (`quality.complexity.*`) vẫn ghi đè được.
+    pub severity: Level,
+    /// Glob file không đo (migration dài là bình thường), ngoài file test và `ignore`.
+    pub exclude: Vec<String>,
+}
+
+/// Glob mặc định của file không xét độ phức tạp / trùng lặp: migration, code sinh tự động.
+fn generated_globs() -> Vec<String> {
+    [
+        "**/db/**",
+        "**/migrate/**",
+        "**/migrations/**",
+        "**/*.min.*",
+        "**/*.generated.*",
+        "**/generated/**",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+impl Default for ComplexityConfig {
+    fn default() -> Self {
+        Self {
+            max_cc: 15,
+            max_nesting: 4,
+            max_fn_lines: 80,
+            max_params: 6,
+            severity: Level::Warning,
+            exclude: generated_globs(),
+        }
+    }
+}
+
+/// Ghi đè ngưỡng độ phức tạp cho một workspace (trường bỏ trống lấy của gốc).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ComplexityPatch {
+    pub max_cc: Option<usize>,
+    pub max_nesting: Option<usize>,
+    pub max_fn_lines: Option<usize>,
+    pub max_params: Option<usize>,
+    pub severity: Option<Level>,
+}
+
+impl ComplexityPatch {
+    fn apply(&self, base: &ComplexityConfig) -> ComplexityConfig {
+        ComplexityConfig {
+            max_cc: self.max_cc.unwrap_or(base.max_cc),
+            max_nesting: self.max_nesting.unwrap_or(base.max_nesting),
+            max_fn_lines: self.max_fn_lines.unwrap_or(base.max_fn_lines),
+            max_params: self.max_params.unwrap_or(base.max_params),
+            severity: self.severity.unwrap_or(base.severity),
+            exclude: base.exclude.clone(),
+        }
+    }
+}
+
+/// Phát hiện code mới trùng một khối đã có (so theo token, đổi tên biến / giá trị vẫn nhận ra).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DuplicateConfig {
+    /// Khối trùng phải dài ít nhất chừng này dòng...
+    pub min_lines: usize,
+    /// ...và chừng này token (bỏ khoảng trắng / comment).
+    pub min_tokens: usize,
+    /// Khối giống hơn chừng này chỗ khác là khuôn mẫu chung của dự án (khai báo field GraphQL,
+    /// task rake cùng dạng...), không phải chép một đoạn cụ thể: không báo.
+    pub max_matches: usize,
+    /// Glob file không xét (migration, code sinh tự động...), ngoài file test và `ignore`.
+    pub exclude: Vec<String>,
+    pub severity: Level,
+}
+
+impl Default for DuplicateConfig {
+    fn default() -> Self {
+        Self {
+            min_lines: 8,
+            min_tokens: 50,
+            max_matches: 3,
+            exclude: generated_globs(),
+            severity: Level::Warning,
+        }
+    }
+}
+
+/// Code chết do thay đổi thêm vào: symbol mới mà cả repo không chỗ nào dùng.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeadcodeConfig {
+    pub severity: Level,
+    /// Glob file là điểm vào (framework gọi theo quy ước): symbol trong đó không bị báo.
+    pub entrypoints: Vec<String>,
+    /// Tên hàm framework / ngôn ngữ tự gọi (`initialize`, `perform`, `mounted`...).
+    pub entry_names: Vec<String>,
+}
+
+/// File điểm vào mặc định: framework gọi theo quy ước (route, job, migration, trang...).
+const ENTRYPOINTS: &[&str] = &[
+    // Chung
+    "**/main.*",
+    "**/*.config.*",
+    "**/bin/**",
+    "**/cmd/**",
+    "**/script/**",
+    "**/scripts/**",
+    "**/config/**",
+    "**/db/**",
+    "**/migrations/**",
+    "**/migrate/**",
+    // Rails: action, job, mailer, helper view, channel, GraphQL, rake, admin
+    "**/app/controllers/**",
+    "**/app/jobs/**",
+    "**/app/workers/**",
+    "**/app/sidekiq/**",
+    "**/app/mailers/**",
+    "**/app/helpers/**",
+    "**/app/channels/**",
+    "**/app/graphql/**",
+    "**/app/admin/**",
+    // Gem suy ra class theo tên model / option (draper, AMS, pundit, validates, simple_form)
+    "**/app/decorators/**",
+    "**/app/serializers/**",
+    "**/app/policies/**",
+    "**/app/validators/**",
+    "**/app/inputs/**",
+    "**/app/views/**",
+    "**/lib/tasks/**",
+    "**/*.rake",
+    "**/Rakefile",
+    "**/*.gemspec",
+    // Vue / React / Nuxt / Next: trang, router, store, plugin, middleware
+    "**/pages/**",
+    "**/views/**",
+    "**/router/**",
+    "**/routes/**",
+    "**/layouts/**",
+    "**/plugins/**",
+    "**/middleware/**",
+    "**/store/**",
+    "**/stores/**",
+    // Python / PHP (Laravel)
+    "**/__init__.py",
+    "**/manage.py",
+    "**/conftest.py",
+    "**/app/Http/Controllers/**",
+    "**/app/Console/**",
+    "**/app/Providers/**",
+    // Rust
+    "**/build.rs",
+    "**/src/lib.rs",
+];
+
+/// Tên hàm mặc định mà framework / ngôn ngữ tự gọi.
+const ENTRY_NAMES: &[&str] = &[
+    // Ruby / Rails
+    "initialize",
+    "call",
+    "perform",
+    "resolve",
+    "to_s",
+    "to_str",
+    "to_h",
+    "to_hash",
+    "to_a",
+    "to_ary",
+    "to_json",
+    "to_param",
+    "as_json",
+    "inspect",
+    "each",
+    "method_missing",
+    "respond_to_missing?",
+    "eql?",
+    "hash",
+    "coerce",
+    "up",
+    "down",
+    "change",
+    "included",
+    "extended",
+    "inherited",
+    "prepended",
+    // JS / Vue / React
+    "constructor",
+    "render",
+    "setup",
+    "data",
+    "beforeCreate",
+    "created",
+    "beforeMount",
+    "mounted",
+    "beforeUpdate",
+    "updated",
+    "beforeDestroy",
+    "destroyed",
+    "beforeUnmount",
+    "unmounted",
+    "activated",
+    "deactivated",
+    "errorCaptured",
+    "beforeRouteEnter",
+    "beforeRouteUpdate",
+    "beforeRouteLeave",
+    "asyncData",
+    "fetch",
+    "head",
+    "componentDidMount",
+    "componentDidUpdate",
+    "componentWillUnmount",
+    "shouldComponentUpdate",
+    "getDerivedStateFromProps",
+    "getSnapshotBeforeUpdate",
+    "componentDidCatch",
+    // Go / Python / PHP / Rust
+    "main",
+    "init",
+    "ServeHTTP",
+    "String",
+    "Error",
+    "handle",
+    "boot",
+    "register",
+    "run",
+    "setUp",
+    "tearDown",
+    "fmt",
+    "drop",
+    "default",
+    "from",
+    "deref",
+    "next",
+];
+
+impl Default for DeadcodeConfig {
+    fn default() -> Self {
+        Self {
+            severity: Level::Warning,
+            entrypoints: ENTRYPOINTS.iter().map(|s| s.to_string()).collect(),
+            entry_names: ENTRY_NAMES.iter().map(|s| s.to_string()).collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +379,9 @@ pub struct WorkspaceConfig {
     /// workspace này (đè vai trò trùng tên của gốc).
     #[serde(default)]
     pub golden_examples: BTreeMap<String, String>,
+    /// Ngưỡng độ phức tạp riêng (trường bỏ trống lấy của gốc).
+    #[serde(default)]
+    pub complexity: Option<ComplexityPatch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +400,30 @@ pub struct DenyRule {
     pub pattern: String,
     pub message: String,
 }
+
+/// File AI không được sửa, mặc định (cấu hình guard / hook / MCP).
+const PROTECTED_PATHS: &[&str] = &[
+    "**/.aiguard.yml",
+    "**/.aiguard/**",
+    // Cấu hình của KirsiYin/code-guard (`codeguard`) khi chạy chung một repo.
+    "**/.codeguard.yml",
+    "**/.codeguard/**",
+    "**/.claude/settings.json",
+    "**/.claude/settings.local.json",
+    "**/.mcp.json",
+    // Đăng ký MCP server mức người dùng của Claude Code.
+    "**/.claude.json",
+    "**/.git/hooks/**",
+    "**/.git/config",
+    // File trạng thái của aiguard trong thư mục git (câu hỏi review đã hỏi, cache linter).
+    "**/.git/aiguard-*",
+    // Worktree: file trạng thái nằm trong `.git/worktrees/<tên>/` của repo chính.
+    "**/.git/worktrees/*/aiguard-*",
+    "**/.githooks/**",
+    "**/.husky/**",
+    "**/.claude/hooks/**",
+    "**/.pre-commit-config.yaml",
+];
 
 impl Default for Config {
     fn default() -> Self {
@@ -157,30 +445,7 @@ impl Default for Config {
             ]
             .map(String::from)
             .to_vec(),
-            protected_paths: [
-                "**/.aiguard.yml",
-                "**/.aiguard/**",
-                // Cấu hình của KirsiYin/code-guard (`codeguard`) khi chạy chung một repo.
-                "**/.codeguard.yml",
-                "**/.codeguard/**",
-                "**/.claude/settings.json",
-                "**/.claude/settings.local.json",
-                "**/.mcp.json",
-                // Đăng ký MCP server mức người dùng của Claude Code.
-                "**/.claude.json",
-                "**/.git/hooks/**",
-                "**/.git/config",
-                // File trạng thái của aiguard trong thư mục git (câu hỏi review đã hỏi, cache linter).
-                "**/.git/aiguard-*",
-                // Worktree: file trạng thái nằm trong `.git/worktrees/<tên>/` của repo chính.
-                "**/.git/worktrees/*/aiguard-*",
-                "**/.githooks/**",
-                "**/.husky/**",
-                "**/.claude/hooks/**",
-                "**/.pre-commit-config.yaml",
-            ]
-            .map(String::from)
-            .to_vec(),
+            protected_paths: PROTECTED_PATHS.iter().map(|s| s.to_string()).collect(),
             sensitive_paths: [
                 "**/.env",
                 "**/.env.*",
@@ -220,6 +485,9 @@ impl Default for Config {
             linters: Vec::new(),
             reuse_roots: Vec::new(),
             golden_examples: BTreeMap::new(),
+            complexity: ComplexityConfig::default(),
+            duplicate: DuplicateConfig::default(),
+            deadcode: DeadcodeConfig::default(),
         }
     }
 }
@@ -262,6 +530,26 @@ impl Config {
             })
             .max_by_key(|(len, _)| *len)
             .map(|(_, l)| l)
+    }
+}
+
+impl Config {
+    /// Ngưỡng độ phức tạp áp cho file `rel`: của workspace sâu nhất chứa nó có ghi đè, không thì của gốc.
+    pub fn complexity_for(&self, rel: &str) -> ComplexityConfig {
+        self.workspaces
+            .iter()
+            .filter_map(|w| {
+                let path = w.path.trim().trim_start_matches("./").trim_end_matches('/');
+                let inside = rel
+                    .strip_prefix(path)
+                    .is_some_and(|r| r.is_empty() || r.starts_with('/'));
+                (inside && !path.is_empty()).then_some((path.len(), w.complexity.as_ref()?))
+            })
+            .max_by_key(|(len, _)| *len)
+            .map_or_else(
+                || self.complexity.clone(),
+                |(_, p)| p.apply(&self.complexity),
+            )
     }
 }
 

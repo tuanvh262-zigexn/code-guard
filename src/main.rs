@@ -12,6 +12,7 @@ mod lang;
 mod linter;
 mod mcp;
 mod promote;
+mod quality;
 mod report;
 mod reuse;
 mod review;
@@ -159,6 +160,18 @@ enum Cmd {
     Context {
         /// File (tương đối từ thư mục hiện tại; chưa cần tồn tại).
         path: PathBuf,
+    },
+    /// Xếp hạng hàm phức tạp nhất theo AST (độ phức tạp vòng, độ lồng, số dòng, số tham số),
+    /// không tính file test.
+    Complexity {
+        /// Chỉ trong thư mục / file này (tương đối từ thư mục hiện tại).
+        path: Option<PathBuf>,
+        /// Số hàm in ra.
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+        /// Chỉ in hàm có độ phức tạp vòng từ mức này.
+        #[arg(long, default_value_t = 10)]
+        min_cc: usize,
     },
     /// Hook cho Claude Code (đọc JSON từ stdin).
     Hook {
@@ -321,6 +334,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     println!();
                     print!("{}", report::human(&findings[..findings.len().min(limit)]));
                 }
+                println!("\n{}", quality::complexity::audit(&engine)?);
                 if let Some(b) = Baseline::load(&engine.baseline_path())? {
                     let new = b.new_findings(findings.clone()).len();
                     println!(
@@ -454,12 +468,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let outcome = promote::promote(&engine, def, dry_run, promote::Caller::User)?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
+        Cmd::Complexity { path, top, min_cc } => complexity(&root, path, top, min_cc)?,
         Cmd::Refs { name, path, limit } => {
             let engine = Engine::load(&root)?;
-            let scope = match path {
-                Some(p) => Some(cli_relative(&engine, &p)?),
-                None => None,
-            };
+            let scope = scope_of(&engine, path)?;
             println!(
                 "{}",
                 mcp::references_text(&engine, &name, scope.as_deref(), usize::from(limit))?
@@ -535,6 +547,31 @@ fn main() -> ExitCode {
             ExitCode::from(if is_pre_hook { 2 } else { 1 })
         }
     }
+}
+
+/// `aiguard complexity`: bảng xếp hạng hàm phức tạp nhất.
+fn complexity(
+    root: &std::path::Path,
+    path: Option<PathBuf>,
+    top: usize,
+    min_cc: usize,
+) -> Result<()> {
+    let engine = Engine::load(root)?;
+    let scope = scope_of(&engine, path)?;
+    let text = quality::complexity::ranking(&engine, scope.as_deref(), top, min_cc)?;
+    println!("{text}");
+    Ok(())
+}
+
+/// Đường dẫn CLI (tương đối từ thư mục hiện tại) -> đường dẫn trong repo; `None` = cả repo.
+fn scope_of(engine: &Engine, path: Option<PathBuf>) -> Result<Option<String>> {
+    let Some(p) = path else {
+        return Ok(None);
+    };
+    let abs = std::env::current_dir()?.join(&p);
+    Ok(Some(engine.relative(&abs.to_string_lossy()).with_context(
+        || format!("`{}` nằm ngoài repo {}", p.display(), engine.root.display()),
+    )?))
 }
 
 /// Danh sách câu hỏi review cho thay đổi (working tree, hoặc so với điểm rẽ nhánh từ `base`).
