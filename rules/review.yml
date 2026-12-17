@@ -54,7 +54,8 @@ checkpoints:
       - '**/webhooks/**'
       - '**/api/**'
     files: source
-    exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**']
+    # JS / CSS phía trình duyệt nằm trong thư mục `api/` không phải endpoint.
+    exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**', '**/assets/**', '**/javascripts/**', '**/public/**', '**/static/**']
     questions:
       - 'Ai gọi được? Bằng chứng danh tính hợp lệ: session đăng nhập / current_user, giá trị server lưu ở bước trước, token đúng mục đích. KHÔNG phải bằng chứng: X-Requested-With, Origin, Referer, User-Agent, header CSRF chỉ "có mặt", hidden field (curl đặt được hết).'
       - 'CSRF có chặn thật không? `protect_from_forgery` mặc định (Rails 3.2, và :null_session của Rails 4+) chỉ reset session rồi VẪN chạy action: action không đọc session là không được bảo vệ. Môi trường test tắt CSRF nên test 403 không chứng minh gì.'
@@ -65,7 +66,7 @@ checkpoints:
       - 'Màn admin / quản lý: kiểm quyền ở MỌI action, không chỉ ẩn menu.'
     examples:
       hit: ['config/routes.rb', 'app/controllers/api/applies_controller.rb', 'app/graphql/mutations/create_apply.rb', 'src/pages/api/login.ts']
-      miss: ['app/models/user.rb', 'spec/requests/api/applies_spec.rb']
+      miss: ['app/models/user.rb', 'spec/requests/api/applies_spec.rb', 'app/assets/javascripts/api/v2/apply.js']
 
   - id: review.migration
     lens: db

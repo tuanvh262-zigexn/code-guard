@@ -320,14 +320,16 @@ rules:
   - id: universal.db.truncate
     category: db
     files: source
-    exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**', '**/fixtures/**']
+    exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**', '**/fixtures/**', '**/db/seeds.rb', '**/db/seeds/**', '**/*seeds.rb']
     # `TRUNCATE TABLE x`, hoặc `TRUNCATE x` ở đầu chuỗi SQL; không bắt `title.truncate 30`.
     pattern: '(?i)\bTRUNCATE\s+TABLE\b|[''"`]\s*TRUNCATE\s+[`"\w.]+'
+    # Chỉ chạy ở môi trường dev / test.
+    not_pattern: 'Rails\.env\.(development|test)\?|Rails\.env\.in\?\(%w\[\s*(development|test)(\s+(development|test))*\s*\]\)'
     message: TRUNCATE xoá cả bảng và khoá bảng; web đang đọc bảng đó sẽ chậm / lỗi.
     fix: Ghi vào bảng mới rồi đổi tên (swap), hoặc xoá theo lô có giới hạn.
     examples:
-      bad: ['execute("TRUNCATE TABLE bukken_counts")', 'conn.exec("truncate users")']
-      good: ['rename_table :bukken_counts_new, :bukken_counts', 'title.truncate(30)', 'truncate title, length: 30', '= title.truncate 30']
+      bad: ['execute("TRUNCATE TABLE bukken_counts")', 'conn.exec("truncate users")', 'execute "TRUNCATE TABLE x" if Rails.env.in?(%w[production staging])']
+      good: ['rename_table :bukken_counts_new, :bukken_counts', 'title.truncate(30)', 'truncate title, length: 30', '= title.truncate 30', 'connection.execute "TRUNCATE TABLE #{table_name};" if Rails.env.in?(%w[development test])']
 
   - id: universal.db.delete-without-where
     category: db

@@ -4,11 +4,13 @@ rules:
     category: debug
     languages: [ruby, erb]
     pattern: '\b(binding\.(pry|irb|b|break|console|remote_pry|pry_remote)|byebug|remote_byebug|save_and_open_page|save_and_open_screenshot)\b|^\s*debugger\s*$'
+    # Khai báo gem trong Gemfile không phải lệnh debug bị để quên.
+    not_pattern: '^\s*gem\s'
     message: Còn lệnh debug.
     fix: Xoá lệnh debug trước khi commit.
     examples:
       bad: ['    binding.pry', 'byebug', '  debugger', '<% binding.irb %>']
-      good: ['logger.debug("x")']
+      good: ['logger.debug("x")', "  gem 'pry-byebug'", "gem 'byebug', platform: :mri"]
 
   - id: ruby.rescue-nil
     category: reliability
@@ -69,21 +71,25 @@ rules:
     languages: [ruby]
     files: test
     pattern: '^\s*x(it|describe|context|specify|example|feature|scenario)\b|^\s*(skip|pending)\b\s*(\(|["'']|$)|,\s*skip:\s*(true|["''])'
+    # Spec rỗng do `rails generate` tự sinh: không tắt test nào có thật.
+    not_pattern: 'add some examples to \(or delete\)'
     message: Spec bị tắt (xit / skip / pending).
     fix: Sửa code hoặc sửa assertion, không tắt spec.
     examples:
       bad: ['  xit "works" do', '    skip "chưa làm"', '  pending', 'it "x", skip: true do']
-      good: ['  it "skips invalid rows" do']
+      good: ['  it "skips invalid rows" do', '  pending "add some examples to (or delete) #{__FILE__}"']
 
   - id: ruby.rails.sql-interpolation
     category: security
     languages: [ruby]
     pattern: '\.(where|order|reorder|group|having|joins|select|pluck|find_by_sql|exists\?|from|lock|count_by_sql|delete_all|update_all)\s*\(?\s*"[^"]*#\{'
+    # Mọi chỗ nội suy trên dòng chỉ là tên bảng (`#{X.table_name}`) thì không do người dùng nhập.
+    not_pattern: '^(?:[^#]|#[^{]|#\{[\w:.]*\btable_name\})*$'
     message: Nội suy chuỗi trong SQL, nguy cơ SQL injection.
     fix: 'Dùng placeholder `where("a = ?", v)` hoặc hash `where(a: v)`.'
     examples:
-      bad: ['User.where("name = ''#{params[:name]}''")', 'scope.order("#{col} desc")']
-      good: ['User.where("name = ?", name)']
+      bad: ['User.where("name = ''#{params[:name]}''")', 'scope.order("#{col} desc")', '.where("#{Foo.table_name}.name = ''#{name}''")']
+      good: ['User.where("name = ?", name)', '.where("#{SumaiApi::ImageMaster.table_name}.created_at < ?", t)']
 
   - id: ruby.rails.html-safe
     severity: warning
