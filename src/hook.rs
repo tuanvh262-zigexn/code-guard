@@ -26,10 +26,11 @@ pub enum Event {
 /// Hướng dẫn bắt buộc cho AI: nạp vào đầu mỗi phiên (hook SessionStart) và gửi kèm MCP server
 /// (`instructions`). Claude Code cắt hướng dẫn MCP ở 4.096 ký tự: giữ ngắn.
 pub const GUIDANCE: &str = "aiguard đang bật trên máy này (lớp chắn cho code AI viết). BẮT BUỘC:
-1. Trước khi tạo / sửa một file code: gọi MCP `aiguard_rules` với `path` của file đó, viết theo các luật trả về.
-2. Tìm hiểu code: dùng `aiguard_outline` (mục lục file / thư mục kèm số dòng) và `aiguard_search` trước, rồi đọc đúng đoạn cần bằng `aiguard_read_symbol` hoặc Read có `offset` / `limit`. Không Read nguyên một file code lớn (hook sẽ chặn). Trước khi đổi tên, đổi chữ ký / tham số, xoá hay đổi hành vi một hàm / class / hằng: gọi `aiguard_references` với tên đó (chỗ dùng theo AST, không tính comment / chuỗi) và sửa đủ mọi chỗ gọi.
-3. Trước khi báo xong: gọi `aiguard_check_changes` và `aiguard_review`; sửa hết lỗi, trả lời từng câu review bằng cách đọc code thật.
-4. Bị aiguard chặn thì sửa code theo gợi ý. Không thêm `aiguard-allow`, không sửa `.aiguard.yml` / hook / cấu hình Claude Code để né.
+1. Trước khi TẠO file mới: gọi MCP `aiguard_context` với `path` của file đó (luật, file mẫu, file cùng vai trò, quy ước tên file / class / chỗ đặt test, code có sẵn liên quan) và làm theo. Trước khi sửa một file code: gọi `aiguard_rules` với `path` đó, viết theo các luật trả về.
+2. Trước khi viết một helper / component / composable / service / hàm / class / hằng mới: gọi `aiguard_find_reuse` với tên hoặc vài từ tiếng Anh của thứ cần. Có sẵn thì dùng lại (đọc bằng `aiguard_read_symbol`), không viết bản trùng.
+3. Tìm hiểu code: dùng `aiguard_outline` (mục lục file / thư mục kèm số dòng) và `aiguard_search` trước, rồi đọc đúng đoạn cần bằng `aiguard_read_symbol` hoặc Read có `offset` / `limit`. Không Read nguyên một file code lớn (hook sẽ chặn). Trước khi đổi tên, đổi chữ ký / tham số, xoá hay đổi hành vi một hàm / class / hằng: gọi `aiguard_references` với tên đó (chỗ dùng theo AST, không tính comment / chuỗi) và sửa đủ mọi chỗ gọi.
+4. Trước khi báo xong: gọi `aiguard_check_changes` và `aiguard_review`; sửa hết lỗi, trả lời từng câu review bằng cách đọc code thật.
+5. Bị aiguard chặn thì sửa code theo gợi ý. Không thêm `aiguard-allow`, không sửa `.aiguard.yml` / hook / cấu hình Claude Code để né.
 Claude chạy ở thư mục cha của nhiều repo: truyền `repo` (một đường dẫn trong repo) cho `aiguard_check_changes` / `aiguard_review`.";
 
 const FILE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
@@ -241,9 +242,13 @@ fn pre_file(engine: &Engine, input: &Value, tool: &str, abs: &Path) -> Result<Op
     if tool == "NotebookEdit" {
         return Ok(None);
     }
+    let mut is_new = false;
     let before = match engine.read_source(&rel)? {
         Source::Text(t) => t,
-        Source::Missing => String::new(),
+        Source::Missing => {
+            is_new = true;
+            String::new()
+        }
         // Post / Stop cũng bỏ qua các file này; giữ nhất quán.
         Source::TooLarge | Source::Unsupported => return Ok(None),
     };
@@ -298,6 +303,22 @@ fn pre_file(engine: &Engine, input: &Value, tool: &str, abs: &Path) -> Result<Op
         .filter(|f| f.severity == Severity::Error)
         .collect();
     if errors.is_empty() {
+        // Tạo file code mới: nhắc (không chặn) xem quy ước và code có sẵn. Chỉ là chuỗi, không dựng
+        // kho symbol trong hook nên không tốn thời gian.
+        if is_new
+            && tool == "Write"
+            && crate::reuse::indexable(&rel)
+            && !crate::reuse::is_test_path(&rel)
+        {
+            return Ok(Some(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "additionalContext": format!(
+                        "aiguard: `{rel}` là file mới. Nếu chưa gọi: `aiguard_context` với path này (quy ước tên / chỗ đặt test, file mẫu) và `aiguard_find_reuse` cho từng helper / component / hàm định viết, để không viết trùng code có sẵn."
+                    ),
+                }
+            })));
+        }
         return Ok(None);
     }
     Ok(deny(format!(
@@ -565,6 +586,35 @@ mod tests {
         assert!(out.contains("ruby.debugger"), "{out}");
     }
 
+    /// Tạo file code mới (sạch): không chặn, chỉ nhắc gọi aiguard_context / aiguard_find_reuse.
+    #[cfg(feature = "ruby")]
+    #[test]
+    fn pre_write_file_code_moi_chi_nhac_context() {
+        let d = repo();
+        let w = |rel: &str, content: &str| {
+            edit(
+                d.path(),
+                json!({"tool_name": "Write", "tool_input": {"file_path": d.path().join(rel), "content": content}}),
+            )
+        };
+        let out = w("app/services/order_service.rb", "class OrderService\nend\n");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let ctx = v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            ctx.contains("aiguard_context") && ctx.contains("aiguard_find_reuse"),
+            "{out}"
+        );
+        assert!(v["hookSpecificOutput"].get("permissionDecision").is_none());
+        // File đã có, file test, tài liệu: không nhắc.
+        assert_eq!(w("app/a.rb", "def f\nend\n"), "");
+        assert_eq!(w("spec/order_service_spec.rb", "x = 1\n"), "");
+        assert_eq!(w("docs/a.md", "x\n"), "");
+        // Có vi phạm thì vẫn chặn như cũ.
+        assert!(w("app/b.rb", "binding.pry\n").contains("\"deny\""));
+    }
+
     #[test]
     fn pre_edit_file_crlf() {
         let d = repo();
@@ -807,6 +857,7 @@ mod tests {
                 .contains("aiguard_check_changes")
         );
         assert!(GUIDANCE.chars().count() < 4096);
+        assert!(GUIDANCE.contains("aiguard_context") && GUIDANCE.contains("aiguard_find_reuse"));
 
         let big: String = (0..500).map(|i| format!("def m{i}\nend\n")).collect();
         std::fs::write(d.path().join("big.rb"), &big).unwrap();

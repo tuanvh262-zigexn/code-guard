@@ -888,27 +888,82 @@ impl Engine {
 
     /// Mọi file trong repo không bị bỏ qua (tôn trọng .gitignore và `ignore`).
     pub fn all_files(&self) -> Result<Vec<String>> {
-        let mut files = Vec::new();
-        for e in ignore::WalkBuilder::new(&self.root)
+        Ok(self
+            .walk_files(|_| false)?
+            .into_iter()
+            .map(|(f, _)| f)
+            .collect())
+    }
+
+    /// Như `all_files`, duyệt song song (repo lớn / ổ mạng nhanh hơn nhiều so với duyệt tuần tự);
+    /// file nào `want_meta` trả true thì kèm metadata (stat ngay trong luồng duyệt). Xếp theo tên.
+    pub fn walk_files(
+        &self,
+        want_meta: impl Fn(&str) -> bool + Sync,
+    ) -> Result<Vec<(String, Option<std::fs::Metadata>)>> {
+        use std::sync::Mutex;
+        let found: Mutex<Vec<(String, Option<std::fs::Metadata>)>> = Mutex::new(Vec::new());
+        let failed: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 8);
+        ignore::WalkBuilder::new(&self.root)
             .hidden(false)
             .filter_entry(|e| e.file_name() != ".git")
-            .build()
-        {
-            let e = e.context("duyệt thư mục repo")?;
-            if !e.file_type().is_some_and(|t| t.is_file()) {
-                continue;
-            }
-            let rel = e
-                .path()
-                .strip_prefix(&self.root)
-                .with_context(|| format!("{} nằm ngoài repo", e.path().display()))?
-                .to_string_lossy()
-                .replace('\\', "/");
-            if !self.is_ignored(&rel) {
-                files.push(rel);
-            }
+            .threads(threads)
+            .build_parallel()
+            .run(|| {
+                let (found, failed, want_meta) = (&found, &failed, &want_meta);
+                Box::new(move |e| {
+                    let step = || -> Result<Option<(String, Option<std::fs::Metadata>)>> {
+                        let e = e.context("duyệt thư mục repo")?;
+                        if !e.file_type().is_some_and(|t| t.is_file()) {
+                            return Ok(None);
+                        }
+                        let rel = e
+                            .path()
+                            .strip_prefix(&self.root)
+                            .with_context(|| format!("{} nằm ngoài repo", e.path().display()))?
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        if self.is_ignored(&rel) {
+                            return Ok(None);
+                        }
+                        let meta = if want_meta(&rel) {
+                            match std::fs::metadata(e.path()) {
+                                Ok(m) => Some(m),
+                                // Bị xoá giữa lúc liệt kê và lúc stat: coi như không còn.
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                    return Ok(None);
+                                }
+                                Err(err) => {
+                                    return Err(err)
+                                        .with_context(|| format!("đọc {}", e.path().display()));
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        Ok(Some((rel, meta)))
+                    };
+                    match step() {
+                        Ok(Some(item)) => {
+                            found.lock().expect("mutex danh sách file").push(item);
+                            ignore::WalkState::Continue
+                        }
+                        Ok(None) => ignore::WalkState::Continue,
+                        Err(err) => {
+                            failed.lock().expect("mutex lỗi duyệt").get_or_insert(err);
+                            ignore::WalkState::Quit
+                        }
+                    }
+                })
+            });
+        if let Some(e) = failed.into_inner().expect("mutex lỗi duyệt") {
+            return Err(e);
         }
-        files.sort();
+        let mut files = found.into_inner().expect("mutex danh sách file");
+        files.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(files)
     }
 

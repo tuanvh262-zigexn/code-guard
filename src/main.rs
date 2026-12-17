@@ -2,6 +2,7 @@ mod ast;
 mod baseline;
 mod bash;
 mod config;
+mod context;
 mod engine;
 mod finding;
 mod git;
@@ -12,6 +13,7 @@ mod linter;
 mod mcp;
 mod promote;
 mod report;
+mod reuse;
 mod review;
 mod rule;
 mod setup;
@@ -135,6 +137,28 @@ enum Cmd {
         /// Số dòng kết quả tối đa (1..400).
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u16).range(1..=400))]
         limit: u16,
+    },
+    /// Tìm code có sẵn để dùng lại (component, composable, service, helper, hàm, class, hằng...)
+    /// trong kho symbol của repo (cache ở .git/aiguard-symbols).
+    Reuse {
+        /// Tên hoặc vài từ, ví dụ `permission`, `format date`.
+        query: String,
+        /// Lọc theo loại (class, function, component, composable, const...) hoặc vai trò file
+        /// (service, helper, store...).
+        #[arg(long)]
+        kind: Option<String>,
+        /// Chỉ tìm trong thư mục / file này (tương đối từ thư mục hiện tại).
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Số kết quả tối đa (1..100).
+        #[arg(long, default_value_t = 15, value_parser = clap::value_parser!(u16).range(1..=100))]
+        limit: u16,
+    },
+    /// Ngữ cảnh cho một file sắp tạo / sửa: luật, câu hỏi review, file mẫu, file bên cạnh, quy ước
+    /// đặt tên, code có sẵn liên quan.
+    Context {
+        /// File (tương đối từ thư mục hiện tại; chưa cần tồn tại).
+        path: PathBuf,
     },
     /// Hook cho Claude Code (đọc JSON từ stdin).
     Hook {
@@ -433,12 +457,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Refs { name, path, limit } => {
             let engine = Engine::load(&root)?;
             let scope = match path {
-                Some(p) => {
-                    let abs = std::env::current_dir()?.join(&p);
-                    Some(engine.relative(&abs.to_string_lossy()).with_context(|| {
-                        format!("`{}` nằm ngoài repo {}", p.display(), engine.root.display())
-                    })?)
-                }
+                Some(p) => Some(cli_relative(&engine, &p)?),
                 None => None,
             };
             println!(
@@ -446,12 +465,54 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 mcp::references_text(&engine, &name, scope.as_deref(), usize::from(limit))?
             );
         }
+        Cmd::Reuse {
+            query,
+            kind,
+            path,
+            limit,
+        } => {
+            let engine = Engine::load(&root)?;
+            let scope = match path {
+                Some(p) => Some(cli_relative(&engine, &p)?),
+                None => None,
+            };
+            let mut reg = reuse::Registry::open(&engine)?;
+            println!(
+                "{}",
+                reuse::find_reuse_text(
+                    &engine,
+                    &mut reg,
+                    &reuse::Query {
+                        text: &query,
+                        kind: kind.as_deref(),
+                        scope: scope.as_deref(),
+                        limit: usize::from(limit),
+                        exclude: None,
+                        strong: false,
+                    },
+                )?
+            );
+        }
+        Cmd::Context { path } => {
+            let engine = Engine::load(&root)?;
+            let rel = cli_relative(&engine, &path)?;
+            let mut reg = reuse::Registry::open(&engine)?;
+            println!("{}", context::context_text(&engine, &mut reg, &rel)?);
+        }
         Cmd::Serve => mcp::serve(&root)?,
         Cmd::Hook { .. } | Cmd::Setup { .. } | Cmd::Update { .. } => {
             unreachable!("đã xử lý ở trên")
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Đường dẫn người dùng gõ (tương đối từ thư mục hiện tại) -> tương đối từ gốc repo.
+fn cli_relative(engine: &Engine, p: &std::path::Path) -> Result<String> {
+    let abs = std::env::current_dir()?.join(p);
+    engine
+        .relative(&abs.to_string_lossy())
+        .with_context(|| format!("`{}` nằm ngoài repo {}", p.display(), engine.root.display()))
 }
 
 fn main() -> ExitCode {

@@ -11,6 +11,9 @@ Lớp chắn cho code do AI (Claude Code) viết. Cài một lần trên máy, d
   review theo vùng code bị chạm (endpoint mới thì ai gọi được, migration có khoá bảng không, fallback có lý do không...).
 - **Công cụ đọc code tiết kiệm token** cho AI (MCP): xem mục lục file, đọc đúng một hàm, tìm trong repo, tìm mọi chỗ
   dùng một tên theo AST (tree-sitter, không tính comment / chuỗi) trước khi đổi tên / đổi chữ ký.
+- **Không viết trùng code có sẵn**: trước khi tạo file, AI lấy ngữ cảnh của file (luật, file mẫu, file cùng vai trò,
+  quy ước tên file / class / chỗ đặt test); trước khi viết helper / component / hàm mới, AI tìm trong kho symbol của
+  repo (`permission` thấy `usePermission`, `PermissionGuard`, `check_permission`).
 
 **Chỉ áp cho code mới.** So với commit hiện tại (HEAD): code cũ có lỗi không bị báo, kể cả khi bạn sửa dòng bên cạnh.
 
@@ -204,7 +207,7 @@ aiguard baseline            # khoá nợ cũ (cho `check --all` / CI)
 
 | File | Nội dung |
 |---|---|
-| `.aiguard.yml` | `languages:` (bạn xác nhận), `versions:` (tự đọc từ `.ruby-version`, `Gemfile.lock`, `package.json`, `go.mod`, `pyproject.toml`, `composer.json`, `*.csproj` / `*.sln` / `Directory.Build.props` / `global.json`, `Cargo.toml` / `rust-toolchain.toml`) |
+| `.aiguard.yml` | `languages:` (bạn xác nhận), `versions:` (tự đọc từ `.ruby-version`, `Gemfile.lock`, `package.json`, `go.mod`, `pyproject.toml`, `composer.json`, `*.csproj` / `*.sln` / `Directory.Build.props` / `global.json`, `Cargo.toml` / `rust-toolchain.toml`), `reuse_roots:` (thư mục dùng chung có thật: `app/helpers`, `app/services`, `src/composables`, `internal`, package Python...) |
 | `.aiguard/rules/project.yml` | Luật riêng của dự án |
 | `.mcp.json` | MCP server `aiguard serve` |
 | `.claude/settings.json` | Hook `PreToolUse`, `PostToolUse`, `Stop` + `permissions.ask` cho `aiguard_promote_rule` (gộp, không ghi đè cấu hình đang có) |
@@ -254,6 +257,21 @@ workspaces:
 
 `aiguard rules` in module / version của từng workspace và luật nào không chạy vì sao.
 
+### Tái sử dụng code: `reuse_roots`, `golden_examples`
+
+```yaml
+reuse_roots: [app/helpers, app/services, 'app/*/concerns']   # code dùng chung: xếp lên trước khi tìm
+golden_examples:                                              # file mẫu chuẩn theo vai trò
+  controller: app/controllers/users_controller.rb
+workspaces:
+  - path: frontend
+    reuse_roots: [src/composables, src/components]            # tương đối từ thư mục workspace
+    golden_examples: {component: src/components/UserCard.vue}
+```
+
+Đường dẫn phải tồn tại; sai thì `aiguard_find_reuse` / `aiguard_context` báo lỗi chỉ đúng khoá cần sửa. Vai trò
+của file đoán theo tên / thư mục (`*_controller.rb`, `services/`, `components/`, `useXxx.ts`, `.vue`...).
+
 ## Lệnh
 
 | Lệnh | Việc |
@@ -268,6 +286,8 @@ workspaces:
 | `aiguard promote --id .. --pattern .. --message .. --bad ..` | Biến lỗi review thành luật (`.aiguard/rules/promoted.yml`); có `--requires 'rails=>=6.1'`, `--paths`, `--exclude`, `--files`, `--scope`, `--dry-run` |
 | `aiguard hook <session-start\|pre-tool-use\|post-tool-use\|stop>` | Hook cho Claude Code |
 | `aiguard refs <TÊN> [--path P] [--limit N]` | Mọi chỗ dùng một tên theo AST (như `aiguard_references`) |
+| `aiguard reuse <TỪ> [--kind K] [--path P] [--limit N]` | Tìm code có sẵn để dùng lại (như `aiguard_find_reuse`) |
+| `aiguard context <FILE>` | Ngữ cảnh cho file sắp tạo / sửa (như `aiguard_context`) |
 | `aiguard serve` | MCP server (stdio) |
 | `aiguard setup [--no-hooks\|--no-mcp\|--uninstall]` | Cắm / gỡ MCP + hook Claude Code mức người dùng (mọi dự án) |
 | `aiguard update [--check]` | Cập nhật lên bản phát hành mới nhất |
@@ -283,7 +303,9 @@ workspaces:
 | `aiguard_outline` | Mục lục file / thư mục (class, hàm kèm số dòng): thay cho đọc cả file |
 | `aiguard_read_symbol` | Đọc đúng thân một hàm / class theo tên (`find`, `User.find`, `Engine::check`) |
 | `aiguard_references` | Mọi chỗ dùng một tên theo AST, chỗ định nghĩa xếp trước (`[def]`); comment / chuỗi không tính. Gọi trước khi đổi tên / đổi chữ ký |
-| `aiguard_search` | Tìm chuỗi / regex trong repo, có giới hạn số kết quả: tìm hàm có sẵn, chỗ gọi |
+| `aiguard_search` | Tìm chuỗi / regex trong repo, có giới hạn số kết quả: tìm theo chữ, chỗ gọi |
+| `aiguard_find_reuse` | Tìm code có sẵn trong kho symbol: component, composable / hook, service, helper, hàm, class, enum, hằng. Xếp: trùng tên > đầu tên > từ trong tên (tách camelCase / snake_case, số ít / nhiều) > chữ ký / doc comment > tên file; ưu tiên `reuse_roots`, file test xếp cuối. Lọc `kind` (loại hoặc vai trò file), `path`. Gọi trước khi viết hàm / component mới |
+| `aiguard_context` | Cho file sắp tạo / sửa: ngôn ngữ + version, luật, câu hỏi review sẽ hỏi, file mẫu (`golden_examples`), file cùng vai trò bên cạnh kèm mục lục, quy ước (kiểu tên file, hậu tố class, class trùng tên file, chỗ đặt test suy từ test của file bên cạnh), code có sẵn liên quan tới tên file. Gọi trước khi tạo file |
 | `aiguard_promote_rule` | Thêm luật MỚI từ lỗi review (bắt buộc ví dụ bad, chạy thử trên repo trước; không sửa được luật đã có) |
 
 Các tool đọc giúp AI tốn ít token hơn: xem outline rồi đọc đúng hàm cần sửa thay vì đọc cả file lớn.
@@ -291,8 +313,15 @@ Outline / read_symbol / references dùng parser tree-sitter cho Ruby, JavaScript
 (khối `<script>`), Python, Go, PHP, Rust: khối đọc ra đúng kể cả khi thụt lề lệch. Ngôn ngữ khác (C#, Java,
 shell) dùng regex dòng khai báo cho outline / read_symbol; references chỉ xét file có grammar.
 
+Kho symbol cho `aiguard_find_reuse` / `aiguard_context` cache ở `.git/aiguard-symbols` (AI không ghi được), khoá
+theo đường dẫn + mtime + kích thước từng file: lần đầu parse cả repo, sau đó chỉ parse file đổi. JS / TS / Vue có
+thêm: `export` hay không, component (file `.vue` theo tên file, hàm tên viết hoa trong `.tsx`), composable
+(`useXxx`). Ngôn ngữ chưa có grammar vẫn vào kho bằng regex khai báo (C#, Java, Kotlin, shell; Swift, Dart, C...
+dùng regex chung). `.git` chỉ đọc thì không có cache: câu trả lời ghi rõ lý do, kho nằm trong bộ nhớ của MCP
+server (vẫn nhanh từ lần gọi thứ hai).
+
 `path` tương đối tính từ thư mục Claude chạy, tuyệt đối thì dùng thẳng; tool không có `path` (`check_changes`,
-`review`, `search`, `references`, `promote_rule`) nhận `repo` để chọn repo khi Claude chạy ở thư mục cha của nhiều repo.
+`review`, `search`, `references`, `find_reuse`, `promote_rule`) nhận `repo` để chọn repo khi Claude chạy ở thư mục cha của nhiều repo.
 
 ## Viết luật
 

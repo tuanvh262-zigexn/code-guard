@@ -5,6 +5,8 @@
 //! - Đọc tiết kiệm token: outline file, đọc đúng một hàm / class (AST tree-sitter nếu ngôn ngữ có
 //!   grammar), chỗ dùng một tên theo AST, tìm chuỗi có giới hạn, để AI không phải đọc cả file lớn
 //!   chỉ để tìm một đoạn.
+//! - Tái sử dụng: tìm code có sẵn trong kho symbol (`aiguard_find_reuse`), ngữ cảnh + quy ước cho
+//!   file sắp tạo (`aiguard_context`).
 
 use crate::engine::{Engine, Source, decode};
 use crate::finding::Severity;
@@ -86,6 +88,25 @@ fn tools() -> Value {
                 "path": {"type": "string", "description": "Chỉ tìm trong thư mục / file này."},
                 "limit": {"type": "integer", "description": "Số dòng kết quả tối đa (mặc định 60, tối đa 400)."},
                 "repo": {"type": "string", "description": "Một đường dẫn nằm trong repo cần kiểm (tuyệt đối, hoặc tương đối từ thư mục Claude chạy). Bỏ trống: repo nơi Claude chạy."}
+            }}
+        },
+        {
+            "name": "aiguard_find_reuse",
+            "description": "Tìm code CÓ SẴN để dùng lại (component, composable / hook, service, helper, hàm, class, enum, hằng) trong kho symbol của repo (AST, cache theo file). Gọi TRƯỚC khi viết một helper / component / hàm / class mới. Khớp tên, đầu tên, từng từ trong tên (camelCase / snake_case: `permission` khớp `usePermission`, `PermissionGuard`, `check_permission`), rồi chữ ký / doc comment; ưu tiên reuse_roots, file không phải test.",
+            "inputSchema": {"type": "object", "required": ["query"], "properties": {
+                "query": {"type": "string", "description": "Tên hoặc vài từ của thứ cần (tiếng Anh như trong code), ví dụ `permission`, `format date`, `UserCard`."},
+                "kind": {"type": "string", "description": "Lọc theo loại (class, function, method, component, composable, const, enum, interface, module...) hoặc vai trò file (service, helper, store, util, model...)."},
+                "path": {"type": "string", "description": "Chỉ tìm trong thư mục / file này."},
+                "limit": {"type": "integer", "description": "Số kết quả tối đa (mặc định 15, tối đa 100)."},
+                "repo": {"type": "string", "description": "Một đường dẫn nằm trong repo cần tìm (tuyệt đối, hoặc tương đối từ thư mục Claude chạy). Bỏ trống: repo nơi Claude chạy."}
+            }}
+        },
+        {
+            "name": "aiguard_context",
+            "description": "Ngữ cảnh cho một file sắp TẠO hoặc sửa: ngôn ngữ / version của workspace, luật áp cho đường dẫn, câu hỏi review sẽ bị hỏi, file mẫu chuẩn (golden_examples), file cùng vai trò bên cạnh kèm mục lục, quy ước đặt tên (kiểu tên file, hậu tố class, chỗ đặt test) và code có sẵn liên quan tới tên file. Gọi TRƯỚC khi tạo file mới.",
+            "inputSchema": {"type": "object", "required": ["path"], "properties": {
+                "path": {"type": "string", "description": "File sắp tạo / sửa (tương đối từ thư mục Claude chạy hoặc tuyệt đối; chưa cần tồn tại)."},
+                "repo": {"type": "string", "description": "Bỏ trống: repo chứa `path`."}
             }}
         },
         {
@@ -176,6 +197,8 @@ pub struct Server {
     root: PathBuf,
     /// Engine theo từng repo. Một server đăng ký ở mức user phục vụ mọi repo trên máy.
     cache: HashMap<PathBuf, (Stamp, Engine)>,
+    /// Kho symbol theo từng repo, giữ trong bộ nhớ giữa các lần gọi (làm mới theo mtime file).
+    registries: HashMap<PathBuf, crate::reuse::Registry>,
 }
 
 impl Server {
@@ -183,6 +206,7 @@ impl Server {
         Self {
             root: root.to_path_buf(),
             cache: HashMap::new(),
+            registries: HashMap::new(),
         }
     }
 
@@ -209,13 +233,18 @@ impl Server {
         Ok(self.root.clone())
     }
 
-    fn engine(&mut self, root: &Path) -> Result<&Engine> {
+    /// Engine của repo, nạp lại khi cấu hình / luật dự án đổi. Hàm tự do (không mượn cả `self`) để
+    /// dùng song song với `registries`.
+    fn engine<'c>(
+        cache: &'c mut HashMap<PathBuf, (Stamp, Engine)>,
+        root: &Path,
+    ) -> Result<&'c Engine> {
         let now = stamp(root)?;
-        if self.cache.get(root).is_none_or(|(s, _)| *s != now) {
+        if cache.get(root).is_none_or(|(s, _)| *s != now) {
             let engine = Engine::load(root)?;
-            self.cache.insert(root.to_path_buf(), (now, engine));
+            cache.insert(root.to_path_buf(), (now, engine));
         }
-        Ok(&self.cache[root].1)
+        Ok(&cache[root].1)
     }
 
     fn call_tool(&mut self, name: &str, a: &Value) -> Result<String> {
@@ -230,7 +259,8 @@ impl Server {
         }
         // Đường dẫn tương đối tính từ thư mục Claude chạy, không phải từ gốc repo tìm được.
         let base = self.root.clone();
-        let engine = self.engine(&root)?;
+        let engine = Self::engine(&mut self.cache, &root)?;
+        let registries = &mut self.registries;
         let rel_of = |key: &str| -> Result<String> {
             let p = required(a, key)?;
             let abs = base.join(crate::engine::expand_home(&p));
@@ -312,6 +342,39 @@ impl Server {
                     limit_arg(a, 60)?,
                 )
             }
+            "aiguard_find_reuse" => {
+                let scope = match str_arg(a, "path")? {
+                    Some(_) => Some(rel_of("path")?),
+                    None => None,
+                };
+                let limit = match a.get("limit") {
+                    None | Some(Value::Null) => 15,
+                    Some(v) => v
+                        .as_u64()
+                        .filter(|n| (1..=crate::reuse::MAX_LIMIT as u64).contains(n))
+                        .with_context(|| {
+                            format!("`limit` phải là số 1..{}", crate::reuse::MAX_LIMIT)
+                        })? as usize,
+                };
+                let query = required(a, "query")?;
+                let kind = str_arg(a, "kind")?.filter(|k| !k.is_empty());
+                crate::reuse::find_reuse_text(
+                    engine,
+                    registry(registries, engine)?,
+                    &crate::reuse::Query {
+                        text: &query,
+                        kind: kind.as_deref(),
+                        scope: scope.as_deref(),
+                        limit,
+                        exclude: None,
+                        strong: false,
+                    },
+                )
+            }
+            "aiguard_context" => {
+                let rel = rel_of("path")?;
+                crate::context::context_text(engine, registry(registries, engine)?, &rel)
+            }
             "aiguard_promote_rule" => {
                 let dry = match a.get("dry_run") {
                     None | Some(Value::Null) => false,
@@ -366,10 +429,16 @@ impl Server {
     }
 }
 
-fn rules_text(engine: &Engine, rel: Option<&str>, language: Option<&lang::Language>) -> String {
-    let mut out = String::new();
-    for r in engine.active_rules(rel.unwrap_or("")) {
-        let applies = match (language, rel) {
+/// Luật áp cho file `rel` (hoặc ngôn ngữ `language` khi chưa có file).
+pub(crate) fn applicable_rules<'e>(
+    engine: &'e Engine,
+    rel: Option<&str>,
+    language: Option<&lang::Language>,
+) -> Vec<&'e crate::rule::Rule> {
+    engine
+        .active_rules(rel.unwrap_or(""))
+        .into_iter()
+        .filter(|r| match (language, rel) {
             (Some(l), Some(p)) => r.applies_to(p, l, l.is_test_file(p), Stage::Session),
             (Some(l), None) => r
                 .def
@@ -377,26 +446,48 @@ fn rules_text(engine: &Engine, rel: Option<&str>, language: Option<&lang::Langua
                 .iter()
                 .any(|x| x == l.id || (x == "*" && l.id != "text")),
             (None, _) => true,
-        };
-        if !applies {
-            continue;
+        })
+        .collect()
+}
+
+/// Một dòng mô tả luật: mức, id, thông báo, cách đúng.
+pub(crate) fn rule_line(r: &crate::rule::Rule) -> String {
+    let sev = if r.def.severity == Severity::Error {
+        "error"
+    } else {
+        "warning"
+    };
+    let mut out = format!("- [{sev}] {}: {}", r.def.id, r.def.message);
+    if let Some(fix) = &r.def.fix {
+        out += &format!(" Cách đúng: {fix}");
+    }
+    out
+}
+
+/// Kho symbol của repo (tạo khi gọi lần đầu, giữ trong bộ nhớ của server).
+fn registry<'r>(
+    regs: &'r mut HashMap<PathBuf, crate::reuse::Registry>,
+    engine: &Engine,
+) -> Result<&'r mut crate::reuse::Registry> {
+    Ok(match regs.entry(engine.root.clone()) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert(crate::reuse::Registry::open(engine)?)
         }
-        let sev = if r.def.severity == Severity::Error {
-            "error"
-        } else {
-            "warning"
-        };
-        out += &format!("- [{sev}] {}: {}", r.def.id, r.def.message);
-        if let Some(fix) = &r.def.fix {
-            out += &format!(" Cách đúng: {fix}");
-        }
+    })
+}
+
+fn rules_text(engine: &Engine, rel: Option<&str>, language: Option<&lang::Language>) -> String {
+    let rules = applicable_rules(engine, rel, language);
+    if rules.is_empty() {
+        return "Không có luật nào áp dụng.".into();
+    }
+    let mut out = String::new();
+    for r in rules {
+        out += &rule_line(r);
         out.push('\n');
     }
-    if out.is_empty() {
-        "Không có luật nào áp dụng.".into()
-    } else {
-        out
-    }
+    out
 }
 
 fn source_text(engine: &Engine, rel: &str) -> Result<String> {
@@ -1011,6 +1102,76 @@ mod tests {
             .0
         );
         assert!(call(&mut s, "aiguard_references", json!({})).0);
+    }
+
+    #[cfg(all(feature = "ruby", feature = "javascript"))]
+    #[test]
+    fn find_reuse_va_context_qua_mcp() {
+        let d = repo();
+        let w = |rel: &str, body: &str| {
+            let p = d.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        w(
+            "app/helpers/permission_helper.rb",
+            "module PermissionHelper\n  # Kiểm tra quyền\n  def check_permission(user)\n  end\nend\n",
+        );
+        w(
+            "web/src/composables/usePermission.ts",
+            "export function usePermission() {}\n",
+        );
+        w(".aiguard.yml", "version: 1\nreuse_roots: [app/helpers]\n");
+        let mut s = Server::new(d.path());
+        let (err, text) = call(&mut s, "aiguard_find_reuse", json!({"query": "permission"}));
+        assert!(!err, "{text}");
+        assert!(
+            text.contains("- module PermissionHelper [reuse] app/helpers/permission_helper.rb:1")
+                && text
+                    .contains("- composable usePermission web/src/composables/usePermission.ts:1")
+                && text.contains("    doc: Kiểm tra quyền"),
+            "{text}"
+        );
+        // Lần đầu dựng kho thì có ghi chú; lần sau trong cùng server không parse lại.
+        assert!(text.contains("parse 2 file"), "{text}");
+        let (_, text) = call(
+            &mut s,
+            "aiguard_find_reuse",
+            json!({"query": "permission", "kind": "composable", "path": "web"}),
+        );
+        assert_eq!(
+            text,
+            "1 symbol khớp `permission` (trùng tên > đầu tên > từ trong tên > chữ ký / doc; [reuse] = trong reuse_roots). Dùng lại nếu hợp, đọc bằng aiguard_read_symbol trước khi viết mới:\n\
+             - composable usePermission web/src/composables/usePermission.ts:1  export function usePermission() {}"
+        );
+        assert!(
+            call(
+                &mut s,
+                "aiguard_find_reuse",
+                json!({"query": "x", "limit": 101})
+            )
+            .0
+        );
+        assert!(call(&mut s, "aiguard_find_reuse", json!({})).0);
+        let (err, text) = call(
+            &mut s,
+            "aiguard_context",
+            json!({"path": "app/helpers/order_helper.rb"}),
+        );
+        assert!(!err, "{text}");
+        assert!(
+            text.starts_with("# `app/helpers/order_helper.rb` (file mới, vai trò helper)")
+                && text.contains("File cùng thư mục (1): permission_helper.rb"),
+            "{text}"
+        );
+        // Cấu hình trỏ tới thư mục không có: lỗi rõ, không trả kết quả thiếu.
+        w(".aiguard.yml", "version: 1\nreuse_roots: [app/khong_co]\n");
+        let (err, text) = call(&mut s, "aiguard_find_reuse", json!({"query": "permission"}));
+        assert!(
+            err && text.contains("reuse_roots: `app/khong_co`"),
+            "{text}"
+        );
+        assert!(call(&mut s, "aiguard_context", json!({"path": "app/a.rb"})).0);
     }
 
     /// AST: khối đọc ra đúng kể cả khi thụt lề lệch (regex cũ cắt theo thụt lề).

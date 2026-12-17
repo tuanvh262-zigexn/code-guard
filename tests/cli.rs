@@ -560,3 +560,45 @@ fn refs_tim_cho_dung_theo_ast_tu_thu_muc_con() {
     let o = aiguard(d.path(), &["refs", "full_name", "--limit", "0"]);
     assert!(!o.status.success());
 }
+
+#[cfg(feature = "javascript")]
+#[test]
+fn reuse_va_context_tu_cli() {
+    let d = repo();
+    write(
+        d.path(),
+        "src/utils/formatDate.ts",
+        "/** Định dạng ngày */\nexport function formatDate(d: Date) {}\n",
+    );
+    write(
+        d.path(),
+        "src/utils/formatMoney.ts",
+        "export const formatMoney = (n: number) => n;\n",
+    );
+    let o = aiguard(d.path(), &["reuse", "format date"]);
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(
+        out.contains("- function formatDate src/utils/formatDate.ts:2")
+            && out.contains("// Định dạng ngày"),
+        "{out}"
+    );
+    let o = aiguard(
+        &d.path().join("src"),
+        &["reuse", "format", "--kind", "function", "--limit", "1"],
+    );
+    assert!(text(&o).contains("1 symbol khớp"), "{}", text(&o));
+    let o = aiguard(&d.path().join("src/utils"), &["context", "parseDate.ts"]);
+    let out = text(&o);
+    assert!(
+        o.status.success()
+            && out.contains("# `src/utils/parseDate.ts` (file mới, vai trò util)")
+            && out.contains("Quy ước: tên file camelCase (2/2)"),
+        "{out}"
+    );
+    assert!(
+        !aiguard(d.path(), &["reuse", "x", "--limit", "0"])
+            .status
+            .success()
+    );
+}
