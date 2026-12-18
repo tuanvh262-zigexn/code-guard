@@ -163,6 +163,7 @@ pub fn context_text(
         if exists { "đã có" } else { "file mới" },
         role.map(|r| format!(", vai trò {r}")).unwrap_or_default()
     ));
+    out.extend(engine.cfg_note());
 
     // Ngôn ngữ, workspace, version.
     let ws = engine.workspace_of(rel);

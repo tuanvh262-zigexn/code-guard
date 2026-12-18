@@ -152,6 +152,10 @@ pub fn setup(opts: &Options) -> Result<Vec<String>> {
     }
     if opts.mcp {
         setup_mcp(&prog, opts.refresh, &mut log)?;
+        let claude_json = home()?.join(".claude.json");
+        if claude_json.is_file() {
+            log.extend(legacy_codeguard(&read_json(&claude_json)?));
+        }
     }
     if opts.hooks {
         let mut s = read_json(&settings_path)?;
@@ -179,4 +183,59 @@ pub fn setup(opts: &Options) -> Result<Vec<String>> {
         }
     }
     Ok(log)
+}
+
+/// Đăng ký MCP tên `codeguard` còn trong `~/.claude.json` (mức user và từng dự án): có thể là bản cũ
+/// của aiguard (trước khi đổi tên) hoặc codeguard của KirsiYin (công cụ khác, dự án khác có thể đang
+/// dùng). Không tự gỡ, chỉ liệt kê kèm lệnh gỡ để người dùng quyết định.
+fn legacy_codeguard(claude_json: &serde_json::Value) -> Vec<String> {
+    let mut found = Vec::new();
+    let describe = |v: &serde_json::Value| {
+        v.get("command")
+            .and_then(|c| c.as_str())
+            .unwrap_or("?")
+            .to_string()
+    };
+    if let Some(v) = claude_json.pointer("/mcpServers/codeguard") {
+        found.push(format!(
+            "mức user ({}): `claude mcp remove codeguard -s user`",
+            describe(v)
+        ));
+    }
+    if let Some(projects) = claude_json.get("projects").and_then(|p| p.as_object()) {
+        for (dir, p) in projects {
+            if let Some(v) = p.pointer("/mcpServers/codeguard") {
+                found.push(format!(
+                    "dự án {dir} ({}): trong thư mục đó chạy `claude mcp remove codeguard -s local`",
+                    describe(v)
+                ));
+            }
+        }
+    }
+    if found.is_empty() {
+        return found;
+    }
+    let mut out = vec![format!(
+        "còn {} đăng ký MCP `codeguard`. Nếu là bản cũ của aiguard (trước khi đổi tên) thì gỡ để Claude không dùng hai công cụ song song; nếu là codeguard của KirsiYin mà dự án đó đang dùng thì giữ:",
+        found.len()
+    )];
+    out.extend(found.into_iter().map(|f| format!("  {f}")));
+    out
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::*;
+
+    #[test]
+    fn liet_ke_codeguard_cu() {
+        let v = serde_json::json!({
+            "mcpServers": {"codeguard": {"command": "/u/.local/bin/codeguard"}, "aiguard": {}},
+            "projects": {"/w/usedcar": {"mcpServers": {"codeguard": {"command": "codeguard"}}}, "/w/x": {}}
+        });
+        let out = legacy_codeguard(&v);
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert!(out[1].contains("-s user") && out[2].contains("/w/usedcar"));
+        assert!(legacy_codeguard(&serde_json::json!({"mcpServers": {"aiguard": {}}})).is_empty());
+    }
 }

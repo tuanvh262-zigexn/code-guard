@@ -154,7 +154,7 @@ pub fn promote(engine: &Engine, def: RuleDef, dry_run: bool, caller: Caller) -> 
         return Ok(outcome);
     }
 
-    let path = engine.root.join(&rel_file);
+    let path = engine.cfg_home.join(&rel_file);
     let mut file: RuleFile = if path.exists() {
         serde_yaml::from_str(&std::fs::read_to_string(&path)?)
             .with_context(|| format!("{rel_file} hỏng"))?

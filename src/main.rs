@@ -11,6 +11,7 @@ mod init;
 mod lang;
 mod linter;
 mod mcp;
+mod proc;
 mod promote;
 mod quality;
 mod report;
@@ -139,6 +140,9 @@ enum Cmd {
         /// Số dòng kết quả tối đa (1..400).
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u16).range(1..=400))]
         limit: u16,
+        /// Tìm ở commit này (branch, tag, sha) thay cho working tree, không cần checkout.
+        #[arg(long)]
+        rev: Option<String>,
     },
     /// Tìm code có sẵn để dùng lại (component, composable, service, helper, hàm, class, hằng...)
     /// trong kho symbol của repo (cache ở .git/aiguard-symbols).
@@ -261,7 +265,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("- {line}");
         }
         if !uninstall && !refresh {
-            println!("Xong. Thoát hẳn Claude Code rồi mở lại; gõ /mcp để thấy aiguard.");
+            println!(
+                "Xong. Phiên Claude Code đang mở vẫn dùng công cụ cũ: thoát hẳn rồi mở lại; gõ /mcp để thấy aiguard."
+            );
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -309,6 +315,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             json,
         } => {
             let engine = Engine::load(&root)?;
+            if let Some(n) = engine.cfg_note() {
+                eprintln!("{n}");
+            }
             let findings = if staged {
                 engine.check_staged()?
             } else if let Some(b) = base {
@@ -473,12 +482,17 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
         Cmd::Complexity { path, top, min_cc } => complexity(&root, path, top, min_cc)?,
-        Cmd::Refs { name, path, limit } => {
+        Cmd::Refs {
+            name,
+            path,
+            limit,
+            rev,
+        } => {
             let engine = Engine::load(&root)?;
             let scope = scope_of(&engine, path)?;
             println!(
                 "{}",
-                mcp::references_text(&engine, &name, scope.as_deref(), usize::from(limit))?
+                mcp::references_text(&engine, &name, scope.as_deref(), usize::from(limit), rev)?
             );
         }
         Cmd::Reuse {

@@ -79,7 +79,8 @@ fn tool_defs() -> Value {
             "name": "aiguard_outline",
             "description": "Mục lục của file hoặc thư mục: các dòng khai báo class / module / hàm kèm số dòng. Dùng thay cho đọc cả file để tìm chỗ cần sửa.",
             "inputSchema": {"type": "object", "required": ["path"], "properties": {
-                "path": {"type": "string", "description": "File hoặc thư mục (thư mục: quét đệ quy, tối đa 400 dòng kết quả)."}
+                "path": {"type": "string", "description": "File hoặc thư mục (thư mục: quét đệ quy, tối đa 400 dòng kết quả)."},
+                "rev": {"type": "string", "description": "Đọc ở commit này (branch, tag, sha, `pr-123` đã fetch, `origin/main`) thay cho working tree; không cần checkout. Dùng khi review PR."}
             }}
         },
         {
@@ -87,7 +88,8 @@ fn tool_defs() -> Value {
             "description": "Đọc đúng thân một hàm / class / module theo tên (kèm số dòng), không đọc cả file.",
             "inputSchema": {"type": "object", "required": ["path", "name"], "properties": {
                 "path": {"type": "string"},
-                "name": {"type": "string", "description": "Tên như trong outline, ví dụ `perform`, `self.call`, `UserService`."}
+                "name": {"type": "string", "description": "Tên như trong outline, ví dụ `perform`, `self.call`, `UserService`."},
+                "rev": {"type": "string", "description": "Đọc ở commit này (branch, tag, sha, `pr-123` đã fetch, `origin/main`) thay cho working tree; không cần checkout. Dùng khi review PR."}
             }}
         },
         {
@@ -108,6 +110,7 @@ fn tool_defs() -> Value {
                 "symbol": {"type": "string", "description": "Tên cần tìm, ví dụ `find_user`, `UserService`, `User.find` (lấy đoạn cuối), `$total`."},
                 "path": {"type": "string", "description": "Chỉ tìm trong thư mục / file này."},
                 "limit": {"type": "integer", "description": "Số dòng kết quả tối đa (mặc định 60, tối đa 400)."},
+                "rev": {"type": "string", "description": "Đọc ở commit này (branch, tag, sha, `pr-123` đã fetch, `origin/main`) thay cho working tree; không cần checkout. Dùng khi review PR."},
                 "repo": {"type": "string", "description": "Một đường dẫn nằm trong repo cần kiểm (tuyệt đối, hoặc tương đối từ thư mục Claude chạy). Bỏ trống: repo nơi Claude chạy."}
             }}
         },
@@ -219,10 +222,11 @@ fn stamp(root: &Path) -> Result<Stamp> {
             Err(e) => Err(e).with_context(|| format!("đọc {}", p.display())),
         }
     };
-    let cfg = root.join(crate::config::CONFIG_FILE);
+    let home = crate::config::config_home(root);
+    let cfg = home.join(crate::config::CONFIG_FILE);
     let mut out = vec![(cfg.clone(), mtime(&cfg)?)];
     let rules_dir = match crate::config::Config::load(root) {
-        Ok(c) => root.join(c.rules_dir),
+        Ok(c) => home.join(c.rules_dir),
         // Cấu hình hỏng: Engine::load sẽ báo lỗi rõ ràng.
         Err(_) => return Ok(out),
     };
@@ -357,9 +361,24 @@ impl Server {
                     report::for_agent(&new)
                 })
             }
-            "aiguard_review" => crate::review_text(engine, str_arg(a, "base")?.as_deref()),
-            "aiguard_outline" => outline(engine, &rel_of("path")?),
-            "aiguard_read_symbol" => read_symbol(engine, &rel_of("path")?, &required(a, "name")?),
+            "aiguard_review" => {
+                let base = str_arg(a, "base")?;
+                let text = crate::review_text(engine, base.as_deref())?;
+                // So với HEAD là đúng phạm vi hook Stop hỏi: nhớ lại để Stop không hỏi lặp.
+                if base.is_none() {
+                    let hits = engine.review_hits(&engine.review_changes_worktree()?);
+                    crate::hook::remember_review_asked(&engine.root, &hits)?;
+                }
+                Ok(text)
+            }
+            "aiguard_outline" => {
+                let tree = Tree::new(engine, str_arg(a, "rev")?)?;
+                outline(&tree, &rel_of("path")?)
+            }
+            "aiguard_read_symbol" => {
+                let tree = Tree::new(engine, str_arg(a, "rev")?)?;
+                read_symbol(&tree, &rel_of("path")?, &required(a, "name")?)
+            }
             "aiguard_search" => {
                 let scope = scope()?;
                 let limit = limit_arg(a, 50)?;
@@ -380,6 +399,7 @@ impl Server {
                 &required(a, "symbol")?,
                 scope()?.as_deref(),
                 limit_arg(a, 60)?,
+                str_arg(a, "rev")?,
             ),
             "aiguard_complexity" => crate::quality::complexity::ranking(
                 engine,
@@ -545,6 +565,87 @@ fn rules_text(engine: &Engine, rel: Option<&str>, language: Option<&lang::Langua
     out
 }
 
+/// Nơi đọc code: working tree, hoặc một commit (`rev`) qua git, không cần checkout.
+struct Tree<'a> {
+    engine: &'a Engine,
+    /// Sha của commit; `None` = working tree.
+    rev: Option<String>,
+}
+
+impl<'a> Tree<'a> {
+    fn new(engine: &'a Engine, rev: Option<String>) -> Result<Self> {
+        let rev = match rev.filter(|r| !r.is_empty()) {
+            Some(r) => Some(crate::git::verify_commit(&engine.root, &r)?),
+            None => None,
+        };
+        Ok(Self { engine, rev })
+    }
+
+    /// Mọi file đọc được (bỏ `ignore` của cấu hình).
+    fn files(&self) -> Result<Vec<String>> {
+        match &self.rev {
+            None => self.engine.all_files(),
+            Some(sha) => Ok(crate::git::tree_files(&self.engine.root, sha)?
+                .into_iter()
+                .filter(|f| !self.engine.is_ignored(f))
+                .collect()),
+        }
+    }
+
+    fn is_dir(&self, rel: &str) -> Result<bool> {
+        match &self.rev {
+            None => Ok(self.engine.root.join(rel).is_dir()),
+            Some(_) => {
+                let prefix = format!("{}/", rel.trim_end_matches('/'));
+                Ok(rel.is_empty() || self.files()?.iter().any(|f| f.starts_with(&prefix)))
+            }
+        }
+    }
+
+    /// Nội dung nhiều file; `None` = không đọc (không có / quá lớn / không phải file nguồn).
+    fn texts(&self, rels: &[String]) -> Result<Vec<Option<String>>> {
+        match &self.rev {
+            None => rels
+                .iter()
+                .map(|r| {
+                    Ok(match self.engine.read_source(r)? {
+                        Source::Text(t) => Some(t),
+                        _ => None,
+                    })
+                })
+                .collect(),
+            Some(sha) => {
+                let specs: Vec<String> = rels.iter().map(|r| format!("{sha}:{r}")).collect();
+                let max = self.engine.cfg.max_file_bytes as usize;
+                Ok(crate::git::blobs(&self.engine.root, &specs)?
+                    .into_iter()
+                    .map(|b| {
+                        b.filter(|b| b.len() <= max && !b.contains(&0))
+                            .map(crate::engine::decode)
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    /// Nội dung một file; không đọc được thì lỗi rõ.
+    fn text(&self, rel: &str) -> Result<String> {
+        match &self.rev {
+            None => source_text(self.engine, rel),
+            Some(sha) => self
+                .texts(&[rel.to_string()])?
+                .pop()
+                .flatten()
+                .with_context(|| {
+                    format!(
+                        "`{rel}` không có ở commit {} (hoặc lớn hơn max_file_bytes / nhị phân)",
+                        &sha[..sha.len().min(10)]
+                    )
+                }),
+        }
+    }
+}
+
 fn source_text(engine: &Engine, rel: &str) -> Result<String> {
     match engine.read_source(rel)? {
         Source::Text(t) => Ok(t),
@@ -609,12 +710,10 @@ fn has_outline(rel: &str) -> bool {
     ast::has_grammar(rel) || lang::detect(rel).is_some_and(|l| l.symbol_re().is_some())
 }
 
-fn outline(engine: &Engine, rel: &str) -> Result<String> {
-    let dir = engine.root.join(rel);
-    let files: Vec<String> = if dir.is_dir() {
+fn outline(tree: &Tree, rel: &str) -> Result<String> {
+    let files: Vec<String> = if tree.is_dir(rel)? {
         let prefix = format!("{}/", rel.trim_end_matches('/'));
-        engine
-            .all_files()?
+        tree.files()?
             .into_iter()
             .filter(|f| rel.is_empty() || f.starts_with(&prefix))
             .filter(|f| has_outline(f))
@@ -624,15 +723,23 @@ fn outline(engine: &Engine, rel: &str) -> Result<String> {
     };
     let mut out = Vec::new();
     let mut skipped = Vec::new();
-    for f in &files {
+    let texts = if files.len() > 1 {
+        tree.texts(&files)?
+    } else {
+        Vec::new()
+    };
+    for (i, f) in files.iter().enumerate() {
         // Thư mục: bỏ qua file quá lớn / không đọc được và ghi chú; một file thì báo lỗi rõ.
-        let text = match engine.read_source(f)? {
-            Source::Text(t) => t,
-            _ if files.len() > 1 => {
-                skipped.push(f.as_str());
-                continue;
+        let text = if files.len() > 1 {
+            match texts.get(i).cloned().flatten() {
+                Some(t) => t,
+                None => {
+                    skipped.push(f.as_str());
+                    continue;
+                }
             }
-            _ => source_text(engine, f)?,
+        } else {
+            tree.text(f)?
         };
         let decls = declarations(f, &text)?;
         if files.len() > 1 {
@@ -722,8 +829,8 @@ fn block_end(lines: &[&str], start: usize) -> usize {
     end
 }
 
-fn read_symbol(engine: &Engine, rel: &str, name: &str) -> Result<String> {
-    let text = source_text(engine, rel)?;
+fn read_symbol(tree: &Tree, rel: &str, name: &str) -> Result<String> {
+    let text = tree.text(rel)?;
     let lines: Vec<&str> = text.lines().collect();
     let found: Vec<Decl> = declarations(rel, &text)?
         .into_iter()
@@ -750,24 +857,43 @@ pub fn references_text(
     symbol: &str,
     scope: Option<&str>,
     limit: usize,
+    rev: Option<String>,
 ) -> Result<String> {
     let name = ast::ident_of(symbol)?;
+    let tree = Tree::new(engine, rev)?;
     let grammars = ast::grammar_ids();
     if grammars.is_empty() {
         bail!(
             "bản build này không có grammar AST nào (build không bật module ngôn ngữ): dùng aiguard_search"
         );
     }
-    let files = in_scope(engine.all_files()?, scope);
-    let refs = ast::references(
-        &engine.root,
-        &files,
-        name,
-        &ast::RefOptions {
-            max_file_bytes: engine.cfg.max_file_bytes,
-            limit,
-        },
-    )?;
+    let opts = ast::RefOptions {
+        max_file_bytes: engine.cfg.max_file_bytes,
+        limit,
+    };
+    let refs = match &tree.rev {
+        None => ast::references(&engine.root, &in_scope(tree.files()?, scope), name, &opts)?,
+        Some(sha) => {
+            // Ở một commit: `git grep` lọc file có chứa tên, rồi đọc một lần các blob đó.
+            let all = in_scope(tree.files()?, scope);
+            let known: std::collections::HashSet<&String> = all.iter().collect();
+            let candidates: Vec<String> = crate::git::grep_files(&engine.root, sha, name)?
+                .into_iter()
+                .filter(|f| known.contains(f))
+                .collect();
+            let blobs: std::collections::HashMap<String, Option<String>> = candidates
+                .iter()
+                .cloned()
+                .zip(tree.texts(&candidates)?)
+                .collect();
+            let load = |f: &str| -> Result<Option<Vec<u8>>> {
+                Ok(blobs.get(f).cloned().flatten().map(String::into_bytes))
+            };
+            let mut r = ast::references_with(&candidates, name, &opts, &load)?;
+            r.scanned = all.iter().filter(|f| ast::has_grammar(f)).count();
+            r
+        }
+    };
     let mut out = Vec::new();
     if refs.total == 0 {
         out.push(format!(
@@ -1098,6 +1224,66 @@ mod tests {
         );
         assert!(text.contains("còn kết quả khác"), "{text}");
         assert!(call(&mut s, "aiguard_search", json!({"query": "x", "limit": 0})).0);
+    }
+
+    #[test]
+    #[cfg(feature = "ruby")]
+    fn doc_o_mot_commit_khong_can_checkout() {
+        let d = crate::git::testutil::repo();
+        std::fs::create_dir_all(d.path().join("app")).unwrap();
+        std::fs::write(
+            d.path().join("app/a.rb"),
+            "class A\n  def old_name\n    helper_x(1)\n  end\nend\n",
+        )
+        .unwrap();
+        crate::git::testutil::git(d.path(), &["add", "."]);
+        crate::git::testutil::git(d.path(), &["commit", "-qm", "a"]);
+        crate::git::testutil::git(d.path(), &["branch", "pr-1"]);
+        // Working tree đã khác commit `pr-1`.
+        std::fs::write(
+            d.path().join("app/a.rb"),
+            "class A\n  def new_name\n  end\nend\n",
+        )
+        .unwrap();
+        let mut s = Server::new(d.path());
+        let (err, text) = call(
+            &mut s,
+            "aiguard_outline",
+            json!({"path": "app", "rev": "pr-1"}),
+        );
+        assert!(
+            !err && text.contains("old_name") && !text.contains("new_name"),
+            "{text}"
+        );
+        let (err, text) = call(
+            &mut s,
+            "aiguard_read_symbol",
+            json!({"path": "app/a.rb", "name": "old_name", "rev": "pr-1"}),
+        );
+        assert!(!err && text.contains("helper_x(1)"), "{text}");
+        let (err, text) = call(
+            &mut s,
+            "aiguard_references",
+            json!({"symbol": "helper_x", "rev": "pr-1"}),
+        );
+        assert!(
+            !err && text.contains("app/a.rb:3: [trong A::old_name]"),
+            "{text}"
+        );
+        let (err, text) = call(&mut s, "aiguard_references", json!({"symbol": "helper_x"}));
+        assert!(!err && text.contains("Không thấy"), "{text}");
+        let (err, text) = call(
+            &mut s,
+            "aiguard_outline",
+            json!({"path": "app", "rev": "khong-co"}),
+        );
+        assert!(err && text.contains("không thấy commit"), "{text}");
+        let (err, _) = call(
+            &mut s,
+            "aiguard_outline",
+            json!({"path": "app", "rev": "--output=x"}),
+        );
+        assert!(err);
     }
 
     #[cfg(all(feature = "ruby", feature = "javascript"))]

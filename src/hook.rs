@@ -568,7 +568,8 @@ fn stop_roots(cwd: &Path) -> Result<Vec<PathBuf>> {
     let mut roots = Vec::new();
     for e in std::fs::read_dir(cwd).with_context(|| format!("đọc {}", cwd.display()))? {
         let p = e?.path();
-        if p.join(CONFIG_FILE).is_file() && p.join(".git").exists() {
+        // Worktree phụ chưa có cấu hình riêng dùng của worktree chính (`config_home`).
+        if p.join(".git").exists() && crate::config::config_home(&p).join(CONFIG_FILE).is_file() {
             roots.push(p);
         }
     }
@@ -728,6 +729,25 @@ fn review_questions(hits: Vec<Hit<'_>>, root: &Path, prefix: &str) -> Result<Str
         save_asked(&state, &current)?;
     }
     Ok(crate::review::report(&fresh))
+}
+
+/// Câu hỏi review AI đã nhận qua MCP `aiguard_review`: ghi là đã hỏi để hook Stop không hỏi lại
+/// cùng câu cho cùng file.
+pub fn remember_review_asked(root: &Path, hits: &[Hit<'_>]) -> Result<()> {
+    if hits.is_empty() {
+        return Ok(());
+    }
+    let state = git::git_path(root, REVIEW_STATE)?;
+    let mut asked = load_asked(&state)?;
+    let before = asked.len();
+    asked.extend(
+        hits.iter()
+            .flat_map(|h| h.files.iter().map(|f| asked_key(&h.checkpoint.def.id, f))),
+    );
+    if asked.len() != before {
+        save_asked(&state, &asked)?;
+    }
+    Ok(())
 }
 
 fn asked_key(id: &str, file: &str) -> String {
@@ -1243,6 +1263,82 @@ mod tests {
         // Tắt bằng cấu hình.
         std::fs::write(d.path().join(".aiguard.yml"), "review_on_stop: false\n").unwrap();
         assert_eq!(run_at(d.path(), Event::Stop, json!({})), "");
+    }
+
+    #[test]
+    fn cau_da_tra_loi_qua_mcp_review_thi_stop_khong_hoi_lai() {
+        let d = repo();
+        std::fs::create_dir_all(d.path().join("app/controllers")).unwrap();
+        std::fs::write(
+            d.path().join("app/controllers/search_controller.rb"),
+            "class SearchController\n  def index\n    render json: Item.where(q: params[:q])\n  end\nend\n",
+        )
+        .unwrap();
+        let engine = Engine::load(d.path()).unwrap();
+        let hits = engine.review_hits(&engine.review_changes_worktree().unwrap());
+        assert!(!hits.is_empty());
+        remember_review_asked(d.path(), &hits).unwrap();
+        assert_eq!(run_at(d.path(), Event::Stop, json!({})), "");
+    }
+
+    #[test]
+    fn branch_sua_bug_khong_co_test_thi_hoi_tai_hien() {
+        let d = repo();
+        std::fs::write(d.path().join("app/a.rb"), "def f\n  1\nend\n").unwrap();
+        // Branch thường: không hỏi.
+        let out = run_at(d.path(), Event::Stop, json!({}));
+        assert!(!out.contains("tái hiện"), "{out}");
+        git(d.path(), &["checkout", "-qb", "fix/6328-car-detail"]);
+        std::fs::write(d.path().join("app/a.rb"), "def f\n  2\nend\n").unwrap();
+        let out = run_at(d.path(), Event::Stop, json!({}));
+        assert!(
+            out.contains("tái hiện") && out.contains("app/a.rb"),
+            "{out}"
+        );
+        // Có file test trong thay đổi: không hỏi.
+        git(d.path(), &["checkout", "-q", "--", "app/a.rb"]);
+        std::fs::create_dir_all(d.path().join("spec")).unwrap();
+        std::fs::write(d.path().join("app/b.rb"), "def g\n  1\nend\n").unwrap();
+        std::fs::write(
+            d.path().join("spec/b_spec.rb"),
+            "it 'a' do\n  expect(g).to eq 1\nend\n",
+        )
+        .unwrap();
+        let out = run_at(d.path(), Event::Stop, json!({}));
+        assert!(!out.contains("tái hiện"), "{out}");
+    }
+
+    #[test]
+    fn sua_ham_private_trong_controller_chi_hoi_dau_vao() {
+        let d = repo();
+        std::fs::create_dir_all(d.path().join("app/controllers")).unwrap();
+        let path = d.path().join("app/controllers/search_controller.rb");
+        std::fs::write(
+            &path,
+            "class SearchController\n  def index\n    x\n  end\nend\n",
+        )
+        .unwrap();
+        git(d.path(), &["add", "."]);
+        git(d.path(), &["commit", "-qm", "c"]);
+        std::fs::write(
+            &path,
+            "class SearchController\n  def index\n    x\n  end\n\n  private\n\n  def normalize(raw)\n    raw.is_a?(Hash) ? raw : {}\n  end\nend\n",
+        )
+        .unwrap();
+        let out = run_at(d.path(), Event::Stop, json!({}));
+        assert!(
+            out.contains("review.endpoint-input") || out.contains("Giá trị từ request"),
+            "{out}"
+        );
+        assert!(!out.contains("CSRF") && !out.contains("IDOR"), "{out}");
+        // Thêm filter xác thực: hỏi đủ bộ câu về quyền truy cập.
+        std::fs::write(
+            &path,
+            "class SearchController\n  skip_before_action :verify_authenticity_token\n  def index\n    x\n  end\nend\n",
+        )
+        .unwrap();
+        let out = run_at(d.path(), Event::Stop, json!({}));
+        assert!(out.contains("CSRF"), "{out}");
     }
 
     /// File trạng thái bị thay bằng symlink (trỏ tới pre-commit): hook không ghi theo link.

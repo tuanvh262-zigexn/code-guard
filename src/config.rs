@@ -506,7 +506,7 @@ impl Default for BashGuard {
 
 impl Config {
     pub fn load(root: &Path) -> Result<Self> {
-        let path = root.join(CONFIG_FILE);
+        let path = config_home(root).join(CONFIG_FILE);
         if !path.exists() {
             return Ok(Self::default());
         }
@@ -573,6 +573,19 @@ pub fn inside_repo(raw: &str, what: &str) -> Result<String> {
         );
     }
     Ok(p)
+}
+
+/// Thư mục chứa cấu hình (`.aiguard.yml`, `rules_dir`, `baseline`) cho repo ở `root`: chính `root`;
+/// worktree phụ (`git worktree add`) chưa có `.aiguard.yml` riêng thì dùng của worktree chính, vì
+/// `.aiguard.yml` thường không commit nên không đi theo worktree, còn AI không được chép nó sang.
+pub fn config_home(root: &Path) -> std::path::PathBuf {
+    if root.join(CONFIG_FILE).exists() {
+        return root.to_path_buf();
+    }
+    match crate::git::main_worktree(root) {
+        Ok(Some(main)) if main.join(CONFIG_FILE).is_file() => main,
+        _ => root.to_path_buf(),
+    }
 }
 
 #[cfg(test)]

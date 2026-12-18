@@ -3,17 +3,18 @@
 //! Lệnh git lỗi luôn là lỗi: guard không được báo "0 vi phạm" khi thực ra không kiểm được gì.
 
 use anyhow::{Context, Result, bail};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Command;
 
-fn git(root: &Path, args: &[&str]) -> Result<Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .context("không chạy được `git` (chưa cài?)")
+/// Thời hạn mỗi lệnh git: repo hỏng / ổ mạng treo không được làm hook và MCP server đứng mãi.
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn git(root: &Path, args: &[&str]) -> Result<crate::proc::Output> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(root).args(args);
+    crate::proc::run(cmd, None, GIT_TIMEOUT, &format!("git {}", args.join(" ")))
+        .context("chạy `git` (chưa cài?)")
 }
 
 /// Chạy git, trả stdout; mã thoát khác 0 là lỗi kèm stderr.
@@ -331,42 +332,15 @@ pub fn staged_files(root: &Path) -> Result<Vec<Change>> {
 }
 
 /// Chạy lệnh, ghi `input` vào stdin ở luồng riêng (không kẹt khi stdout đầy), trả stdout.
-fn run_with_stdin(mut cmd: Command, input: Vec<u8>, what: &str) -> Result<Vec<u8>> {
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("không chạy được `{what}`"))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .with_context(|| format!("{what}: không mở được stdin"))?;
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let mut stderr = child
-        .stderr
-        .take()
-        .with_context(|| format!("{what}: không mở được stderr"))?;
-    let err_reader = std::thread::spawn(move || {
-        let mut e = String::new();
-        stderr.read_to_string(&mut e).map(|_| e)
-    });
-    let mut out = Vec::new();
-    child
-        .stdout
-        .take()
-        .with_context(|| format!("{what}: không mở được stdout"))?
-        .read_to_end(&mut out)?;
-    writer
-        .join()
-        .map_err(|_| anyhow::anyhow!("{what}: luồng ghi bị lỗi"))??;
-    let err = err_reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("{what}: luồng đọc lỗi bị lỗi"))??;
-    if !child.wait()?.success() {
-        bail!("{what} lỗi: {}", err.trim());
+fn run_with_stdin(cmd: Command, input: Vec<u8>, what: &str) -> Result<Vec<u8>> {
+    let out = crate::proc::run(cmd, Some(input), GIT_TIMEOUT, what)?;
+    if !out.status.success() {
+        bail!(
+            "{what} lỗi: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
-    Ok(out)
+    Ok(out.stdout)
 }
 
 fn cat_file(root: &Path, mode: &str, specs: &[String]) -> Result<Vec<u8>> {
@@ -466,6 +440,81 @@ pub fn listed_files(root: &Path) -> Result<Vec<String>> {
             "--exclude-standard",
         ],
     )?))
+}
+
+/// Commit mà `rev` (branch, tag, sha, `pr-123`, `origin/main`...) trỏ tới, dạng sha đầy đủ.
+pub fn verify_commit(root: &Path, rev: &str) -> Result<String> {
+    if rev.starts_with('-') || rev.contains(char::is_whitespace) || rev.is_empty() {
+        bail!("rev `{rev}` không hợp lệ");
+    }
+    let spec = format!("{rev}^{{commit}}");
+    let out = git(root, &["rev-parse", "--verify", "--quiet", &spec])?;
+    if !out.status.success() {
+        bail!(
+            "không thấy commit `{rev}` trong repo {} (fetch trước?)",
+            root.display()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Mọi file (đường dẫn tương đối) có trong commit `sha`.
+pub fn tree_files(root: &Path, sha: &str) -> Result<Vec<String>> {
+    Ok(split_z(&git_ok(
+        root,
+        &["ls-tree", "-r", "-z", "--name-only", "--full-tree", sha],
+    )?))
+}
+
+/// File trong commit `sha` có chứa chuỗi `needle` (so chữ, không regex).
+pub fn grep_files(root: &Path, sha: &str, needle: &str) -> Result<Vec<String>> {
+    let out = git(root, &["grep", "-l", "-z", "-F", "-I", "-e", needle, sha])?;
+    match out.status.code() {
+        Some(0) => {}
+        // Không có dòng nào khớp.
+        Some(1) if out.stderr.is_empty() => return Ok(Vec::new()),
+        _ => bail!(
+            "`git grep` lỗi ở {}: {}",
+            root.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+    let prefix = format!("{sha}:");
+    Ok(split_z(&out.stdout)
+        .into_iter()
+        .map(|p| p.strip_prefix(&prefix).map(str::to_string).unwrap_or(p))
+        .collect())
+}
+
+/// Tên branch hiện tại; detached HEAD thì `None`.
+pub fn current_branch(root: &Path) -> Result<Option<String>> {
+    let out = git_ok(root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    let name = String::from_utf8_lossy(&out).trim().to_string();
+    Ok((!name.is_empty() && name != "HEAD").then_some(name))
+}
+
+/// Gốc worktree chính khi `root` là một worktree phụ (`git worktree add`); `None` với worktree
+/// chính, repo không có worktree chính (bare), hoặc ngoài git.
+pub fn main_worktree(root: &Path) -> Result<Option<PathBuf>> {
+    let abs = |s: &[u8]| {
+        let p = PathBuf::from(String::from_utf8_lossy(s).trim());
+        if p.is_absolute() { p } else { root.join(p) }
+    };
+    let Ok(out) = git_ok(root, &["rev-parse", "--git-dir", "--git-common-dir"]) else {
+        return Ok(None);
+    };
+    let mut lines = out.split(|&b| b == b'\n').filter(|l| !l.is_empty());
+    let (Some(dir), Some(common)) = (lines.next(), lines.next()) else {
+        bail!("`git rev-parse --git-dir --git-common-dir` trả kết quả lạ");
+    };
+    let (dir, common) = (
+        crate::engine::resolve(&abs(dir)),
+        crate::engine::resolve(&abs(common)),
+    );
+    if dir == common || common.file_name().is_none_or(|n| n != ".git") {
+        return Ok(None);
+    }
+    Ok(common.parent().map(Path::to_path_buf))
 }
 
 /// Đường dẫn thật của một mục trong thư mục git (`config`, `hooks`...), tôn trọng worktree.

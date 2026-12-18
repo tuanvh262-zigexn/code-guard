@@ -14,11 +14,10 @@ use anyhow::{Context, Result, bail};
 use globset::GlobSet;
 use regex::Regex;
 use std::collections::{BTreeSet, HashMap};
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// File đã đổi đưa cho linter: đường dẫn từ gốc repo và các dòng mới (`None` = cả file là mới).
 pub struct Target {
@@ -208,9 +207,7 @@ fn map_path(raw: &str, bases: &[PathBuf]) -> String {
     parts.join("/")
 }
 
-/// Chạy lệnh có giới hạn thời gian; trả (thoát 0?, stdout + stderr). Lệnh chạy trong process
-/// group riêng: quá giờ thì dừng cả các tiến trình con (`bundle exec`, `docker compose exec`...),
-/// và thời hạn tính cả lúc đọc hết đầu ra (tiến trình con còn giữ pipe sau khi lệnh chính thoát).
+/// Chạy linter có giới hạn thời gian; trả (thoát 0?, stdout + stderr).
 pub(crate) fn run_with_timeout(
     argv: &[String],
     dir: &Path,
@@ -218,67 +215,12 @@ pub(crate) fn run_with_timeout(
     name: &str,
 ) -> Result<(bool, String)> {
     let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..])
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = cmd
-        .spawn()
+    cmd.args(&argv[1..]).current_dir(dir);
+    let out = crate::proc::run(cmd, None, limit, &format!("linter {name}"))
         .with_context(|| format!("không chạy được linter `{name}` (`{}`)", argv[0]))?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    for mut pipe in [
-        Box::new(child.stdout.take().context("không mở được stdout")?) as Box<dyn Read + Send>,
-        Box::new(child.stderr.take().context("không mở được stderr")?),
-    ] {
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = tx.send(pipe.read_to_end(&mut b).map(|_| b));
-        });
-    }
-    drop(tx);
-    let deadline = Instant::now() + limit;
-    let kill = |child: &mut std::process::Child| {
-        #[cfg(unix)]
-        let _ = Command::new("kill")
-            .args(["-KILL", &format!("-{}", child.id())])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = child.kill();
-        let _ = child.wait();
-    };
-    let status = loop {
-        if let Some(s) = child.try_wait()? {
-            break s;
-        }
-        if Instant::now() >= deadline {
-            kill(&mut child);
-            bail!("linter `{name}` chạy quá {}s, đã dừng", limit.as_secs());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    let mut out = Vec::new();
-    for _ in 0..2 {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(left) {
-            Ok(r) => out.extend(r.with_context(|| format!("đọc đầu ra linter `{name}`"))?),
-            Err(_) => {
-                kill(&mut child);
-                bail!(
-                    "linter `{name}` chạy quá {}s (tiến trình con còn giữ đầu ra), đã dừng",
-                    limit.as_secs()
-                );
-            }
-        }
-    }
-    Ok((status.success(), String::from_utf8_lossy(&out).into_owned()))
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    Ok((out.status.success(), text))
 }
 
 /// Dòng `path:line[:col]: message`, hoặc dạng MSBuild của `dotnet build` / `dotnet format`

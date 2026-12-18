@@ -297,7 +297,7 @@ của file đoán theo tên / thư mục (`*_controller.rb`, `services/`, `compo
 | `aiguard rules [--test]` | Liệt kê luật (và luật không chạy vì version); `--test` kiểm ví dụ bad/good của luật và checkpoint |
 | `aiguard promote --id .. --pattern .. --message .. --bad ..` | Biến lỗi review thành luật (`.aiguard/rules/promoted.yml`); có `--requires 'rails=>=6.1'`, `--paths`, `--exclude`, `--files`, `--scope`, `--dry-run` |
 | `aiguard hook <session-start\|pre-tool-use\|post-tool-use\|stop>` | Hook cho Claude Code |
-| `aiguard refs <TÊN> [--path P] [--limit N]` | Mọi chỗ dùng một tên theo AST, kèm hàm chứa từng chỗ (như `aiguard_references`) |
+| `aiguard refs <TÊN> [--path P] [--limit N] [--rev REF]` | Mọi chỗ dùng một tên theo AST, kèm hàm chứa từng chỗ (như `aiguard_references`) |
 | `aiguard reuse <TỪ> [--kind K] [--path P] [--limit N]` | Tìm code có sẵn để dùng lại (như `aiguard_find_reuse`) |
 | `aiguard context <FILE> [--sections rules,review,golden,files,reuse]` | Ngữ cảnh cho file sắp tạo / sửa (như `aiguard_context`) |
 | `aiguard complexity [PATH] [--top N] [--min-cc N]` | Hàm phức tạp nhất (cyclomatic, độ lồng, số dòng, số tham số), mặc định 20 hàm có cc ≥ 10 |
@@ -313,8 +313,8 @@ của file đoán theo tên / thư mục (`*_controller.rb`, `services/`, `compo
 | `aiguard_check_file` | Vi phạm mới của một file so với HEAD |
 | `aiguard_check_changes` | Vi phạm mới của mọi file đã đổi |
 | `aiguard_review` | Câu hỏi review theo vùng rủi ro mà diff chạm tới (tham số `base` để so như PR) |
-| `aiguard_outline` | Mục lục file / thư mục (class, hàm kèm số dòng): thay cho đọc cả file |
-| `aiguard_read_symbol` | Đọc đúng thân một hàm / class theo tên (`find`, `User.find`, `Engine::check`) |
+| `aiguard_outline` | Mục lục file / thư mục (class, hàm kèm số dòng): thay cho đọc cả file. `rev` = đọc ở một commit (review PR không cần checkout) |
+| `aiguard_read_symbol` | Đọc đúng thân một hàm / class theo tên (`find`, `User.find`, `Engine::check`); có `rev` như outline |
 | `aiguard_references` | Mọi chỗ dùng một tên theo AST, chỗ định nghĩa xếp trước (`[def]`), mỗi chỗ dùng ghi kèm hàm / method chứa nó (`[trong X]`); comment / chuỗi không tính. Gọi trước khi đổi tên / đổi chữ ký |
 | `aiguard_search` | Tìm chuỗi / regex trong repo, có giới hạn số kết quả: tìm theo chữ, chỗ gọi |
 | `aiguard_find_reuse` | Tìm code có sẵn trong kho symbol: component, composable / hook, service, helper, hàm, class, enum, hằng. Xếp: trùng tên > đầu tên > từ trong tên (tách camelCase / snake_case, số ít / nhiều) > chữ ký / doc comment > tên file; ưu tiên `reuse_roots`, file test xếp cuối. Lọc `kind` (loại hoặc vai trò file), `path`. Gọi trước khi viết hàm / component mới |
@@ -407,6 +407,11 @@ luật hoặc nhóm `ruby.*`; không có dạng tắt hết:
 value = Integer(raw) rescue nil
 ```
 
+**Core và phần riêng của dự án.** Core chỉ chứa thứ đúng cho mọi dự án. Thứ riêng của dự án tự thêm ở local:
+luật (ví dụ dòng quá 120 ký tự khi máy không chạy được rubocop: `pattern: '^.{121,}$'`), checkpoint (tên branch
+sửa bug khác `fix/`, `hotfix/`, `bugfix/`: tắt `review.bugfix-repro` bằng `severity` rồi thêm checkpoint có `branch`
+riêng), thư mục bỏ qua (`ignore: ['_bmad/**']`).
+
 Checkpoint review của dự án viết cùng file luật, dưới khoá `checkpoints:` (mẫu đầy đủ: `rules/review.yml`):
 
 ```yaml
@@ -418,6 +423,8 @@ checkpoints:
     pattern: 'charge|refund'     # tuỳ chọn: chỉ hỏi khi số chỗ khớp trong file tăng
     files: source
     stop: true                   # false = chỉ hiện trong `aiguard review`
+    # branch: '^fix/'            # tuỳ chọn: chỉ hỏi khi tên branch khớp regex
+    # unless_test_changed: true  # tuỳ chọn: không hỏi khi thay đổi có file test
     questions:
       - 'Gọi lặp hai lần có trừ tiền hai lần không (idempotency key)?'
     examples:

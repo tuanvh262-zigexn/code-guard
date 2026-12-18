@@ -39,39 +39,90 @@ checkpoints:
       hit: ['app/controllers/application_controller.rb', 'app/views/layouts/application.html.erb', 'src/middleware.ts', 'src/Api/Middleware/ErrorHandlingMiddleware.cs']
       miss: ['app/controllers/users_controller.rb', 'spec/controllers/application_controller_spec.rb']
 
+  # Endpoint chia theo nội dung thay đổi: câu hỏi về quyền / CSRF / IDOR / token / gọi lặp chỉ hỏi khi
+  # thêm hoặc đổi đường vào (file khai báo route, dòng route / filter xác thực / action chuẩn trong
+  # controller); sửa thân hàm có sẵn trong controller chỉ hỏi đầu vào và dữ liệu lộ ra
+  # (review.endpoint-input). Trước đây mọi dòng trong controller (kể cả hàm private) mở cả 7 câu.
   - id: review.entry-point
     lens: security
-    title: Endpoint / route / mutation / webhook mới hoặc sửa
+    title: Endpoint / route / mutation / webhook mới hoặc đổi quyền truy cập
     paths:
       - '**/routes.rb'
       - '**/routes/**'
       - '**/router.*'
       - '**/urls.py'
+      - '**/Endpoints/**'
+      - '**/Hubs/**'
+      - '**/mutations/**'
+      - '**/resolvers/**'
+      - '**/webhooks/**'
+      - '**/pages/api/**'
+      - '**/app/api/**/route.*'
+    files: source
+    exclude: &endpoint_exclude ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**', '**/assets/**', '**/javascripts/**', '**/public/**', '**/static/**']
+    questions: &endpoint_access
+      - 'Ai gọi được? Bằng chứng danh tính hợp lệ: session đăng nhập / current_user, giá trị server lưu ở bước trước, token đúng mục đích. KHÔNG phải bằng chứng: X-Requested-With, Origin, Referer, User-Agent, header CSRF chỉ "có mặt", hidden field (curl đặt được hết).'
+      - 'Endpoint có tác dụng phụ (không phải GET chỉ đọc): CSRF có chặn thật không? `protect_from_forgery` mặc định (Rails 3.2, và :null_session của Rails 4+) chỉ reset session rồi VẪN chạy action: action không đọc session là không được bảo vệ. Môi trường test tắt CSRF nên test 403 không chứng minh gì.'
+      - 'Mỗi bản ghi tìm theo giá trị client gửi (id, key, token, email, tel) có giới hạn theo người gọi không (IDOR)? Key ngắn / đoán được / id tự tăng không được nhận thô; ưu tiên trạng thái lưu phía server.'
+      - 'Nếu token là lớp bảo vệ duy nhất: không giả được (≥128 bit ngẫu nhiên hoặc mã hoá có xác thực), chỉ một mục đích, có hạn, dùng một lần khi có tác dụng phụ, không lộ qua URL / log / Referer / analytics.'
+      - 'Gọi lặp N lần, bằng dữ liệu người khác thì sao: gửi PII cho bên thứ ba, gửi mail / SMS, tiền / điểm, ăn hạn mức chung, ghi đè bản ghi? Endpoint công khai có tác dụng phụ cần giới hạn tần suất.'
+      - 'Màn admin / quản lý: kiểm quyền ở MỌI action, không chỉ ẩn menu.'
+    examples:
+      hit: ['config/routes.rb', 'app/graphql/mutations/create_apply.rb', 'src/pages/api/login.ts', 'src/Api/Endpoints/OrderEndpoints.cs']
+      miss: ['app/controllers/users_controller.rb', 'app/models/user.rb', 'spec/requests/api/applies_spec.rb', 'app/assets/javascripts/api/v2/apply.js']
+
+  - id: review.entry-point-guard
+    lens: security
+    title: Thêm / đổi route, filter xác thực hoặc action chuẩn trong controller / handler
+    paths: &endpoint_code
       - '**/*_controller.*'
       - '**/*Controller.*'
       - '**/controllers/**'
       - '**/Controllers/**'
-      - '**/Endpoints/**'
-      - '**/Hubs/**'
       - '**/views.py'
       - '**/handlers/**'
+      - '**/api/**'
+    files: source
+    exclude: *endpoint_exclude
+    pattern: '\b(before_action|skip_before_action|prepend_before_action|before_filter|skip_before_filter|protect_from_forgery|skip_forgery_protection|authenticate\w*|authorize\w*|login_required|csrf_exempt|permission_classes|requireAuth\w*)\b|@(Get|Post|Put|Patch|Delete|Request)Mapping\b|@\w+\.(route|get|post|put|patch|delete)\s*\(|\b(router|app|r|e|g|mux|api)\.(Get|Post|Put|Patch|Delete|Handle|HandleFunc|get|post|put|patch|delete|all|use)\s*\(|\[\s*(Http(Get|Post|Put|Patch|Delete)|Authorize|AllowAnonymous|Route)\b|^\s*def\s+(index|show|new|create|edit|update|destroy)\b|^\s*(export\s+)?(async\s+)?function\s+(GET|POST|PUT|PATCH|DELETE)\b'
+    questions: *endpoint_access
+    examples:
+      hit:
+        - 'app/controllers/users_controller.rb :: before_action :authenticate_user!'
+        - 'app/controllers/api/applies_controller.rb :: skip_before_action :verify_authenticity_token'
+        - 'app/controllers/users_controller.rb :: def destroy'
+        - 'src/handlers/user.go :: r.Post("/users", h.Create)'
+        - 'app/views.py :: @csrf_exempt'
+      miss:
+        - 'app/controllers/search_controller.rb :: def setup_ajax_search_context(params)'
+        - 'app/controllers/search_controller.rb :: params = UsedcarParams.new(raw.to_h)'
+        - 'spec/controllers/users_controller_spec.rb :: before_action :x'
+
+  - id: review.endpoint-input
+    lens: security
+    title: Sửa code trong endpoint / controller / handler
+    paths:
+      - '**/routes.rb'
+      - '**/urls.py'
+      - '**/Endpoints/**'
       - '**/mutations/**'
       - '**/resolvers/**'
       - '**/webhooks/**'
+      - '**/pages/api/**'
+      - '**/*_controller.*'
+      - '**/*Controller.*'
+      - '**/controllers/**'
+      - '**/Controllers/**'
+      - '**/views.py'
+      - '**/handlers/**'
       - '**/api/**'
     files: source
-    # JS / CSS phía trình duyệt nằm trong thư mục `api/` không phải endpoint.
-    exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**', '**/assets/**', '**/javascripts/**', '**/public/**', '**/static/**']
+    exclude: *endpoint_exclude
     questions:
-      - 'Ai gọi được? Bằng chứng danh tính hợp lệ: session đăng nhập / current_user, giá trị server lưu ở bước trước, token đúng mục đích. KHÔNG phải bằng chứng: X-Requested-With, Origin, Referer, User-Agent, header CSRF chỉ "có mặt", hidden field (curl đặt được hết).'
-      - 'CSRF có chặn thật không? `protect_from_forgery` mặc định (Rails 3.2, và :null_session của Rails 4+) chỉ reset session rồi VẪN chạy action: action không đọc session là không được bảo vệ. Môi trường test tắt CSRF nên test 403 không chứng minh gì.'
-      - 'Mỗi bản ghi tìm theo giá trị client gửi (id, key, token, email, tel) có giới hạn theo người gọi không (IDOR)? Key ngắn / đoán được / id tự tăng không được nhận thô; ưu tiên trạng thái lưu phía server.'
-      - 'Nếu token là lớp bảo vệ duy nhất: không giả được (≥128 bit ngẫu nhiên hoặc mã hoá có xác thực), chỉ một mục đích, có hạn, dùng một lần khi có tác dụng phụ, không lộ qua URL / log / Referer / analytics.'
-      - 'Gọi lặp N lần, bằng dữ liệu người khác thì sao: gửi PII cho bên thứ ba, gửi mail / SMS, tiền / điểm, ăn hạn mức chung, ghi đè bản ghi? Endpoint công khai có tác dụng phụ cần giới hạn tần suất.'
-      - 'Đầu vào tới chỗ nguy hiểm: SQL nội suy, query search engine chưa escape, html_safe / raw / innerHTML, redirect mở, mass assignment, upload (loại / cỡ), SSRF. Response / log có lộ PII, hay cho dò "có / không tồn tại" qua mã lỗi khác nhau?'
-      - 'Màn admin / quản lý: kiểm quyền ở MỌI action, không chỉ ẩn menu.'
+      - 'Giá trị từ request (params, query, body, header, cookie) đi tới chỗ nguy hiểm không: SQL nội suy, query search engine chưa escape, html_safe / raw / innerHTML, redirect mở, mass assignment, upload (loại / cỡ), SSRF? Kiểu có thể khác dự kiến (Array thay cho Hash / String, nil, chuỗi rỗng)?'
+      - 'Response / log có lộ PII, hay cho dò "có / không tồn tại" qua mã lỗi khác nhau?'
     examples:
-      hit: ['config/routes.rb', 'app/controllers/api/applies_controller.rb', 'app/graphql/mutations/create_apply.rb', 'src/pages/api/login.ts', 'src/Api/Controllers/V1/LotsController.cs', 'src/Api/Endpoints/OrderEndpoints.cs']
+      hit: ['app/controllers/search_controller.rb', 'config/routes.rb', 'app/controllers/api/applies_controller.rb', 'src/Api/Controllers/V1/LotsController.cs']
       miss: ['app/models/user.rb', 'spec/requests/api/applies_spec.rb', 'app/assets/javascripts/api/v2/apply.js', 'tests/Api.Tests/Controllers/LotsControllerTests.cs']
 
   # Câu hỏi riêng ASP.NET Core mà câu chung không nói tới: [Authorize] không tự áp cho minimal API, over-posting
@@ -91,6 +142,23 @@ checkpoints:
     examples:
       hit: ['src/Api/Program.cs :: app.MapPost("/lots/{id}/approve", Approve);', 'src/Api/Controllers/LotsController.cs :: [AllowAnonymous]', 'src/Api/Endpoints/Lots.cs :: [HttpDelete("{id}")]']
       miss: ['src/Api/Program.cs :: builder.Services.AddScoped<ILotService, LotService>();', 'tests/Api.Tests/LotsTests.cs :: app.MapPost("/x", () => 1);']
+
+  # Sửa bug (branch fix/..., hotfix/..., bugfix/...) mà thay đổi không có file test: câu hỏi quan trọng nhất là
+  # lỗi đã được tái hiện và đã hết chưa. Dự án đặt tên branch khác thì tắt checkpoint này
+  # (`severity: {review.bugfix-repro: off}`) và thêm checkpoint riêng với `branch` của mình trong rules_dir.
+  - id: review.bugfix-repro
+    lens: test
+    title: Sửa bug mà thay đổi không có test
+    branch: '(?i)^(fix|hotfix|bugfix|bug)[/_-]'
+    unless_test_changed: true
+    paths: ['**']
+    files: source
+    questions:
+      - 'Đã tái hiện lỗi TRƯỚC khi sửa (ra đúng lỗi như báo cáo / production: lớp lỗi, thông báo) và chạy lại SAU khi sửa thấy hết chưa? Ghi lệnh đã chạy và kết quả trước / sau.'
+      - 'Yêu cầu / issue có đòi test không? Không thêm test thì nói rõ lý do (repo chưa có hạ tầng test, lỗi chỉ tái hiện được trên dữ liệu thật...), không bỏ qua im lặng.'
+    examples:
+      hit: ['app/models/master/car_client.rb', 'app/controllers/search_controller.rb']
+      miss: ['spec/models/car_client_spec.rb', 'test/controllers/search_controller_test.rb']
 
   - id: review.migration
     lens: db

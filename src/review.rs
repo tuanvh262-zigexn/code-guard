@@ -26,6 +26,12 @@ pub struct CheckpointDef {
     pub files: FileKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
+    /// Chỉ kích hoạt khi tên branch hiện tại khớp regex này (ví dụ branch sửa bug).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// `true`: không kích hoạt khi thay đổi có file test (ví dụ "sửa bug mà không có test").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unless_test_changed: bool,
     /// `false`: chỉ hiện trong `aiguard review`, hook Stop không hỏi.
     #[serde(default = "crate::config::yes")]
     pub stop: bool,
@@ -50,6 +56,7 @@ pub struct Checkpoint {
     paths: Option<GlobSet>,
     exclude: Option<GlobSet>,
     re: Option<Regex>,
+    branch: Option<Regex>,
 }
 
 impl Checkpoint {
@@ -68,7 +75,12 @@ impl Checkpoint {
             Some(p) => Some(Regex::new(p).with_context(|| format!("{ctx}: regex sai"))?),
             None => None,
         };
+        let branch = match &def.branch {
+            Some(p) => Some(Regex::new(p).with_context(|| format!("{ctx}: regex `branch` sai"))?),
+            None => None,
+        };
         Ok(Self {
+            branch,
             paths: globs(&def.paths, &ctx)?,
             exclude: globs(&def.exclude, &ctx)?,
             re,
@@ -90,6 +102,17 @@ impl Checkpoint {
             FileKind::All => true,
             FileKind::Source => !is_test,
             FileKind::Test => is_test,
+        }
+    }
+
+    /// Điều kiện theo cả thay đổi (không theo từng file): tên branch, có file test không.
+    pub fn applies_to_change(&self, branch: Option<&str>, has_test: bool) -> bool {
+        if self.def.unless_test_changed && has_test {
+            return false;
+        }
+        match &self.branch {
+            None => true,
+            Some(re) => branch.is_some_and(|b| re.is_match(b)),
         }
     }
 

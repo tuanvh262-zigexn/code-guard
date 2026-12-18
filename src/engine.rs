@@ -15,6 +15,9 @@ use std::sync::OnceLock;
 
 pub struct Engine {
     pub root: PathBuf,
+    /// Nơi lấy `.aiguard.yml`, `rules_dir`, `baseline`: `root`, hoặc worktree chính khi `root` là
+    /// worktree phụ chưa có cấu hình riêng (`config::config_home`).
+    pub cfg_home: PathBuf,
     /// `root` đã giải symlink, để so đường dẫn thật.
     canon_root: PathBuf,
     pub cfg: Config,
@@ -288,7 +291,8 @@ impl Engine {
             checkpoints.extend(review::parse_file(m.rules, m.id)?);
         }
         let rules_dir = inside_repo(&cfg.rules_dir, "rules_dir")?;
-        let dir = root.join(&rules_dir);
+        let cfg_home = crate::config::config_home(root);
+        let dir = cfg_home.join(&rules_dir);
         if dir.is_dir() {
             let mut files = Vec::new();
             for e in std::fs::read_dir(&dir).with_context(|| format!("đọc {}", dir.display()))? {
@@ -359,6 +363,7 @@ impl Engine {
         }
         Ok(Self {
             root: root.to_path_buf(),
+            cfg_home,
             canon_root: resolve(root),
             ignore: build_globs(&cfg.ignore, "ignore")?,
             protected: build_globs(&protected, "protected_paths")?,
@@ -537,8 +542,23 @@ impl Engine {
 
     /// Checkpoint review bị kích hoạt bởi các thay đổi (bỏ file trong `ignore`).
     pub fn review_hits(&self, changes: &[ReviewChange]) -> Vec<Hit<'_>> {
+        // Tên branch chỉ đọc khi có checkpoint cần; detached HEAD / lỗi git = không có branch.
+        let branch = std::cell::OnceCell::new();
+        let has_test = changes
+            .iter()
+            .any(|ch| crate::lang::detect(&ch.path).is_some_and(|l| l.is_test_file(&ch.path)));
         self.checkpoints
             .iter()
+            .filter(|c| {
+                let b = if c.def.branch.is_some() {
+                    branch
+                        .get_or_init(|| git::current_branch(&self.root).ok().flatten())
+                        .as_deref()
+                } else {
+                    None
+                };
+                c.applies_to_change(b, has_test)
+            })
             .filter_map(|c| {
                 let files: Vec<String> = changes
                     .iter()
@@ -1095,6 +1115,17 @@ impl Engine {
     }
 
     /// Nội dung ở HEAD của nhiều file trong một lần gọi git.
+    /// Ghi chú khi cấu hình lấy từ worktree chính (để người dùng / AI biết file nào đang áp dụng).
+    pub fn cfg_note(&self) -> Option<String> {
+        (self.cfg_home != self.root).then(|| {
+            format!(
+                "Cấu hình: worktree này chưa có {} riêng, dùng của worktree chính {}",
+                crate::config::CONFIG_FILE,
+                self.cfg_home.display()
+            )
+        })
+    }
+
     pub fn head_blobs(&self, bases: &[Option<String>]) -> Result<Vec<Option<String>>> {
         self.blobs_at("HEAD", bases)
     }
@@ -1250,7 +1281,7 @@ impl Engine {
     }
 
     pub fn baseline_path(&self) -> PathBuf {
-        self.root.join(&self.cfg.baseline)
+        self.cfg_home.join(&self.cfg.baseline)
     }
 
     /// Toàn repo trừ baseline (nếu có).
@@ -1621,6 +1652,37 @@ mod tests {
         assert!(!e.is_sensitive_at("id_rsa.pub", root));
         assert!(e.is_ignored("vendor/bundle/x.rb"));
         assert!(e.is_ignored("web/node_modules/x/i.js"));
+    }
+
+    #[test]
+    fn worktree_phu_dung_cau_hinh_cua_worktree_chinh() {
+        let d = crate::git::testutil::repo();
+        let main = resolve(d.path());
+        std::fs::write(main.join("a.txt"), "x\n").unwrap();
+        crate::git::testutil::git(&main, &["add", "a.txt"]);
+        crate::git::testutil::git(&main, &["commit", "-qm", "i"]);
+        // `.aiguard.yml` và luật dự án không commit (untracked): không đi theo `git worktree add`.
+        std::fs::write(main.join(".aiguard.yml"), "max_file_bytes: 1234\n").unwrap();
+        std::fs::create_dir_all(main.join(".aiguard/rules")).unwrap();
+        std::fs::write(
+            main.join(".aiguard/rules/project.yml"),
+            "rules:\n  - id: project.x.no-foo\n    pattern: 'FOO'\n    message: m\n    examples: {bad: ['FOO'], good: ['bar']}\n",
+        )
+        .unwrap();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt = resolve(wt_parent.path()).join("wt");
+        crate::git::testutil::git(&main, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+        let e = Engine::load(&wt).unwrap();
+        assert_eq!(e.cfg.max_file_bytes, 1234);
+        assert_eq!(e.cfg_home, main);
+        assert!(e.rules.iter().any(|r| r.def.id == "project.x.no-foo"));
+        assert!(e.cfg_note().unwrap().contains("worktree chính"));
+        // Worktree có cấu hình riêng thì dùng của nó.
+        std::fs::write(wt.join(".aiguard.yml"), "max_file_bytes: 99\n").unwrap();
+        let e = Engine::load(&wt).unwrap();
+        assert_eq!((e.cfg.max_file_bytes, e.cfg_note()), (99, None));
+        // Repo thường: không có ghi chú.
+        assert!(Engine::load(&main).unwrap().cfg_note().is_none());
     }
 
     #[test]

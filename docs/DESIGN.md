@@ -109,6 +109,16 @@ không, ALTER có khoá bảng nóng không. Những chỗ đó thành **checkpo
 - `aiguard review --base <ref>` / MCP `aiguard_review` in cả danh sách (kể cả checkpoint `stop: false` như phạm
   vi thay đổi) để dùng khi review PR.
 
+Câu hỏi endpoint chia theo nội dung thay đổi: `review.entry-point` (file khai báo route / mutation / webhook) và
+`review.entry-point-guard` (dòng route, filter xác thực / CSRF, action chuẩn `index`...`destroy` thêm mới trong
+controller / handler) hỏi đủ các câu về quyền truy cập; `review.endpoint-input` hỏi đầu vào và dữ liệu lộ ra cho
+mọi sửa trong controller. Trước đây mọi dòng trong controller (kể cả hàm private) mở cả 7 câu, phần lớn không áp
+dụng. Câu hỏi đã đưa qua MCP `aiguard_review` (so với HEAD) được ghi vào `.git/aiguard-review-asked` nên hook Stop
+không hỏi lại.
+
+Điều kiện theo cả thay đổi: `branch` (regex tên branch) và `unless_test_changed`. `review.bugfix-repro` dùng cả hai:
+branch `fix/` / `hotfix/` / `bugfix/` mà không có file test thì hỏi đã tái hiện lỗi trước / sau khi sửa chưa.
+
 Câu hỏi chung lấy từ quy trình review PR thực tế (security 13 điểm, đường dùng chung / request rác / giá trị nil,
 fallback 2 điều kiện, performance, DB, infra). Thứ riêng của một hệ thống (bảng nóng cụ thể, search engine, WAF)
 viết ở checkpoint của dự án, không đưa vào core.
@@ -283,6 +293,21 @@ Luật cho version mà binary chưa có: thêm vào `.aiguard/rules/` của dự
 | 5 | Regex dễ bắt nhầm / bỏ sót | Chỉ chặn vi phạm mới; `scope` code/comment theo ký hiệu comment từng ngôn ngữ; `files` source/test; `not_pattern`; mức warning; `aiguard-allow` bắt buộc lý do; `promote` bắt buộc ví dụ và chạy thử trên repo; đo trên repo thật trước khi bật luật mới | Giảm được bắt nhầm; luật vẫn là regex theo dòng (xem Giới hạn). AST mới dùng cho tool đọc code |
 | 6 | Phạm vi quá rộng | Chỉ Claude Code + git (không 5 IDE). Không đọc config của 10 linter. Code chết / trùng lặp chỉ xét phần thay đổi đưa vào, không quét cả repo. Ngôn ngữ là module độc lập, chỉ thêm khi có dự án cần | Xong |
 | 7 | Rủi ro bảo mật | Không có `--deep`. Lệnh duy nhất lấy từ config là `linters` (mảng argv, không qua shell, tên file bắt đầu bằng `-` được thêm `./`); linter chạy với cấu hình của chính dự án (`.rubocop.yml`, `.eslintrc.js` có thể chứa code), như CI vẫn chạy. `.aiguard.yml` và file trạng thái `.git/aiguard-*` (ghi bằng file tạm + rename, từ chối symlink) được bảo vệ khỏi AI. `rules_dir` / `baseline` phải nằm trong repo. File cấu hình guard / hook / `.git/config` được bảo vệ khỏi AI qua Write/Edit và các lệnh ghi phổ biến qua Bash (đường dẫn chuẩn hoá `..`, symlink, không phân biệt hoa thường). AI không được tự chạy `aiguard init` / `promote` / `baseline --allow-grow`, không thêm `aiguard-allow` qua shell; MCP promote chỉ thêm luật mới và Claude Code luôn hỏi trước | Phần lớn; còn lỗ ở Giới hạn |
+
+## Worktree, đọc ở commit khác, timeout
+
+**Worktree phụ** (`git worktree add`) chưa có `.aiguard.yml` riêng thì dùng `.aiguard.yml`, `rules_dir`, `baseline`
+của worktree chính (`config::config_home`, qua `git rev-parse --git-common-dir`). `.aiguard.yml` thường không commit
+nên không đi theo worktree, mà AI không được chép file cấu hình. `aiguard_context` và `aiguard check` ghi rõ đang
+dùng cấu hình của worktree chính.
+
+**`rev`** cho `aiguard_outline`, `aiguard_read_symbol`, `aiguard_references` (CLI `refs --rev`): đọc ở một commit qua
+`git ls-tree` / `git cat-file --batch`; references lọc trước bằng `git grep -F` rồi parse các blob đó. Dùng khi
+review PR mà không checkout. `rev` phải là commit có thật (`rev-parse --verify`), không nhận chuỗi bắt đầu bằng `-`.
+
+**Timeout.** Mọi lệnh git chạy qua `proc::run` (process group riêng, giết cả tiến trình con) với hạn 120 giây, để
+repo hỏng / ổ mạng treo không làm hook và MCP server (xử lý tuần tự) đứng mãi. Linter dùng cùng hàm với
+`timeout_secs` của nó.
 
 ## Trạng thái theo phiên: kiểm sau lệnh Bash, Stop chỉ xét file phiên đã ghi
 

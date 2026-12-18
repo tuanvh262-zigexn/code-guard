@@ -574,6 +574,27 @@ pub struct Refs {
 /// Chỗ dùng `name` (đã qua `ident_of`) trong các file `files` (đường dẫn tương đối từ `root`, đã lọc
 /// .gitignore / `ignore` ở nơi gọi). Chỉ xét file có grammar; chạy song song theo số CPU.
 pub fn references(root: &Path, files: &[String], name: &str, opts: &RefOptions) -> Result<Refs> {
+    let load = |f: &str| -> Result<Option<Vec<u8>>> {
+        let path = root.join(f);
+        let meta = std::fs::metadata(&path).with_context(|| format!("đọc {}", path.display()))?;
+        if meta.len() > opts.max_file_bytes {
+            return Ok(None);
+        }
+        std::fs::read(&path)
+            .map(Some)
+            .with_context(|| format!("đọc {}", path.display()))
+    };
+    references_with(files, name, opts, &load)
+}
+
+/// Như `references`, nội dung file lấy qua `load` (`None` = file quá lớn, bỏ qua): dùng để tìm ở một
+/// commit (`rev`) mà không cần checkout.
+pub fn references_with(
+    files: &[String],
+    name: &str,
+    opts: &RefOptions,
+    load: &(dyn Fn(&str) -> Result<Option<Vec<u8>>> + Sync),
+) -> Result<Refs> {
     let files: Vec<&String> = files.iter().filter(|f| has_grammar(f)).collect();
     let next = AtomicUsize::new(0);
     let workers = std::thread::available_parallelism()
@@ -589,15 +610,10 @@ pub fn references(root: &Path, files: &[String], name: &str, opts: &RefOptions) 
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&f) = files.get(i) else { break };
-                        let path = root.join(f);
-                        let meta = std::fs::metadata(&path)
-                            .with_context(|| format!("đọc {}", path.display()))?;
-                        if meta.len() > opts.max_file_bytes {
+                        let Some(bytes) = load(f)? else {
                             too_large.push(f.clone());
                             continue;
-                        }
-                        let bytes = std::fs::read(&path)
-                            .with_context(|| format!("đọc {}", path.display()))?;
+                        };
                         // Lọc nhanh theo chữ trước khi parse: file không chứa tên thì không có chỗ dùng.
                         if !contains(&bytes, name.as_bytes()) {
                             continue;
