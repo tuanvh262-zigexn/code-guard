@@ -183,14 +183,16 @@ lệnh shell, đọc cả file lớn, kiểm tra trước khi báo xong) chạy 
 File do lệnh shell sửa (`sed -i`, script, sinh code) cũng bị kiểm ngay sau lệnh đó như khi sửa bằng Edit / Write.
 Đổi ngưỡng đọc file lớn trong `.aiguard.yml`: `read_outline_lines: 800` (0 = tắt).
 
-**Cập nhật bản mới:** chạy lại bước 2 với `--force`, rồi `aiguard setup` (bản mới có thể thêm hook):
+**Cập nhật bản mới:** mỗi ngày một lần, lúc mở phiên, aiguard xem `version` trong `Cargo.toml` trên main. Có bản
+cao hơn thì Claude nhắc bạn ngay đầu câu trả lời. Khi đó chạy trong terminal:
 
 ```bash
-cargo install --git https://github.com/tuanvh262-zigexn/code-guard --locked --force
-aiguard setup
+aiguard update     # build lại từ main (khoảng một phút) và làm mới hook / MCP
 ```
 
-Rồi mở lại Claude Code. Lệnh `aiguard update` chỉ dùng khi cài từ bản dựng sẵn trên trang Releases.
+Rồi thoát hẳn Claude Code và mở lại. `aiguard update --check` chỉ xem có bản mới không. Bản cũ hơn 0.3.1 chưa biết
+nhắc kiểu này: cập nhật tay một lần bằng `cargo install --git https://github.com/tuanvh262-zigexn/code-guard --locked --force`
+rồi `aiguard setup`. Người phát hành: nâng `version` trong `Cargo.toml` mỗi khi muốn mọi người cập nhật (không cần tag).
 
 **Gỡ:** `aiguard setup --uninstall` (bỏ MCP và hook, giữ cấu hình khác), rồi `cargo uninstall aiguard`. Trong
 dự án: xoá `.git/hooks/pre-commit` và `.aiguard.yml` nếu không dùng nữa.
@@ -298,7 +300,7 @@ của file đoán theo tên / thư mục (`*_controller.rb`, `services/`, `compo
 | `aiguard complexity [PATH] [--top N] [--min-cc N]` | Hàm phức tạp nhất (cyclomatic, độ lồng, số dòng, số tham số), mặc định 20 hàm có cc ≥ 10 |
 | `aiguard serve` | MCP server (stdio) |
 | `aiguard setup [--no-hooks\|--no-mcp\|--uninstall]` | Cắm / gỡ MCP + hook Claude Code mức người dùng (mọi dự án) |
-| `aiguard update [--check]` | Cập nhật lên bản phát hành mới nhất |
+| `aiguard update [--check]` | Build lại từ main khi `version` trên main cao hơn bản đang dùng (`--check`: chỉ xem) |
 
 ## MCP tools
 

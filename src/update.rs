@@ -1,9 +1,9 @@
-//! Cập nhật aiguard từ GitHub Releases: `aiguard update`, và nhắc có bản mới (hook SessionStart,
-//! tối đa một lần mỗi ngày). Tải bằng `curl`, giải nén bằng `tar` (có sẵn trên macOS / Linux), kiểm
-//! SHA256 trước khi thay binary.
+//! Cập nhật aiguard từ nhánh main trên GitHub (cách cài `cargo install --git`): `aiguard update`
+//! build lại bằng cargo, và nhắc có bản mới (hook SessionStart, tối đa một lần mỗi ngày). Bản mới =
+//! `version` trong Cargo.toml trên main cao hơn bản đang chạy. Đọc Cargo.toml bằng `curl`.
 
 use anyhow::{Context, Result, bail};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
@@ -11,17 +11,14 @@ const REPO: &str = "tuanvh262-zigexn/code-guard";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// Biến môi trường tắt việc tự kiểm tra bản mới (máy không ra mạng, CI).
 pub const NO_CHECK_ENV: &str = "AIGUARD_NO_UPDATE_CHECK";
-
-/// Target của bản phát hành ứng với máy đang chạy.
-fn target() -> Result<&'static str> {
-    Ok(match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "aarch64-apple-darwin",
-        ("macos", "x86_64") => "x86_64-apple-darwin",
-        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
-        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
-        (os, arch) => bail!("chưa có bản dựng sẵn cho {os}/{arch}; cài bằng cargo install"),
-    })
-}
+/// Lệnh cài, in cho người dùng và chạy trong `aiguard update`.
+pub const INSTALL_ARGS: &[&str] = &[
+    "install",
+    "--git",
+    "https://github.com/tuanvh262-zigexn/code-guard",
+    "--locked",
+    "--force",
+];
 
 /// "0.1.10" -> (0, 1, 10); bỏ tiền tố `v`.
 fn parse(v: &str) -> Option<(u64, u64, u64)> {
@@ -31,101 +28,112 @@ fn parse(v: &str) -> Option<(u64, u64, u64)> {
     it.next().is_none().then_some(r)
 }
 
-fn curl(args: &[&str], timeout_secs: u64) -> Result<Vec<u8>> {
+fn curl(url: &str, timeout_secs: u64) -> Result<Vec<u8>> {
     let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", &timeout_secs.to_string()])
-        .args(args)
+        .args(["-fsSL", "--max-time", &timeout_secs.to_string(), url])
         .output()
         .context("không chạy được `curl`")?;
     if !out.status.success() {
         bail!(
-            "curl {} lỗi: {}",
-            args.last().unwrap_or(&""),
+            "curl {url} lỗi: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
     Ok(out.stdout)
 }
 
-/// Tag bản phát hành mới nhất (ví dụ `v0.1.2`).
-fn latest_tag(timeout_secs: u64) -> Result<String> {
-    let body = curl(
-        &[
-            "-H",
-            "Accept: application/vnd.github+json",
-            &format!("https://api.github.com/repos/{REPO}/releases/latest"),
-        ],
-        timeout_secs,
-    )?;
-    let v: serde_json::Value =
-        serde_json::from_slice(&body).context("trả lời của GitHub không phải JSON")?;
-    let tag = v
-        .get("tag_name")
-        .and_then(|t| t.as_str())
-        .context("GitHub không trả tag_name")?;
-    if parse(tag).is_none() {
-        bail!("tag `{tag}` không đúng dạng vX.Y.Z");
+/// `version` của mục `[package]` trong Cargo.toml.
+fn package_version(toml: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in toml.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_package = t == "[package]";
+            continue;
+        }
+        if in_package
+            && let Some(rest) = t.strip_prefix("version")
+            && let Some(v) = rest.trim_start().strip_prefix('=')
+        {
+            let v = v.trim().trim_matches('"');
+            return parse(v).is_some().then(|| v.to_string());
+        }
     }
-    Ok(tag.to_string())
+    None
 }
 
-fn newer(tag: &str) -> bool {
-    matches!((parse(tag), parse(CURRENT)), (Some(a), Some(b)) if a > b)
+/// Version trên nhánh main (ví dụ `0.3.1`).
+fn latest_version(timeout_secs: u64) -> Result<String> {
+    let url = format!("https://raw.githubusercontent.com/{REPO}/main/Cargo.toml");
+    let body =
+        String::from_utf8(curl(&url, timeout_secs)?).context("Cargo.toml không phải UTF-8")?;
+    package_version(&body).context("Cargo.toml trên main không có `version` dạng X.Y.Z")
 }
 
-/// `aiguard update [--check]`.
+fn newer(version: &str) -> bool {
+    matches!((parse(version), parse(CURRENT)), (Some(a), Some(b)) if a > b)
+}
+
+/// Lệnh cài cho người dùng gõ.
+fn install_command() -> String {
+    format!("cargo {}", INSTALL_ARGS.join(" "))
+}
+
+/// Thư mục cargo cài binary vào (`$CARGO_HOME/bin`, mặc định `~/.cargo/bin`).
+fn cargo_bin() -> Option<PathBuf> {
+    std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cargo"))
+        })
+        .map(|d| d.join("bin"))
+}
+
+/// `aiguard update [--check]`: có bản mới trên main thì build lại bằng cargo (khoảng một phút) rồi
+/// để chính bản mới làm mới hook / MCP.
 pub fn update(check_only: bool) -> Result<Vec<String>> {
-    let tag = latest_tag(20)?;
-    if !newer(&tag) {
+    let latest = latest_version(20)?;
+    if !newer(&latest) {
         return Ok(vec![format!("đang dùng bản mới nhất ({CURRENT})")]);
     }
     if check_only {
         return Ok(vec![format!(
-            "có bản mới {tag} (đang dùng {CURRENT}); chạy `aiguard update` để cài"
+            "có bản mới {latest} (đang dùng {CURRENT}); chạy `aiguard update` để cài"
         )]);
     }
-    let target = target()?;
-    let exe = std::env::current_exe()
-        .and_then(|p| p.canonicalize())
-        .context("không xác định được đường dẫn của aiguard")?;
-    let dir = exe.parent().context("binary không có thư mục cha")?;
-    let work = WorkDir::new()?;
-    let name = format!("aiguard-{target}.tar.gz");
-    let url = format!("https://github.com/{REPO}/releases/download/{tag}/{name}");
-    let archive = work.path().join(&name);
-    curl(&["-o", &archive.to_string_lossy(), &url], 300)?;
-    let sums = String::from_utf8(curl(&[&format!("{url}.sha256")], 60)?)
-        .context("file .sha256 không phải văn bản")?;
-    let want = sums
-        .split_whitespace()
-        .next()
-        .context("file .sha256 rỗng")?
-        .to_ascii_lowercase();
-    let got = sha256_file(&archive)?;
-    if got != want {
-        bail!("SHA256 của {name} không khớp (tải lỗi hoặc bị sửa): {got} != {want}");
-    }
-    let status = Command::new("tar")
-        .arg("xzf")
-        .arg(&archive)
-        .current_dir(work.path())
+    eprintln!("Đang build aiguard {latest} từ main (khoảng một phút)...");
+    let status = Command::new("cargo")
+        .args(INSTALL_ARGS)
         .status()
-        .context("không chạy được `tar`")?;
+        .context("không chạy được `cargo` (cài Rust: https://rustup.rs)")?;
     if !status.success() {
-        bail!("giải nén {name} lỗi");
+        bail!("`{}` lỗi (xem log phía trên)", install_command());
     }
-    let new_bin = work.path().join(format!("aiguard-{target}/aiguard"));
-    replace_exe(&new_bin, &exe, dir)?;
     // Bản cũ có thể đang chờ nhắc: xoá dấu kiểm tra để lần sau kiểm lại theo bản mới.
     if let Some(p) = check_stamp() {
         let _ = std::fs::remove_file(p);
     }
+    let installed = cargo_bin()
+        .map(|d| d.join("aiguard"))
+        .filter(|p| p.is_file())
+        .context("cargo báo cài xong nhưng không thấy aiguard trong thư mục bin của cargo")?;
     let mut log = vec![format!(
-        "đã cập nhật {CURRENT} -> {tag} ({})",
-        exe.display()
+        "đã cập nhật {CURRENT} -> {latest} ({})",
+        installed.display()
     )];
+    let running = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
+    if running.as_deref() != installed.canonicalize().ok().as_deref() {
+        log.push(format!(
+            "lưu ý: lệnh `aiguard` vừa chạy là {}, không phải bản cargo vừa cài; xoá bản đó hoặc đưa {} lên đầu PATH",
+            running.map_or("?".into(), |p| p.display().to_string()),
+            installed.parent().map_or("?".into(), |p| p.display().to_string())
+        ));
+    }
     // Bản mới có thể thêm / đổi hook: để chính bản mới làm mới phần người dùng đã cài.
-    let refreshed = Command::new(&exe)
+    let refreshed = Command::new(&installed)
         .args(["setup", "--refresh"])
         .output()
         .context("chạy `aiguard setup --refresh`")?;
@@ -137,61 +145,8 @@ pub fn update(check_only: bool) -> Result<Vec<String>> {
             String::from_utf8_lossy(&refreshed.stderr).trim()
         ));
     }
-    log.push("Mở lại Claude Code để hook và MCP dùng bản mới.".into());
+    log.push("Thoát hẳn Claude Code rồi mở lại để hook và MCP dùng bản mới.".into());
     Ok(log)
-}
-
-/// Thư mục tạm riêng cho lần cập nhật, xoá khi xong (kể cả khi lỗi).
-struct WorkDir(PathBuf);
-
-impl WorkDir {
-    fn new() -> Result<Self> {
-        let p = std::env::temp_dir().join(format!("aiguard-update-{}", std::process::id()));
-        // create_dir (không phải create_dir_all): thư mục đã có (ai đó đặt sẵn) thì báo lỗi.
-        std::fs::create_dir(&p).with_context(|| format!("tạo {}", p.display()))?;
-        Ok(Self(p))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for WorkDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn sha256_file(p: &Path) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    let bytes = std::fs::read(p).with_context(|| format!("đọc {}", p.display()))?;
-    Ok(format!("{:x}", Sha256::digest(&bytes)))
-}
-
-/// Chép binary mới vào cạnh binary cũ rồi đổi tên đè lên (một bước, không có lúc nửa vời; tiến
-/// trình đang chạy bản cũ vẫn chạy tiếp).
-fn replace_exe(new_bin: &Path, exe: &Path, dir: &Path) -> Result<()> {
-    let ok = Command::new(new_bin)
-        .arg("--version")
-        .output()
-        .with_context(|| format!("chạy thử {}", new_bin.display()))?;
-    if !ok.status.success() {
-        bail!("binary mới không chạy được trên máy này");
-    }
-    let staged = dir.join(format!(".aiguard.new{}", std::process::id()));
-    std::fs::copy(new_bin, &staged).with_context(|| {
-        format!(
-            "ghi vào {} (cần quyền ghi thư mục cài; cài bằng sudo thì chạy lại bằng sudo)",
-            dir.display()
-        )
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
-    }
-    std::fs::rename(&staged, exe).with_context(|| format!("thay {}", exe.display()))
 }
 
 /// File ghi lần kiểm tra bản mới gần nhất.
@@ -208,8 +163,8 @@ fn check_stamp() -> Option<PathBuf> {
 }
 
 /// Nhắc có bản mới, cho hook SessionStart. Kiểm tối đa một lần mỗi ngày, chờ mạng tối đa 3 giây;
-/// lỗi mạng thì im lặng (không chặn phiên làm việc vì không ra được GitHub). Tag mới nhất được nhớ
-/// lại nên những lần mở phiên khác trong ngày vẫn nhắc mà không gọi mạng.
+/// lỗi mạng thì im lặng (không chặn phiên làm việc vì không ra được GitHub). Version trên main được
+/// nhớ lại nên những lần mở phiên khác trong ngày vẫn nhắc mà không gọi mạng.
 pub fn notice() -> Option<String> {
     // Test không gọi mạng.
     if cfg!(test) || std::env::var_os(NO_CHECK_ENV).is_some_and(|v| !v.is_empty()) {
@@ -224,7 +179,7 @@ pub fn notice() -> Option<String> {
     let tag = if fresh {
         std::fs::read_to_string(&stamp).ok()?.trim().to_string()
     } else {
-        let tag = latest_tag(3).ok()?;
+        let tag = latest_version(3).ok()?;
         if let Some(dir) = stamp.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -232,7 +187,10 @@ pub fn notice() -> Option<String> {
         tag
     };
     newer(&tag).then(|| {
-        format!("Có bản aiguard mới {tag} (đang dùng {CURRENT}). Nhắc người dùng tự chạy `aiguard update` trong terminal (AI không được tự chạy).")
+        format!(
+            "Có bản aiguard mới {tag} trên main (đang dùng {CURRENT}). Báo người dùng ngay đầu câu trả lời: tự chạy `aiguard update` trong terminal (build lại khoảng một phút; hoặc `{}` rồi `aiguard setup`), sau đó thoát hẳn Claude Code rồi mở lại. AI không được tự chạy các lệnh này.",
+            install_command()
+        )
     })
 }
 
@@ -250,5 +208,20 @@ mod tests {
         assert!(!newer(&format!("v{CURRENT}")));
         assert!(!newer("v0.0.1"));
         assert!(!newer("latest"));
+    }
+
+    #[test]
+    fn doc_version_cua_package() {
+        let toml = "[workspace]\nversion = \"9.9.9\"\n\n[package]\nname = \"aiguard\"\nversion = \"0.3.1\"\n\n[dependencies]\nx = { version = \"1.0.0\" }\n";
+        assert_eq!(package_version(toml).as_deref(), Some("0.3.1"));
+        assert_eq!(package_version("[package]\nversion = \"abc\"\n"), None);
+        assert_eq!(
+            package_version("[dependencies]\nversion = \"1.0.0\"\n"),
+            None
+        );
+        assert_eq!(
+            package_version(include_str!("../Cargo.toml")).as_deref(),
+            Some(CURRENT)
+        );
     }
 }
