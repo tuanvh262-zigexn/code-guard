@@ -284,18 +284,28 @@ Luật cho version mà binary chưa có: thêm vào `.aiguard/rules/` của dự
 | 6 | Phạm vi quá rộng | Chỉ Claude Code + git (không 5 IDE). Không đọc config của 10 linter. Code chết / trùng lặp chỉ xét phần thay đổi đưa vào, không quét cả repo. Ngôn ngữ là module độc lập, chỉ thêm khi có dự án cần | Xong |
 | 7 | Rủi ro bảo mật | Không có `--deep`. Lệnh duy nhất lấy từ config là `linters` (mảng argv, không qua shell, tên file bắt đầu bằng `-` được thêm `./`); linter chạy với cấu hình của chính dự án (`.rubocop.yml`, `.eslintrc.js` có thể chứa code), như CI vẫn chạy. `.aiguard.yml` và file trạng thái `.git/aiguard-*` (ghi bằng file tạm + rename, từ chối symlink) được bảo vệ khỏi AI. `rules_dir` / `baseline` phải nằm trong repo. File cấu hình guard / hook / `.git/config` được bảo vệ khỏi AI qua Write/Edit và các lệnh ghi phổ biến qua Bash (đường dẫn chuẩn hoá `..`, symlink, không phân biệt hoa thường). AI không được tự chạy `aiguard init` / `promote` / `baseline --allow-grow`, không thêm `aiguard-allow` qua shell; MCP promote chỉ thêm luật mới và Claude Code luôn hỏi trước | Phần lớn; còn lỗ ở Giới hạn |
 
-## Kiểm tra sau lệnh Bash
+## Trạng thái theo phiên: kiểm sau lệnh Bash, Stop chỉ xét file phiên đã ghi
 
-AI sửa code bằng shell (`sed -i`, `perl -pi`, script, công cụ sinh code) thì PreToolUse không thấy nội dung mới.
-PreToolUse Bash (sau khi bash guard cho chạy) ghi giờ bắt đầu vào `.git/aiguard-bash-<tool_use_id>` của mỗi repo
-trong phiên (`write_state`, được bảo vệ như file trạng thái khác). PostToolUse Bash lấy các file đã đổi so với HEAD
-có mtime từ đầu giây đó trở đi, kiểm như PostToolUse của Edit (lỗi -> `decision: block`, cảnh báo -> context; cảnh
-báo chất lượng để Stop hỏi), rồi xoá mốc. Mốc quá 24 giờ (lệnh bị huỷ) được dọn ở lần PreToolUse sau.
+Trạng thái nằm ở `~/.cache/aiguard/sessions/<session_id>/` (hoặc `$XDG_CACHE_HOME`), ngoài repo vì một phiên chạm
+nhiều repo và `cd` qua lại; được bảo vệ khỏi AI như file trạng thái khác (`src/session.rs`). Agent con dùng chung
+`session_id` của phiên chính (đã thử với Claude Code 2.1.352). Phiên không dùng 7 ngày thì bị dọn.
+
+**Sau lệnh Bash.** AI sửa code bằng shell (`sed -i`, `perl -pi`, script, công cụ sinh code) thì PreToolUse không thấy
+nội dung mới. PreToolUse Bash (sau khi bash guard cho chạy) ghi giờ bắt đầu và các repo lúc đó vào
+`bash-<tool_use_id>`. PostToolUse Bash xét hợp các repo lúc bắt đầu và lúc xong (lệnh có `cd` làm `cwd` của hai hook
+khác nhau), lấy file đã đổi so với HEAD có mtime từ đầu giây bắt đầu, kiểm như PostToolUse của Edit (lỗi ->
+`decision: block`, cảnh báo -> context; cảnh báo chất lượng để Stop hỏi), rồi xoá mốc.
 
 Khác codeguard gốc (v0.14): không có danh sách "lệnh chỉ đọc" để bỏ qua (bản gốc coi `git add`, `cargo build` là
 chỉ đọc, trong khi build script sinh được code) và không dùng cửa sổ 15 giây (lệnh chạy lâu hơn thì sót). Lệnh chỉ
-đọc không ghi file nào nên chỉ tốn một `git status`. Thiếu mốc (hook cũ chưa có PreToolUse, thiếu `tool_use_id`)
-thì báo cho AI là chưa kiểm, không im lặng; Stop vẫn kiểm mọi file đã đổi.
+đọc không ghi file nào nên chỉ tốn một `git status`. Thiếu mốc (PreToolUse không chạy, thiếu `tool_use_id`) thì báo
+cho AI là chưa kiểm, không im lặng; Stop vẫn kiểm.
+
+**Stop chỉ xét file phiên đã ghi** (`written`: file từ PostToolUse Edit / Write và file lệnh Bash vừa ghi). Việc dở
+của người dùng (file sửa trước phiên, file untracked của công cụ khác như `.claude/skills/**`) không làm phiên bị
+chặn; trước đây một phiên chỉ cài đặt bị chặn vì 39 vi phạm trong file nó không chạm. File bị xoá không biết ai xoá
+nên luôn xét. Input không có `session_id` (gọi tay, client khác) thì xét mọi file đã đổi như cũ. Pre-commit,
+`aiguard check` và CI không dùng trạng thái phiên: vẫn kiểm mọi file.
 
 ## Kiểm tra chất lượng (`src/quality/`)
 

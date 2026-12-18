@@ -17,6 +17,7 @@ mod report;
 mod reuse;
 mod review;
 mod rule;
+mod session;
 mod setup;
 mod update;
 mod version;

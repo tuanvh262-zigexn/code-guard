@@ -419,6 +419,8 @@ const PROTECTED_PATHS: &[&str] = &[
     "**/.git/aiguard-*",
     // Worktree: file trạng thái nằm trong `.git/worktrees/<tên>/` của repo chính.
     "**/.git/worktrees/*/aiguard-*",
+    // Trạng thái theo phiên (file phiên đã ghi, mốc lệnh Bash): `~/.cache/aiguard/sessions/`.
+    "**/.cache/aiguard/**",
     "**/.githooks/**",
     "**/.husky/**",
     "**/.claude/hooks/**",

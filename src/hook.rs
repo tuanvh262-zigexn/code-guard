@@ -95,7 +95,13 @@ pub fn run(event: Event, input: &Value) -> Result<String> {
             let engine = Engine::load(&root).context("nạp cấu hình aiguard")?;
             match event {
                 Event::PreToolUse => pre_file(&engine, input, tool, &abs)?,
-                _ => post_file(&engine, &abs)?,
+                _ => {
+                    // Nhớ file phiên đã ghi để hook Stop chỉ kiểm phần của phiên này.
+                    if !str_field(input, "session_id").is_empty() {
+                        session_of(input)?.record_written(std::slice::from_ref(&abs))?;
+                    }
+                    post_file(&engine, &abs)?
+                }
             }
         }
         (Event::PreToolUse, None) if tool == "Bash" => {
@@ -207,41 +213,37 @@ fn pre_bash(engine: &Engine, input: &Value, cwd: &Path) -> Option<Value> {
         .and_then(|v| deny(format!("[aiguard {}] {}", v.id, v.reason)))
 }
 
-/// Tiền tố file mốc giờ bắt đầu của một lệnh Bash, trong thư mục git (`.git/aiguard-bash-<id>`):
-/// nằm trong vùng được bảo vệ nên AI không sửa được để né kiểm tra.
-const BASH_MARK: &str = "aiguard-bash-";
-/// Mốc cũ hơn chừng này (lệnh bị huỷ, PostToolUse không chạy) thì dọn.
-const BASH_MARK_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 /// Số vi phạm in ra tối đa sau một lệnh Bash.
 const BASH_MAX_FINDINGS: usize = 30;
 
-/// `tool_use_id` dùng được làm tên file (chỉ chữ, số, `_`, `-`).
 fn tool_use_id(input: &Value) -> Option<&str> {
-    let id = str_field(input, "tool_use_id");
-    (!id.is_empty()
-        && id.len() <= 128
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
-    .then_some(id)
+    crate::session::safe_id(str_field(input, "tool_use_id"))
 }
 
-/// Ghi giờ bắt đầu lệnh Bash cho mọi repo của phiên, để PostToolUse biết file nào do lệnh này sửa
-/// (kể cả lệnh chạy lâu). Không ghi được thì báo cho AI: PostToolUse sẽ không kiểm được lệnh này.
+/// Trạng thái của phiên (file đã ghi, mốc lệnh Bash); input thiếu / sai `session_id` thì lỗi.
+fn session_of(input: &Value) -> Result<crate::session::Session> {
+    let id = str_field(input, "session_id");
+    if id.is_empty() {
+        anyhow::bail!("input của hook thiếu `session_id`");
+    }
+    crate::session::Session::open(id)
+}
+
+/// Repo của phiên ở `cwd`: chính repo chứa `cwd`, hoặc các repo con có `.aiguard.yml` khi `cwd`
+/// là thư mục cha.
+fn roots_at(cwd: &Path) -> Result<Vec<PathBuf>> {
+    stop_roots(cwd)
+}
+
+/// Ghi giờ bắt đầu lệnh Bash và các repo lúc đó, để PostToolUse biết file nào do lệnh này sửa
+/// (kể cả lệnh chạy lâu, và lệnh có `cd` sang repo khác). Không ghi được thì báo cho AI.
 fn mark_bash_start(input: &Value, cwd: &Path) -> Option<Value> {
     let result = (|| -> Result<()> {
         let id = tool_use_id(input).context("input của hook thiếu `tool_use_id`")?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
-        for root in stop_roots(cwd)? {
-            let mark = git::git_path(&root, &format!("{BASH_MARK}{id}"))?;
-            if let Some(dir) = mark.parent() {
-                prune_bash_marks(dir);
-            }
-            git::write_state(&mark, &now.to_string())?;
-        }
-        Ok(())
+        session_of(input)?.mark_bash(id, now, &roots_at(cwd)?)
     })();
     result.err().map(|e| {
         json!({
@@ -253,67 +255,52 @@ fn mark_bash_start(input: &Value, cwd: &Path) -> Option<Value> {
     })
 }
 
-/// Xoá mốc của lệnh đã lâu (PostToolUse không chạy vì lệnh bị huỷ). Lỗi thì bỏ qua: chỉ là dọn rác.
-fn prune_bash_marks(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
-        if !e.file_name().to_string_lossy().starts_with(BASH_MARK) {
-            continue;
-        }
-        let old = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > BASH_MARK_TTL);
-        if old {
-            let _ = std::fs::remove_file(e.path());
-        }
-    }
+/// Đường dẫn tương đối `root` -> tiền tố hiển thị từ `cwd` (repo con khi `cwd` là thư mục cha).
+fn prefix_of(root: &Path, cwd: &Path) -> String {
+    root.strip_prefix(cwd)
+        .ok()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| format!("{}/", p.display()))
+        .unwrap_or_default()
 }
 
 /// Sau lệnh Bash: kiểm các file đã đổi so với HEAD mà lệnh vừa ghi (mtime từ lúc lệnh bắt đầu),
-/// như sau Edit / Write. Lệnh chỉ đọc không ghi file nào nên gần như không tốn gì; không cần danh
-/// sách "lệnh chỉ đọc" (dễ sót lệnh sinh code như build script).
+/// như sau Edit / Write, trong các repo lúc lệnh bắt đầu và lúc lệnh xong (lệnh có `cd`). Lệnh chỉ
+/// đọc không ghi file nào nên gần như không tốn gì; không cần danh sách "lệnh chỉ đọc".
 fn post_bash(input: &Value, cwd: &Path) -> Result<Option<Value>> {
     let Some(id) = tool_use_id(input) else {
         return Ok(Some(post_context(
             "aiguard: input của hook thiếu `tool_use_id` nên chưa kiểm file do lệnh này sửa; hook Stop sẽ kiểm.".into(),
         )));
     };
+    let session = session_of(input)?;
+    let Some((start, mut roots)) = session.take_bash(id)? else {
+        return Ok(Some(post_context(
+            "aiguard: không có mốc giờ của lệnh này (PreToolUse không chạy) nên chưa kiểm file lệnh sửa; hook Stop sẽ kiểm.".into(),
+        )));
+    };
+    for r in roots_at(cwd)? {
+        if !roots.contains(&r) {
+            roots.push(r);
+        }
+    }
+    // mtime ở một số hệ file chỉ tính theo giây: so từ đầu giây lệnh bắt đầu.
+    let start_secs = (start / 1_000_000_000) as u64;
     let mut findings = Vec::new();
     let mut checked = 0usize;
     let mut too_large = Vec::new();
-    let mut missing = Vec::new();
-    for root in stop_roots(cwd)? {
-        let prefix = root
-            .strip_prefix(cwd)
-            .ok()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| format!("{}/", p.display()))
-            .unwrap_or_default();
-        let mark = git::git_path(&root, &format!("{BASH_MARK}{id}"))?;
-        let Some(text) = git::read_state(&mark)? else {
-            missing.push(root.display().to_string());
-            continue;
-        };
-        let start: u128 = text
-            .trim()
-            .parse()
-            .with_context(|| format!("mốc giờ hỏng ở {}", mark.display()))?;
-        let _ = std::fs::remove_file(&mark);
-        // mtime ở một số hệ file chỉ tính theo giây: so từ đầu giây lệnh bắt đầu.
-        let start_secs = (start / 1_000_000_000) as u64;
-        let engine = Engine::load(&root)
+    let mut touched = Vec::new();
+    for root in roots.iter().filter(|r| r.is_dir()) {
+        let prefix = prefix_of(root, cwd);
+        let engine = Engine::load(root)
             .with_context(|| format!("nạp cấu hình aiguard ở {}", root.display()))?;
         let mut written_files = Vec::new();
-        for c in git::changed_files(&root)? {
+        for c in git::changed_files(root)? {
             if c.deleted {
                 continue;
             }
-            let written = std::fs::metadata(root.join(&c.path))
+            let abs = root.join(&c.path);
+            let written = std::fs::metadata(&abs)
                 .and_then(|m| m.modified())
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -321,6 +308,7 @@ fn post_bash(input: &Value, cwd: &Path) -> Result<Option<Value>> {
             if !written {
                 continue;
             }
+            touched.push(resolve(&abs));
             let text = match engine.read_source(&c.path)? {
                 Source::Text(t) => t,
                 Source::TooLarge => {
@@ -346,13 +334,8 @@ fn post_bash(input: &Value, cwd: &Path) -> Result<Option<Value>> {
             }
         }
     }
+    session.record_written(&touched)?;
     let mut notes = Vec::new();
-    if !missing.is_empty() {
-        notes.push(format!(
-            "aiguard: không có mốc giờ của lệnh này ở {} nên chưa kiểm file lệnh sửa ở đó; hook Stop sẽ kiểm.",
-            missing.join(", ")
-        ));
-    }
     if !too_large.is_empty() {
         notes.push(format!(
             "aiguard: lệnh vừa sửa file lớn hơn max_file_bytes, không được kiểm: {}",
@@ -603,11 +586,23 @@ struct StopFindings {
 }
 
 /// Kiểm một repo khi dừng; `prefix` = đường dẫn repo con tính từ `cwd`.
-fn stop_root(root: &Path, prefix: &str, active: bool, acc: &mut StopFindings) -> Result<()> {
+fn stop_root(
+    root: &Path,
+    prefix: &str,
+    active: bool,
+    scope: Option<&BTreeSet<PathBuf>>,
+    acc: &mut StopFindings,
+) -> Result<()> {
     let engine =
         Engine::load(root).with_context(|| format!("nạp cấu hình aiguard ở {}", root.display()))?;
-    // Lấy danh sách thay đổi một lần, dùng cho cả kiểm tra lẫn câu hỏi review.
-    let changes = git::changed_files(root)?;
+    // Lấy danh sách thay đổi một lần, dùng cho cả kiểm tra lẫn câu hỏi review. Có trạng thái phiên
+    // thì chỉ xét file phiên đã ghi: việc dở của người dùng (file sửa từ trước, file untracked của
+    // công cụ khác) không phải của phiên này; pre-commit / `aiguard check` vẫn kiểm mọi file. File
+    // bị xoá không biết ai xoá nên luôn xét.
+    let mut changes = git::changed_files(root)?;
+    if let Some(written) = scope {
+        changes.retain(|c| c.deleted || written.contains(&resolve(&root.join(&c.path))));
+    }
     let mut warnings = Vec::new();
     for mut f in engine.check_changes(Stage::Session, "HEAD", &changes)? {
         if f.severity == Severity::Error {
@@ -639,14 +634,15 @@ fn stop_root(root: &Path, prefix: &str, active: bool, acc: &mut StopFindings) ->
 fn stop(cwd: &Path, input: &Value) -> Result<Option<Value>> {
     let active = input.get("stop_hook_active").and_then(Value::as_bool) == Some(true);
     let mut acc = StopFindings::default();
+    // Không có `session_id` (hook gọi tay, client khác): kiểm mọi file đã đổi như trước.
+    let scope = if str_field(input, "session_id").is_empty() {
+        None
+    } else {
+        Some(session_of(input)?.written()?)
+    };
     for root in stop_roots(cwd)? {
-        let prefix = root
-            .strip_prefix(cwd)
-            .ok()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| format!("{}/", p.display()))
-            .unwrap_or_default();
-        stop_root(&root, &prefix, active, &mut acc)?;
+        let prefix = prefix_of(&root, cwd);
+        stop_root(&root, &prefix, active, scope.as_ref(), &mut acc)?;
     }
     let StopFindings {
         errors,
@@ -922,7 +918,7 @@ mod tests {
         }
         let out = edit(
             d.path(),
-            json!({"tool_name": "Bash", "tool_use_id": "toolu_a", "tool_input": {"command": "cargo test"}}),
+            json!({"tool_name": "Bash", "session_id": "s", "tool_use_id": "toolu_a", "tool_input": {"command": "cargo test"}}),
         );
         assert_eq!(out, "");
     }
@@ -938,7 +934,7 @@ mod tests {
         let bash = |cmd: &str| {
             edit(
                 d.path(),
-                json!({"tool_name": "Bash", "tool_use_id": "toolu_b", "tool_input": {"command": cmd}}),
+                json!({"tool_name": "Bash", "session_id": "s", "tool_use_id": "toolu_b", "tool_input": {"command": cmd}}),
             )
         };
         for cmd in [
@@ -1040,30 +1036,31 @@ mod tests {
         assert_eq!(run_at(d.path(), Event::Stop, json!({})), "");
     }
 
-    fn bash(d: &Path, event: Event, id: &str, cmd: &str) -> String {
+    fn bash_in(d: &Path, session: &str, event: Event, id: &str, cmd: &str) -> String {
         run_at(
             d,
             event,
-            json!({"tool_name": "Bash", "tool_use_id": id, "tool_input": {"command": cmd}}),
+            json!({"tool_name": "Bash", "session_id": session, "tool_use_id": id, "tool_input": {"command": cmd}}),
         )
+    }
+
+    fn bash(d: &Path, event: Event, id: &str, cmd: &str) -> String {
+        bash_in(d, "sess-bash", event, id, cmd)
     }
 
     #[test]
     #[cfg(feature = "ruby")]
     fn sau_lenh_bash_kiem_file_lenh_vua_sua() {
         let d = repo();
-        // Lệnh chỉ đọc: không file nào ghi sau mốc, không ý kiến; mốc được dọn.
+        // Lệnh chỉ đọc: không file nào ghi sau mốc, không ý kiến.
         assert_eq!(
             bash(d.path(), Event::PreToolUse, "toolu_1", "git status"),
             ""
         );
-        let mark = git::git_path(d.path(), "aiguard-bash-toolu_1").unwrap();
-        assert!(mark.is_file());
         assert_eq!(
             bash(d.path(), Event::PostToolUse, "toolu_1", "git status"),
             ""
         );
-        assert!(!mark.exists());
 
         // Lệnh sửa file bằng shell đưa vào lỗi: chặn ngay, không đợi Stop.
         bash(d.path(), Event::PreToolUse, "toolu_2", "sed -i ...");
@@ -1076,18 +1073,66 @@ mod tests {
         assert!(out.contains("app/b.rb"), "{out}");
 
         // File sửa TRƯỚC khi lệnh bắt đầu (mốc ở tương lai) không bị nhắc lại sau mỗi lệnh.
-        bash(d.path(), Event::PreToolUse, "toolu_3", "ls");
         let future = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
             + 10_000_000_000;
-        std::fs::write(
-            git::git_path(d.path(), "aiguard-bash-toolu_3").unwrap(),
-            future.to_string(),
-        )
-        .unwrap();
+        crate::session::Session::open("sess-bash")
+            .unwrap()
+            .mark_bash("toolu_3", future, &[d.path().to_path_buf()])
+            .unwrap();
         assert_eq!(bash(d.path(), Event::PostToolUse, "toolu_3", "ls"), "");
+    }
+
+    #[test]
+    #[cfg(feature = "ruby")]
+    fn lenh_bash_co_cd_giua_thu_muc_cha_va_repo_con() {
+        let parent = tempfile::tempdir().unwrap();
+        let api = parent.path().join("api");
+        std::fs::create_dir_all(&api).unwrap();
+        git(&api, &["init", "-q"]);
+        git(&api, &["config", "user.email", "t@t"]);
+        git(&api, &["config", "user.name", "t"]);
+        std::fs::write(api.join(CONFIG_FILE), "version: 1\n").unwrap();
+        git(&api, &["add", "."]);
+        git(&api, &["commit", "-qm", "i"]);
+        let parent = resolve(parent.path());
+        let api = parent.join("api");
+        // Pre ở thư mục cha, Post ở repo con (lệnh `cd api && ...`): vẫn kiểm, không báo thiếu mốc.
+        bash_in(
+            &parent,
+            "sess-cd",
+            Event::PreToolUse,
+            "toolu_c1",
+            "cd api && sed -i '' x a.rb",
+        );
+        std::fs::write(api.join("a.rb"), "binding.pry\n").unwrap();
+        let out = bash_in(
+            &api,
+            "sess-cd",
+            Event::PostToolUse,
+            "toolu_c1",
+            "cd api && sed",
+        );
+        assert!(
+            out.contains("ruby.debugger") && !out.contains("mốc giờ"),
+            "{out}"
+        );
+        // Ngược lại: Pre ở repo con, Post ở thư mục cha.
+        bash_in(
+            &api,
+            "sess-cd",
+            Event::PreToolUse,
+            "toolu_c2",
+            "echo > b.rb && cd ..",
+        );
+        std::fs::write(api.join("b.rb"), "binding.pry\n").unwrap();
+        let out = bash_in(&parent, "sess-cd", Event::PostToolUse, "toolu_c2", "x");
+        assert!(
+            out.contains("api/b.rb") && !out.contains("mốc giờ"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -1099,12 +1144,43 @@ mod tests {
         let out = run_at(
             d.path(),
             Event::PostToolUse,
-            json!({"tool_name": "Bash", "tool_input": {"command": "make"}}),
+            json!({"tool_name": "Bash", "session_id": "s", "tool_input": {"command": "make"}}),
         );
         assert!(out.contains("tool_use_id"), "{out}");
         // tool_use_id lạ (có `/`) không được dùng làm tên file.
         let out = bash(d.path(), Event::PreToolUse, "../../x", "ls");
         assert!(out.contains("tool_use_id"), "{out}");
+    }
+
+    #[test]
+    #[cfg(feature = "ruby")]
+    fn stop_chi_kiem_file_phien_da_ghi() {
+        let d = repo();
+        // Việc dở của người dùng từ trước phiên: có vi phạm nhưng không phải của phiên này.
+        std::fs::write(d.path().join("app/old.rb"), "binding.pry\n").unwrap();
+        let stop = |active: bool| {
+            run_at(
+                d.path(),
+                Event::Stop,
+                json!({"session_id": "sess-stop", "stop_hook_active": active}),
+            )
+        };
+        assert_eq!(stop(false), "");
+        // Phiên ghi một file có vi phạm: Stop chặn, chỉ nêu file đó.
+        std::fs::write(d.path().join("app/new.rb"), "binding.pry\n").unwrap();
+        run_at(
+            d.path(),
+            Event::PostToolUse,
+            json!({"tool_name": "Write", "session_id": "sess-stop", "tool_input": {"file_path": d.path().join("app/new.rb")}}),
+        );
+        let out = stop(false);
+        assert!(
+            out.contains("app/new.rb") && !out.contains("app/old.rb"),
+            "{out}"
+        );
+        // Không có session_id: kiểm mọi file đã đổi như trước.
+        let out = run_at(d.path(), Event::Stop, json!({}));
+        assert!(out.contains("app/old.rb"), "{out}");
     }
 
     #[test]

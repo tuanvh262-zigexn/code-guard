@@ -181,6 +181,9 @@ sửa được.
 mở lại Claude Code. Đầu mỗi phiên hook nạp hướng dẫn bắt buộc; MCP server cũng gửi kèm hướng dẫn đó. Các phần chặn (ghi file,
 lệnh shell, đọc cả file lớn, kiểm tra trước khi báo xong) chạy bằng hook nên không phụ thuộc Claude có nhớ hay không.
 File do lệnh shell sửa (`sed -i`, script, sinh code) cũng bị kiểm ngay sau lệnh đó như khi sửa bằng Edit / Write.
+Khi Claude báo xong, hook Stop chỉ xét file mà chính phiên đó đã ghi: code đang sửa dở của bạn không làm phiên bị chặn
+(pre-commit vẫn kiểm mọi file). `aiguard init` chạy thử từng linter (ví dụ `bundle exec rubocop --version`); máy
+không chạy được thì linter được ghi dạng comment kèm lý do, không bật.
 Đổi ngưỡng đọc file lớn trong `.aiguard.yml`: `read_outline_lines: 800` (0 = tắt).
 
 **Cập nhật bản mới:** mỗi ngày một lần, lúc mở phiên, aiguard xem `version` trong `Cargo.toml` trên main. Có bản

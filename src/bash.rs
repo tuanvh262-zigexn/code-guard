@@ -3008,8 +3008,22 @@ fn in_place(cmd: &str, args: &[String]) -> bool {
 fn in_place_files(cmd: &str, args: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut script_given = false;
-    let mut it = args.iter();
+    let mut it = args.iter().peekable();
     while let Some(a) = it.next() {
+        // BSD / macOS sed: `-i ''` / `-i .bak` (đuôi backup là đối số riêng, rỗng = không backup).
+        // GNU sed không nhận đuôi tách rời, nhưng script không bao giờ là chuỗi rỗng hay bắt đầu
+        // bằng `.`, nên hiểu như BSD không làm sai GNU.
+        if cmd == "sed"
+            && a.starts_with('-')
+            && !a.starts_with("--")
+            && a.ends_with('i')
+            && it
+                .peek()
+                .is_some_and(|n| n.is_empty() || n.starts_with('.'))
+        {
+            it.next();
+            continue;
+        }
         let script_flag = matches!(a.as_str(), "-e" | "-f" | "--expression" | "--file")
             || (cmd != "sed" && a == "-E")
             // perl / ruby `-pe 'code'`: cờ gộp kết thúc bằng e nhận code ở đối số sau.
@@ -3659,6 +3673,11 @@ mod tests {
                 "sed -i '' 's/a/b/' .aiguard/rules/p.yml",
                 "guard.protected-path",
             ),
+            ("sed -i '' 's/$/x/' .aiguard.yml", "guard.protected-path"),
+            (
+                "sed -i .bak 's/a.*/b/' .aiguard.yml",
+                "guard.protected-path",
+            ),
             (
                 "cp /tmp/s.json .claude/settings.json",
                 "guard.protected-path",
@@ -4044,6 +4063,10 @@ mod tests {
             "OUT=$(mktemp) && echo hi > $OUT",
             "sed -i 's/foo$/bar/' src/a.rb",
             "sed -i '' 's/a/b/' src/a.rb",
+            "sed -i '' 's/$/x/' src/a.rb",
+            "sed -i '' \"s/^gem 'x', '1.2'$/y/\" Gemfile",
+            "sed -i .bak 's|^- \\[a\\](b.md) — .*|c|' docs/a.md",
+            "sed -Ei '' 's/a.*b/c/' src/a.rb",
             "perl -Mstrict -ne 'print $_' src/a.rb",
             "perl -pi -e 's/a/b/' src/a.rb",
             "git checkout -b feat origin/feat",

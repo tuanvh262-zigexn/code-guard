@@ -461,6 +461,9 @@ struct SuggestedLinter {
     run: &'static [&'static str],
     files: &'static [&'static str],
     append_files: bool,
+    /// Lệnh chạy thử lúc init (`--version`): lỗi thì không bật. Có lệnh trên PATH chưa đủ:
+    /// `bundle` có mà Ruby / gem của dự án không khớp thì `bundle exec rubocop` vẫn lỗi.
+    probe: &'static [&'static str],
     /// Lý do chưa bật được ngay (ghi dạng comment để người dùng sửa rồi bật).
     needs: Option<&'static str>,
 }
@@ -479,11 +482,12 @@ fn suggest_linters(versions: &BTreeMap<String, String>) -> Vec<SuggestedLinter> 
             .and_then(|v| v.split('.').next())
             .and_then(|m| m.parse::<u32>().ok())
     };
-    let s = |name, run, files, append_files| SuggestedLinter {
+    let s = |name, run, files, append_files, probe| SuggestedLinter {
         name,
         run,
         files,
         append_files,
+        probe,
         needs: None,
     };
     let mut out = Vec::new();
@@ -495,6 +499,8 @@ fn suggest_linters(versions: &BTreeMap<String, String>) -> Vec<SuggestedLinter> 
             &["bundle", "exec", "ccru"],
             &["**/*.rb", "**/*.rake", "**/*.js", "**/*.erb"],
             true,
+            // ccru chạy RuboCop của bundle dự án: bundle chạy được là ccru chạy được.
+            &["bundle", "exec", "rubocop", "--version"],
         ));
     } else if has("rubocop") {
         out.push(s(
@@ -509,6 +515,7 @@ fn suggest_linters(versions: &BTreeMap<String, String>) -> Vec<SuggestedLinter> 
             ],
             RUBY_FILES,
             true,
+            &["bundle", "exec", "rubocop", "--version"],
         ));
     }
     if let Some(m) = major("eslint") {
@@ -517,6 +524,7 @@ fn suggest_linters(versions: &BTreeMap<String, String>) -> Vec<SuggestedLinter> 
             &["npx", "--no-install", "eslint", "--format", "unix"],
             JS_FILES,
             true,
+            &["npx", "--no-install", "eslint", "--version"],
         );
         // ESLint 9 bỏ formatter `unix` khỏi lõi; `--format unix` tìm gói eslint-formatter-unix.
         if m >= 9 {
@@ -532,6 +540,7 @@ fn suggest_linters(versions: &BTreeMap<String, String>) -> Vec<SuggestedLinter> 
             &["ruff", "check", "--output-format", "concise"],
             &["**/*.py"],
             true,
+            &["ruff", "--version"],
         ));
     }
     if has("golangci-lint") {
@@ -540,6 +549,7 @@ fn suggest_linters(versions: &BTreeMap<String, String>) -> Vec<SuggestedLinter> 
             &["golangci-lint", "run", "./..."],
             &["**/*.go"],
             false,
+            &["golangci-lint", "--version"],
         ));
     }
     if has("dotnet") || has("netstandard") || has("csharp") || has("dotnet-framework") {
@@ -557,6 +567,7 @@ fn suggest_linters(versions: &BTreeMap<String, String>) -> Vec<SuggestedLinter> 
                 "**/*.props",
             ],
             false,
+            &["dotnet", "--version"],
         );
         if !has("dotnet") && !has("netstandard") && has("dotnet-framework") {
             l.needs = Some(
@@ -579,6 +590,7 @@ fn suggest_linters(versions: &BTreeMap<String, String>) -> Vec<SuggestedLinter> 
             ],
             &["**/*.rs", "**/Cargo.toml"],
             false,
+            &["cargo", "clippy", "--version"],
         ));
     }
     if has("phpcs") {
@@ -587,6 +599,7 @@ fn suggest_linters(versions: &BTreeMap<String, String>) -> Vec<SuggestedLinter> 
             &["vendor/bin/phpcs", "--report=emacs"],
             &["**/*.php"],
             true,
+            &["vendor/bin/phpcs", "--version"],
         ));
     }
     if has("phpstan") {
@@ -600,6 +613,7 @@ fn suggest_linters(versions: &BTreeMap<String, String>) -> Vec<SuggestedLinter> 
             ],
             &["**/*.php"],
             true,
+            &["vendor/bin/phpstan", "--version"],
         ));
     }
     out
@@ -614,13 +628,48 @@ fn runnable(dir: &Path, program: &str) -> bool {
         .is_some_and(|paths| std::env::split_paths(&paths).any(|p| p.join(program).is_file()))
 }
 
+/// Linter có chạy được trong `dir` không: `None` = được, `Some(lý do)` = không (ghi dạng comment).
+fn probe_linter(dir: &Path, run0: &str, probe: &[&str]) -> Option<String> {
+    let docker = |head: &str| {
+        format!(
+            "{head}. Dự án chạy trong Docker thì đổi run thành [docker, compose, exec, -T, <service>, ...] và đặt path_prefix là thư mục dự án trong container, rồi bật"
+        )
+    };
+    if !runnable(dir, run0) {
+        return Some(docker(&format!("chưa thấy `{run0}` trên máy")));
+    }
+    let argv: Vec<String> = probe.iter().map(|a| a.to_string()).collect();
+    let result = crate::linter::run_with_timeout(
+        &argv,
+        dir,
+        std::time::Duration::from_secs(60),
+        probe.first().copied().unwrap_or(""),
+    );
+    let why = match result {
+        Ok((true, _)) => return None,
+        Ok((false, out)) => out
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("không có thông báo")
+            .chars()
+            .take(200)
+            .collect::<String>(),
+        Err(e) => format!("{e:#}"),
+    };
+    Some(docker(&format!(
+        "chạy thử `{}` lỗi ({why})",
+        probe.join(" ")
+    )))
+}
+
 /// Khối YAML `linters` cho một workspace và các dòng log. Linter chưa chạy được trên máy (dự án
 /// chạy trong Docker, thiếu gói) được ghi dạng comment kèm cách bật: bật luôn sẽ chặn mọi lần
 /// kiểm tra bằng lỗi "linter không chạy được".
 fn yaml_linters(
     cwd: &str,
     versions: &BTreeMap<String, String>,
-    runnable: &dyn Fn(&str) -> bool,
+    probe: &dyn Fn(&str, &[&str]) -> Option<String>,
 ) -> Result<(String, Vec<String>)> {
     let mut yaml = String::new();
     let mut notes = Vec::new();
@@ -639,12 +688,7 @@ fn yaml_linters(
         }
         let needs = match l.needs {
             Some(n) => Some(n.to_string()),
-            None if !runnable(l.run[0]) => Some(format!(
-                "chưa thấy `{}` trên máy. Dự án chạy trong Docker thì đổi run thành [docker, compose, exec, -T, <service>, {}] và đặt path_prefix là thư mục dự án trong container, rồi bật",
-                l.run[0],
-                l.run.join(", ")
-            )),
-            None => None,
+            None => probe(l.run[0], l.probe),
         };
         match needs {
             None => {
@@ -735,7 +779,9 @@ pub fn init(
             ));
             let ws_dir = root.join(&ws.path);
             let (found, notes) =
-                yaml_linters(&ws.path, &versions, &|p: &str| runnable(&ws_dir, p))?;
+                yaml_linters(&ws.path, &versions, &|run0: &str, probe: &[&str]| {
+                    probe_linter(&ws_dir, run0, probe)
+                })?;
             log.extend(notes.into_iter().map(|n| format!("{label}: {n}")));
             linters += &found;
             for k in missing {
@@ -867,7 +913,10 @@ mod tests {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
         // Có `bundle` trên máy, chưa có `golangci-lint`.
-        let (y, notes) = yaml_linters("web app", &v, &|p: &str| p == "bundle").unwrap();
+        let (y, notes) = yaml_linters("web app", &v, &|p: &str, _: &[&str]| {
+            (p != "bundle").then(|| "chưa thấy".to_string())
+        })
+        .unwrap();
         let cfg: Config = serde_yaml::from_str(&format!("linters:\n{y}")).unwrap();
         let names: Vec<&str> = cfg.linters.iter().map(|l| l.name.as_str()).collect();
         // ccru đã gồm rubocop. ESLint 9 cần gói formatter, golangci-lint không có trên máy: ghi
@@ -879,7 +928,7 @@ mod tests {
             "{y}"
         );
         assert!(
-            y.contains("# - name: golangci-lint") && y.contains("path_prefix"),
+            y.contains("# - name: golangci-lint") && y.contains("chưa thấy"),
             "{y}"
         );
         assert!(y.contains("#   append_files: false"), "{y}");
@@ -894,19 +943,59 @@ mod tests {
         let cfg: Config = serde_yaml::from_str(&format!("linters:\n{on}")).unwrap();
         assert_eq!(cfg.linters.len(), 3);
         assert!(!cfg.linters[2].append_files);
-        let (y, notes) = yaml_linters("", &BTreeMap::new(), &|_: &str| true).unwrap();
+        let (y, notes) = yaml_linters("", &BTreeMap::new(), &|_: &str, _: &[&str]| None).unwrap();
         assert!(y.is_empty() && notes.is_empty());
         // .NET: `dotnet build` chạy theo project / solution (không truyền file); máy không có
         // `dotnet` thì ghi dạng comment.
         let v: BTreeMap<String, String> = [("dotnet".to_string(), "8.0".to_string())].into();
-        let (y, _) = yaml_linters("app/backend", &v, &|_: &str| false).unwrap();
+        let (y, _) = yaml_linters("app/backend", &v, &|_: &str, _: &[&str]| {
+            Some("chưa thấy `dotnet` trên máy".into())
+        })
+        .unwrap();
         assert!(
             y.contains("# - name: dotnet-build") && y.contains("#   append_files: false"),
             "{y}"
         );
-        let (y, _) = yaml_linters("app/backend", &v, &|p: &str| p == "dotnet").unwrap();
+        let (y, _) = yaml_linters("app/backend", &v, &|p: &str, _: &[&str]| {
+            (p != "dotnet").then(|| "chưa thấy".to_string())
+        })
+        .unwrap();
         let cfg: Config = serde_yaml::from_str(&format!("linters:\n{y}")).unwrap();
         assert_eq!(cfg.linters[0].run[..2], ["dotnet", "build"]);
+        // Có `bundle` nhưng chạy thử `bundle exec rubocop --version` lỗi (Ruby / gem của dự án
+        // không khớp máy): không bật, ghi lý do.
+        let v: BTreeMap<String, String> = [("rubocop".to_string(), "1.60".to_string())].into();
+        let (y, notes) = yaml_linters("", &v, &|_: &str, probe: &[&str]| {
+            assert_eq!(probe, ["bundle", "exec", "rubocop", "--version"]);
+            Some("chạy thử lỗi (Could not find gem)".into())
+        })
+        .unwrap();
+        assert!(
+            y.contains("# - name: rubocop") && y.contains("Could not find gem"),
+            "{y}"
+        );
+        assert!(notes[0].contains("ghi dạng comment"), "{notes:?}");
+    }
+
+    #[test]
+    fn chay_thu_linter_that() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(probe_linter(d.path(), "sh", &["sh", "-c", "exit 0"]), None);
+        let why = probe_linter(
+            d.path(),
+            "sh",
+            &["sh", "-c", "echo Could not find ruby_llm >&2; exit 7"],
+        )
+        .unwrap();
+        assert!(
+            why.contains("Could not find ruby_llm") && why.contains("docker"),
+            "{why}"
+        );
+        assert!(
+            probe_linter(d.path(), "khong-co-lenh-nay", &["x"])
+                .unwrap()
+                .contains("chưa thấy")
+        );
     }
 
     #[test]
@@ -1175,7 +1264,8 @@ mod tests {
         assert_eq!(found, vec!["", "svc", "tool"]);
         let (v, _) = detect_versions(&d.path().join("svc"), &["rust"]).unwrap();
         assert_eq!(v.get("rust").map(String::as_str), Some("1.70"));
-        let (y, _) = yaml_linters("svc", &v, &|_: &str| false).unwrap();
+        let (y, _) =
+            yaml_linters("svc", &v, &|_: &str, _: &[&str]| Some("chưa thấy".into())).unwrap();
         assert!(
             y.contains("# - name: clippy") && y.contains("--message-format=short"),
             "{y}"

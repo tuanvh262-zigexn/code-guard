@@ -211,7 +211,7 @@ fn map_path(raw: &str, bases: &[PathBuf]) -> String {
 /// Chạy lệnh có giới hạn thời gian; trả (thoát 0?, stdout + stderr). Lệnh chạy trong process
 /// group riêng: quá giờ thì dừng cả các tiến trình con (`bundle exec`, `docker compose exec`...),
 /// và thời hạn tính cả lúc đọc hết đầu ra (tiến trình con còn giữ pipe sau khi lệnh chính thoát).
-fn run_with_timeout(
+pub(crate) fn run_with_timeout(
     argv: &[String],
     dir: &Path,
     limit: Duration,
