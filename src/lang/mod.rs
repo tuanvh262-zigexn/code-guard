@@ -388,7 +388,9 @@ impl Language {
     pub fn is_test_file(&self, rel_path: &str) -> bool {
         static SETS: OnceLock<HashMap<&'static str, GlobSet>> = OnceLock::new();
         let sets = SETS.get_or_init(|| {
+            // `other` không nằm trong `all_languages` (không nhận theo đuôi) nhưng vẫn có glob test.
             all_languages()
+                .chain(std::iter::once(&OTHER))
                 .map(|l| {
                     let mut b = GlobSetBuilder::new();
                     for g in l.test_globs {
@@ -477,6 +479,13 @@ mod tests {
         ];
         assert_eq!(rs.test_region_start(&lines), Some(2));
         assert_eq!(rs.test_region_start(&lines[..2]), None);
+    }
+
+    #[test]
+    fn file_chua_co_module_van_nhan_ra_file_test() {
+        assert!(OTHER.is_test_file("spec/models/car_spec.foo"));
+        assert!(OTHER.is_test_file("app/tests/x"));
+        assert!(!OTHER.is_test_file("app/models/car.foo"));
     }
 
     #[test]
