@@ -24,7 +24,28 @@ const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 /// Giới hạn đầu ra của tool đọc, để một lần gọi không ngốn hết context.
 const MAX_LINES: usize = 400;
 
+/// Danh sách tool kèm `annotations` (MCP 2025-03-26) để client biết tool nào chỉ đọc.
 fn tools() -> Value {
+    let mut list = tool_defs();
+    for t in list.as_array_mut().into_iter().flatten() {
+        let name = t["name"].as_str().unwrap_or_default();
+        t["annotations"] = annotations(name);
+    }
+    list
+}
+
+/// Chỉ `aiguard_promote_rule` ghi file (promoted.yml). Các tool khác chỉ đọc repo; cache kho symbol
+/// trong `.git` không đổi gì người dùng thấy. Không tool nào gọi ra ngoài máy.
+fn annotations(name: &str) -> Value {
+    let title = name.trim_start_matches("aiguard_").replace('_', " ");
+    if name == "aiguard_promote_rule" {
+        json!({"title": title, "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false})
+    } else {
+        json!({"title": title, "readOnlyHint": true, "openWorldHint": false})
+    }
+}
+
+fn tool_defs() -> Value {
     json!([
         {
             "name": "aiguard_rules",
@@ -82,7 +103,7 @@ fn tools() -> Value {
         },
         {
             "name": "aiguard_references",
-            "description": "Mọi chỗ dùng một tên (class, hàm, method, hằng, biến) trong repo theo AST: chỉ tính định danh trong code, không tính comment / chuỗi; chỗ định nghĩa xếp trước, đánh dấu [def]. Gọi TRƯỚC khi đổi tên, đổi chữ ký / tham số, xoá hay đổi hành vi một hàm để sửa đủ mọi chỗ gọi.",
+            "description": "Mọi chỗ dùng một tên (class, hàm, method, hằng, biến) trong repo theo AST: chỉ tính định danh trong code, không tính comment / chuỗi; chỗ định nghĩa xếp trước, đánh dấu [def]; mỗi chỗ dùng ghi kèm hàm / method chứa nó ([trong X]). Gọi TRƯỚC khi đổi tên, đổi chữ ký / tham số, xoá hay đổi hành vi một hàm để sửa đủ mọi chỗ gọi.",
             "inputSchema": {"type": "object", "required": ["symbol"], "properties": {
                 "symbol": {"type": "string", "description": "Tên cần tìm, ví dụ `find_user`, `UserService`, `User.find` (lấy đoạn cuối), `$total`."},
                 "path": {"type": "string", "description": "Chỉ tìm trong thư mục / file này."},
@@ -106,6 +127,7 @@ fn tools() -> Value {
             "description": "Ngữ cảnh cho một file sắp TẠO hoặc sửa: ngôn ngữ / version của workspace, luật áp cho đường dẫn, câu hỏi review sẽ bị hỏi, file mẫu chuẩn (golden_examples), file cùng vai trò bên cạnh kèm mục lục, quy ước đặt tên (kiểu tên file, hậu tố class, chỗ đặt test) và code có sẵn liên quan tới tên file. Gọi TRƯỚC khi tạo file mới.",
             "inputSchema": {"type": "object", "required": ["path"], "properties": {
                 "path": {"type": "string", "description": "File sắp tạo / sửa (tương đối từ thư mục Claude chạy hoặc tuyệt đối; chưa cần tồn tại)."},
+                "sections": {"type": "array", "items": {"type": "string", "enum": ["rules", "review", "golden", "files", "reuse", "all"]}, "description": "Chỉ lấy các phần này (rules = luật, review = câu sẽ hỏi, golden = file mẫu chuẩn, files = file bên cạnh + quy ước tên / test, reuse = code có sẵn). Bỏ trống: tất cả. Gọi lại cho cùng file thì chỉ xin phần còn cần."},
                 "repo": {"type": "string", "description": "Bỏ trống: repo chứa `path`."}
             }}
         },
@@ -393,7 +415,20 @@ impl Server {
             }
             "aiguard_context" => {
                 let rel = rel_of("path")?;
-                crate::context::context_text(engine, registry(registries, engine)?, &rel)
+                let names: Vec<String> = match a.get("sections") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(v)) => v
+                        .iter()
+                        .map(|x| {
+                            x.as_str()
+                                .map(str::to_string)
+                                .context("`sections` phải là mảng chuỗi")
+                        })
+                        .collect::<Result<_>>()?,
+                    Some(_) => bail!("`sections` phải là mảng chuỗi"),
+                };
+                let want = crate::context::Sections::parse(&names)?;
+                crate::context::context_text(engine, registry(registries, engine)?, &rel, want)
             }
             "aiguard_promote_rule" => {
                 let dry = match a.get("dry_run") {
@@ -746,7 +781,11 @@ pub fn references_text(
             refs.total, refs.files, refs.definitions
         ));
         for h in &refs.hits {
-            let mark = if h.definition { "[def] " } else { "" };
+            let mark = match (&h.enclosing, h.definition) {
+                (_, true) => "[def] ".to_string(),
+                (Some(e), false) => format!("[trong {e}] "),
+                (None, false) => String::new(),
+            };
             out.push(format!("{}:{}: {mark}{}", h.file, h.line, h.text));
         }
         if refs.total > refs.hits.len() {
@@ -888,6 +927,12 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert!(names.contains(&"aiguard_outline") && names.contains(&"aiguard_promote_rule"));
+        // Mọi tool có annotations; chỉ promote_rule là tool ghi.
+        for t in list["result"]["tools"].as_array().unwrap() {
+            let ro = t["annotations"]["readOnlyHint"].as_bool().unwrap();
+            assert_eq!(ro, t["name"] != "aiguard_promote_rule", "{t}");
+            assert_eq!(t["annotations"]["openWorldHint"], false);
+        }
         let unknown = s
             .handle(&json!({"jsonrpc": "2.0", "id": 3, "method": "x/y"}))
             .unwrap();
@@ -1091,8 +1136,8 @@ mod tests {
             text,
             "`find_user`: 3 dòng trong 3 file (1 chỗ định nghĩa, đánh dấu [def]). Comment và chuỗi không tính.\n\
              app/models/user.rb:3: [def] def self.find_user(id)\n\
-             app/a_controller.rb:3: User.find_user(1)\n\
-             web/api.js:2: export const load = () => api.find_user(1);"
+             app/a_controller.rb:3: [trong AController::show] User.find_user(1)\n\
+             web/api.js:2: [trong load] export const load = () => api.find_user(1);"
         );
         let (_, text) = call(
             &mut s,

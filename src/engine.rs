@@ -1095,7 +1095,7 @@ impl Engine {
     }
 
     /// Nội dung ở HEAD của nhiều file trong một lần gọi git.
-    fn head_blobs(&self, bases: &[Option<String>]) -> Result<Vec<Option<String>>> {
+    pub fn head_blobs(&self, bases: &[Option<String>]) -> Result<Vec<Option<String>>> {
         self.blobs_at("HEAD", bases)
     }
 

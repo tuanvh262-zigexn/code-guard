@@ -16,7 +16,7 @@ src/
   hook.rs        hook Claude Code: PreToolUse / PostToolUse / Stop
   bash.rs        chặn lệnh shell nguy hiểm (phân tích token)
   mcp.rs         MCP server stdio: tool guard + tool đọc tiết kiệm token (outline, read_symbol, references, search,
-                 find_reuse, context)
+                 find_reuse, context); mỗi tool có `annotations` (chỉ promote_rule là tool ghi)
   reuse.rs       kho symbol của repo (cache .git/aiguard-symbols), xếp hạng tìm code có sẵn, reuse_roots / golden_examples
   context.rs     ngữ cảnh cho file sắp tạo: luật, checkpoint, file mẫu, file bên cạnh, quy ước đặt tên / test
   ast/           tree-sitter: khai báo trong file (outline / read_symbol), chỗ dùng một tên (references)
@@ -169,7 +169,10 @@ id luật đúng tiền tố, regex không dùng `\w{n}` (bảng Unicode làm ch
 AI hay viết lại thứ đã có (helper định dạng ngày, composable kiểm quyền) vì không biết nó tồn tại. Hai tool:
 
 - `aiguard_find_reuse {query, kind?, path?, limit=15}` (CLI `aiguard reuse`): tìm trong kho symbol.
-- `aiguard_context {path}` (CLI `aiguard context`): mọi thứ cần trước khi tạo / sửa một file, gọn trong một lần gọi.
+- `aiguard_context {path, sections?}` (CLI `aiguard context`): mọi thứ cần trước khi tạo / sửa một file, gọn trong một
+  lần gọi. `sections` (`rules`, `review`, `golden`, `files`, `reuse`) chỉ trả các phần đó, kho symbol chỉ nạp khi cần;
+  tên phần lạ là lỗi. Không tự bỏ phần "đã gửi trong phiên" như codeguard gốc: sau khi Claude nén hội thoại, phần
+  đó có thể đã mất khỏi context.
 
 `aiguard_search` (tìm chuỗi / regex) giữ nguyên: hai việc khác nhau, tên tool đã có trong hướng dẫn của người dùng.
 
@@ -281,6 +284,19 @@ Luật cho version mà binary chưa có: thêm vào `.aiguard/rules/` của dự
 | 6 | Phạm vi quá rộng | Chỉ Claude Code + git (không 5 IDE). Không đọc config của 10 linter. Code chết / trùng lặp chỉ xét phần thay đổi đưa vào, không quét cả repo. Ngôn ngữ là module độc lập, chỉ thêm khi có dự án cần | Xong |
 | 7 | Rủi ro bảo mật | Không có `--deep`. Lệnh duy nhất lấy từ config là `linters` (mảng argv, không qua shell, tên file bắt đầu bằng `-` được thêm `./`); linter chạy với cấu hình của chính dự án (`.rubocop.yml`, `.eslintrc.js` có thể chứa code), như CI vẫn chạy. `.aiguard.yml` và file trạng thái `.git/aiguard-*` (ghi bằng file tạm + rename, từ chối symlink) được bảo vệ khỏi AI. `rules_dir` / `baseline` phải nằm trong repo. File cấu hình guard / hook / `.git/config` được bảo vệ khỏi AI qua Write/Edit và các lệnh ghi phổ biến qua Bash (đường dẫn chuẩn hoá `..`, symlink, không phân biệt hoa thường). AI không được tự chạy `aiguard init` / `promote` / `baseline --allow-grow`, không thêm `aiguard-allow` qua shell; MCP promote chỉ thêm luật mới và Claude Code luôn hỏi trước | Phần lớn; còn lỗ ở Giới hạn |
 
+## Kiểm tra sau lệnh Bash
+
+AI sửa code bằng shell (`sed -i`, `perl -pi`, script, công cụ sinh code) thì PreToolUse không thấy nội dung mới.
+PreToolUse Bash (sau khi bash guard cho chạy) ghi giờ bắt đầu vào `.git/aiguard-bash-<tool_use_id>` của mỗi repo
+trong phiên (`write_state`, được bảo vệ như file trạng thái khác). PostToolUse Bash lấy các file đã đổi so với HEAD
+có mtime từ đầu giây đó trở đi, kiểm như PostToolUse của Edit (lỗi -> `decision: block`, cảnh báo -> context; cảnh
+báo chất lượng để Stop hỏi), rồi xoá mốc. Mốc quá 24 giờ (lệnh bị huỷ) được dọn ở lần PreToolUse sau.
+
+Khác codeguard gốc (v0.14): không có danh sách "lệnh chỉ đọc" để bỏ qua (bản gốc coi `git add`, `cargo build` là
+chỉ đọc, trong khi build script sinh được code) và không dùng cửa sổ 15 giây (lệnh chạy lâu hơn thì sót). Lệnh chỉ
+đọc không ghi file nào nên chỉ tốn một `git status`. Thiếu mốc (hook cũ chưa có PreToolUse, thiếu `tool_use_id`)
+thì báo cho AI là chưa kiểm, không im lặng; Stop vẫn kiểm mọi file đã đổi.
+
 ## Kiểm tra chất lượng (`src/quality/`)
 
 Cùng mô hình "chỉ chặn cái mới": mỗi kiểm tra chỉ xét phần thay đổi đưa vào, ra `Finding` thường (vân tay,
@@ -289,7 +305,7 @@ Cùng mô hình "chỉ chặn cái mới": mỗi kiểm tra chỉ xét phần th
 | Chỗ chạy | Độ phức tạp | Trùng lặp | Code chết |
 |---|---|---|---|
 | PreToolUse (AI sắp ghi) | file đang sửa (chỉ chặn nếu nâng lên error) | không | không |
-| PostToolUse | file vừa ghi (báo cho AI) | không | không |
+| PostToolUse (Edit / Write, và file lệnh Bash vừa ghi) | file vừa ghi (báo cho AI) | không | không |
 | Stop / `check` / `check --base` / pre-commit (bản trong index) | có | có | có |
 | `check --all` / `audit` / `baseline` | `audit` in bảng xếp hạng | không | không |
 

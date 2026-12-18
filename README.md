@@ -180,6 +180,7 @@ sửa được.
 **Claude không tự dùng aiguard?** Kiểm tra đã chạy `aiguard setup` (không có `--no-hooks`) và đã thoát hẳn rồi
 mở lại Claude Code. Đầu mỗi phiên hook nạp hướng dẫn bắt buộc; MCP server cũng gửi kèm hướng dẫn đó. Các phần chặn (ghi file,
 lệnh shell, đọc cả file lớn, kiểm tra trước khi báo xong) chạy bằng hook nên không phụ thuộc Claude có nhớ hay không.
+File do lệnh shell sửa (`sed -i`, script, sinh code) cũng bị kiểm ngay sau lệnh đó như khi sửa bằng Edit / Write.
 Đổi ngưỡng đọc file lớn trong `.aiguard.yml`: `read_outline_lines: 800` (0 = tắt).
 
 **Cập nhật bản mới:** chạy lại bước 2 với `--force`, rồi `aiguard setup` (bản mới có thể thêm hook):
@@ -291,9 +292,9 @@ của file đoán theo tên / thư mục (`*_controller.rb`, `services/`, `compo
 | `aiguard rules [--test]` | Liệt kê luật (và luật không chạy vì version); `--test` kiểm ví dụ bad/good của luật và checkpoint |
 | `aiguard promote --id .. --pattern .. --message .. --bad ..` | Biến lỗi review thành luật (`.aiguard/rules/promoted.yml`); có `--requires 'rails=>=6.1'`, `--paths`, `--exclude`, `--files`, `--scope`, `--dry-run` |
 | `aiguard hook <session-start\|pre-tool-use\|post-tool-use\|stop>` | Hook cho Claude Code |
-| `aiguard refs <TÊN> [--path P] [--limit N]` | Mọi chỗ dùng một tên theo AST (như `aiguard_references`) |
+| `aiguard refs <TÊN> [--path P] [--limit N]` | Mọi chỗ dùng một tên theo AST, kèm hàm chứa từng chỗ (như `aiguard_references`) |
 | `aiguard reuse <TỪ> [--kind K] [--path P] [--limit N]` | Tìm code có sẵn để dùng lại (như `aiguard_find_reuse`) |
-| `aiguard context <FILE>` | Ngữ cảnh cho file sắp tạo / sửa (như `aiguard_context`) |
+| `aiguard context <FILE> [--sections rules,review,golden,files,reuse]` | Ngữ cảnh cho file sắp tạo / sửa (như `aiguard_context`) |
 | `aiguard complexity [PATH] [--top N] [--min-cc N]` | Hàm phức tạp nhất (cyclomatic, độ lồng, số dòng, số tham số), mặc định 20 hàm có cc ≥ 10 |
 | `aiguard serve` | MCP server (stdio) |
 | `aiguard setup [--no-hooks\|--no-mcp\|--uninstall]` | Cắm / gỡ MCP + hook Claude Code mức người dùng (mọi dự án) |
@@ -309,10 +310,10 @@ của file đoán theo tên / thư mục (`*_controller.rb`, `services/`, `compo
 | `aiguard_review` | Câu hỏi review theo vùng rủi ro mà diff chạm tới (tham số `base` để so như PR) |
 | `aiguard_outline` | Mục lục file / thư mục (class, hàm kèm số dòng): thay cho đọc cả file |
 | `aiguard_read_symbol` | Đọc đúng thân một hàm / class theo tên (`find`, `User.find`, `Engine::check`) |
-| `aiguard_references` | Mọi chỗ dùng một tên theo AST, chỗ định nghĩa xếp trước (`[def]`); comment / chuỗi không tính. Gọi trước khi đổi tên / đổi chữ ký |
+| `aiguard_references` | Mọi chỗ dùng một tên theo AST, chỗ định nghĩa xếp trước (`[def]`), mỗi chỗ dùng ghi kèm hàm / method chứa nó (`[trong X]`); comment / chuỗi không tính. Gọi trước khi đổi tên / đổi chữ ký |
 | `aiguard_search` | Tìm chuỗi / regex trong repo, có giới hạn số kết quả: tìm theo chữ, chỗ gọi |
 | `aiguard_find_reuse` | Tìm code có sẵn trong kho symbol: component, composable / hook, service, helper, hàm, class, enum, hằng. Xếp: trùng tên > đầu tên > từ trong tên (tách camelCase / snake_case, số ít / nhiều) > chữ ký / doc comment > tên file; ưu tiên `reuse_roots`, file test xếp cuối. Lọc `kind` (loại hoặc vai trò file), `path`. Gọi trước khi viết hàm / component mới |
-| `aiguard_context` | Cho file sắp tạo / sửa: ngôn ngữ + version, luật, câu hỏi review sẽ hỏi, file mẫu (`golden_examples`), file cùng vai trò bên cạnh kèm mục lục, quy ước (kiểu tên file, hậu tố class, class trùng tên file, chỗ đặt test suy từ test của file bên cạnh), code có sẵn liên quan tới tên file. Gọi trước khi tạo file |
+| `aiguard_context` | Cho file sắp tạo / sửa: ngôn ngữ + version, luật, câu hỏi review sẽ hỏi, file mẫu (`golden_examples`), file cùng vai trò bên cạnh kèm mục lục, quy ước (kiểu tên file, hậu tố class, class trùng tên file, chỗ đặt test suy từ test của file bên cạnh), code có sẵn liên quan tới tên file. Gọi trước khi tạo file. `sections` để chỉ lấy một phần (`rules`, `review`, `golden`, `files`, `reuse`) khi gọi lại |
 | `aiguard_complexity` | Hàm phức tạp nhất trong repo / thư mục (`path`, `top`, `min_cc`): chọn chỗ nên tách trước khi sửa tiếp |
 | `aiguard_promote_rule` | Thêm luật MỚI từ lỗi review (bắt buộc ví dụ bad, chạy thử trên repo trước; không sửa được luật đã có) |
 

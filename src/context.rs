@@ -92,9 +92,68 @@ fn shared_tail(a: &str, b: &str) -> usize {
 }
 
 /// Ngữ cảnh cho file `rel` (tương đối từ gốc repo; có thể chưa tồn tại).
-pub fn context_text(engine: &Engine, reg: &mut Registry, rel: &str) -> Result<String> {
+/// Phần của `aiguard_context` cần trả về (mặc định: tất cả). Gọi lại cho cùng file thì chỉ xin
+/// phần cần, đỡ tốn token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sections {
+    pub rules: bool,
+    pub review: bool,
+    pub golden: bool,
+    pub files: bool,
+    pub reuse: bool,
+}
+
+impl Sections {
+    pub const ALL: Sections = Sections {
+        rules: true,
+        review: true,
+        golden: true,
+        files: true,
+        reuse: true,
+    };
+    pub const NAMES: &'static str = "rules, review, golden, files, reuse";
+
+    /// Từ danh sách tên; rỗng = tất cả. Tên lạ là lỗi (không lặng lẽ bỏ qua).
+    pub fn parse<S: AsRef<str>>(names: &[S]) -> Result<Sections> {
+        if names.is_empty() {
+            return Ok(Sections::ALL);
+        }
+        let mut out = Sections {
+            rules: false,
+            review: false,
+            golden: false,
+            files: false,
+            reuse: false,
+        };
+        for n in names {
+            match n.as_ref().trim() {
+                "all" => return Ok(Sections::ALL),
+                "rules" => out.rules = true,
+                "review" => out.review = true,
+                "golden" => out.golden = true,
+                "files" => out.files = true,
+                "reuse" => out.reuse = true,
+                other => anyhow::bail!(
+                    "section `{other}` không có; chọn trong: {}, all",
+                    Self::NAMES
+                ),
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub fn context_text(
+    engine: &Engine,
+    reg: &mut Registry,
+    rel: &str,
+    want: Sections,
+) -> Result<String> {
     let cfg = ReuseConfig::load(engine)?;
-    reg.refresh(engine)?;
+    // Kho symbol chỉ cần cho mẫu chuẩn, file bên cạnh và code có sẵn.
+    if want.golden || want.files || want.reuse {
+        reg.refresh(engine)?;
+    }
     let mut out = Vec::new();
     let exists = engine.root.join(rel).is_file();
     let language = lang::detect(rel);
@@ -133,7 +192,35 @@ pub fn context_text(engine: &Engine, reg: &mut Registry, rel: &str) -> Result<St
         }
     ));
 
-    // Luật.
+    if want.rules {
+        rules_part(engine, rel, language, &mut out);
+    }
+    if want.review {
+        review_part(engine, rel, &mut out);
+    }
+    if want.golden {
+        golden_part(&cfg, reg, rel, role, &mut out);
+    }
+    if want.files {
+        files_part(engine, reg, rel, role, &mut out)?;
+    }
+    if want.reuse {
+        reuse_part(&cfg, reg, rel, &mut out);
+    }
+    if (want.golden || want.files || want.reuse)
+        && let Some(n) = reg.note()
+    {
+        out.push(n);
+    }
+    Ok(out.join("\n"))
+}
+
+fn rules_part(
+    engine: &Engine,
+    rel: &str,
+    language: Option<&lang::Language>,
+    out: &mut Vec<String>,
+) {
     let rules = mcp::applicable_rules(engine, Some(rel), language);
     let lines: Vec<String> = rules.iter().map(|r| mcp::rule_line(r)).collect();
     let total: usize = lines.iter().map(String::len).sum();
@@ -178,8 +265,10 @@ pub fn context_text(engine: &Engine, reg: &mut Registry, rel: &str) -> Result<St
         ));
         out.extend(specific.iter().take(6).map(|r| mcp::rule_line(r)));
     }
+}
 
-    // Checkpoint review sẽ hỏi khi file này đổi.
+/// Checkpoint review sẽ hỏi khi file này đổi.
+fn review_part(engine: &Engine, rel: &str, out: &mut Vec<String>) {
     let (always, on_pattern): (Vec<_>, Vec<_>) = engine
         .checkpoints
         .iter()
@@ -197,8 +286,15 @@ pub fn context_text(engine: &Engine, reg: &mut Registry, rel: &str) -> Result<St
             out.push(format!("- khi thêm code tương ứng: {}", titles.join("; ")));
         }
     }
+}
 
-    // File mẫu chuẩn.
+fn golden_part(
+    cfg: &ReuseConfig,
+    reg: &Registry,
+    rel: &str,
+    role: Option<&str>,
+    out: &mut Vec<String>,
+) {
     let golden: Vec<&(String, String, String)> = cfg
         .golden
         .iter()
@@ -220,8 +316,16 @@ pub fn context_text(engine: &Engine, reg: &mut Registry, rel: &str) -> Result<St
             .collect();
         out.push(format!("Mẫu chuẩn (vai trò khác): {}", list.join(", ")));
     }
+}
 
-    // File bên cạnh cùng đuôi; không có thì file cùng vai trò ở nơi khác.
+/// File bên cạnh cùng đuôi (không có thì file cùng vai trò ở nơi khác) và quy ước suy ra từ chúng.
+fn files_part(
+    engine: &Engine,
+    reg: &Registry,
+    rel: &str,
+    role: Option<&str>,
+    out: &mut Vec<String>,
+) -> Result<()> {
     let ext = ext_of(rel);
     let dir = dir_of(rel);
     let stem = stem_of(rel);
@@ -287,8 +391,12 @@ pub fn context_text(engine: &Engine, reg: &mut Registry, rel: &str) -> Result<St
         }
         out.extend(conventions(reg, &engine.root, rel, &sibs, &pool));
     }
+    Ok(())
+}
 
-    // Symbol có sẵn liên quan tới tên file.
+/// Symbol có sẵn liên quan tới tên file.
+fn reuse_part(cfg: &ReuseConfig, reg: &Registry, rel: &str, out: &mut Vec<String>) {
+    let stem = stem_of(rel);
     const GENERIC: &[&str] = &[
         "controller",
         "service",
@@ -324,7 +432,7 @@ pub fn context_text(engine: &Engine, reg: &mut Registry, rel: &str) -> Result<St
         let q = words.join(" ");
         let hits = reuse::search(
             reg,
-            &cfg,
+            cfg,
             &Query {
                 text: &q,
                 kind: None,
@@ -350,10 +458,6 @@ pub fn context_text(engine: &Engine, reg: &mut Registry, rel: &str) -> Result<St
             }));
         }
     }
-    if let Some(n) = reg.note() {
-        out.push(n);
-    }
-    Ok(out.join("\n"))
 }
 
 /// Mục lục ngắn của một file trong kho: tối đa `n` dòng `  dòng: khai báo`.
@@ -561,7 +665,13 @@ mod tests {
         );
         let engine = Engine::load(r).unwrap();
         let mut reg = Registry::open(&engine).unwrap();
-        let text = context_text(&engine, &mut reg, "app/controllers/orders_controller.rb").unwrap();
+        let text = context_text(
+            &engine,
+            &mut reg,
+            "app/controllers/orders_controller.rb",
+            Sections::ALL,
+        )
+        .unwrap();
         for want in [
             "# `app/controllers/orders_controller.rb` (file mới, vai trò controller)",
             "Ngôn ngữ: ruby (module ruby). Workspace (gốc): version [rails 7.1.3, ruby 3.3.3]",
@@ -582,8 +692,32 @@ mod tests {
         assert!(text.contains("Review sẽ hỏi"), "{text}");
         assert!(text.contains("Luật"), "{text}");
         assert!(text.len() < 3000, "{} ký tự:\n{text}", text.len());
+        // Chỉ xin một phần: phần khác không in; tên phần lạ là lỗi.
+        let only = context_text(
+            &engine,
+            &mut reg,
+            "app/controllers/orders_controller.rb",
+            Sections::parse(&["rules"]).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            only.contains("Luật") && !only.contains("File cùng"),
+            "{only}"
+        );
+        assert!(
+            !only.contains("Mẫu chuẩn") && !only.contains("Có sẵn"),
+            "{only}"
+        );
+        assert!(Sections::parse(&["rule"]).is_err());
+        assert_eq!(Sections::parse::<&str>(&[]).unwrap(), Sections::ALL);
         // Tên file sai quy ước được nhắc.
-        let text = context_text(&engine, &mut reg, "app/controllers/OrdersController.rb").unwrap();
+        let text = context_text(
+            &engine,
+            &mut reg,
+            "app/controllers/OrdersController.rb",
+            Sections::ALL,
+        )
+        .unwrap();
         assert!(
             text.contains("`OrdersController` đang là PascalCase, đổi cho khớp"),
             "{text}"
@@ -598,7 +732,13 @@ mod tests {
         write(r, "Sources/Auth/SignupView.swift", "struct SignupView {}\n");
         let engine = Engine::load(r).unwrap();
         let mut reg = Registry::open(&engine).unwrap();
-        let text = context_text(&engine, &mut reg, "Sources/Auth/ResetView.swift").unwrap();
+        let text = context_text(
+            &engine,
+            &mut reg,
+            "Sources/Auth/ResetView.swift",
+            Sections::ALL,
+        )
+        .unwrap();
         for want in [
             "(chưa có module: luật chung core vẫn chạy)",
             "File cùng thư mục (2): ",

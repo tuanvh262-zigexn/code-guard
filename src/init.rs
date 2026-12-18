@@ -129,7 +129,7 @@ const HOOKS: &[(&str, Option<&str>, &str)] = &[
     ),
     (
         "PostToolUse",
-        Some("Write|Edit|MultiEdit|NotebookEdit"),
+        Some("Bash|Write|Edit|MultiEdit|NotebookEdit"),
         "hook post-tool-use",
     ),
     ("Stop", None, "hook stop"),

@@ -442,6 +442,18 @@ pub struct Occurrence {
     pub text: String,
     /// Dòng này là chỗ khai báo `name` (class, hàm, hằng...).
     pub definition: bool,
+    /// Tên đầy đủ của khai báo nhỏ nhất chứa chỗ dùng (hàm / method gọi tới `name`), để biết ngay
+    /// hàm nào bị ảnh hưởng mà không phải mở file. Chỗ định nghĩa và chỗ dùng ở cấp file: `None`.
+    pub enclosing: Option<String>,
+}
+
+/// Khai báo nhỏ nhất (ít dòng nhất) bao dòng `line`.
+fn enclosing_symbol(decls: &[Symbol], line: usize) -> Option<String> {
+    decls
+        .iter()
+        .filter(|s| s.start_line <= line && line <= s.end_line)
+        .min_by_key(|s| (s.end_line - s.start_line, std::cmp::Reverse(s.start_line)))
+        .map(Symbol::qualified)
 }
 
 /// Tên cần tìm từ cách viết của người dùng: lấy đoạn cuối (`User::find` -> `find`), bỏ `$` của
@@ -595,14 +607,25 @@ pub fn references(root: &Path, files: &[String], name: &str, opts: &RefOptions) 
                         let Some(found) = occurrences(f, &text, name) else {
                             continue;
                         };
+                        let found = found.with_context(|| format!("parse `{f}`"))?;
+                        if found.is_empty() {
+                            continue;
+                        }
+                        let decls = symbols(f, &text)
+                            .transpose()
+                            .with_context(|| format!("parse `{f}`"))?
+                            .unwrap_or_default();
                         let lines: Vec<&str> = text.lines().collect();
-                        for (line, definition) in found.with_context(|| format!("parse `{f}`"))? {
+                        for (line, definition) in found {
                             let t = lines.get(line - 1).map_or("", |l| l.trim());
                             hits.push(Occurrence {
                                 file: f.clone(),
                                 line,
                                 text: t.chars().take(200).collect(),
                                 definition,
+                                enclosing: (!definition)
+                                    .then(|| enclosing_symbol(&decls, line))
+                                    .flatten(),
                             });
                         }
                     }

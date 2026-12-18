@@ -160,6 +160,9 @@ enum Cmd {
     Context {
         /// File (tương đối từ thư mục hiện tại; chưa cần tồn tại).
         path: PathBuf,
+        /// Chỉ in các phần này: rules, review, golden, files, reuse (bỏ trống: tất cả).
+        #[arg(long, value_delimiter = ',')]
+        sections: Vec<String>,
     },
     /// Xếp hạng hàm phức tạp nhất theo AST (độ phức tạp vòng, độ lồng, số dòng, số tham số),
     /// không tính file test.
@@ -505,11 +508,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 )?
             );
         }
-        Cmd::Context { path } => {
+        Cmd::Context { path, sections } => {
+            let want = context::Sections::parse(&sections)?;
             let engine = Engine::load(&root)?;
             let rel = cli_relative(&engine, &path)?;
             let mut reg = reuse::Registry::open(&engine)?;
-            println!("{}", context::context_text(&engine, &mut reg, &rel)?);
+            println!("{}", context::context_text(&engine, &mut reg, &rel, want)?);
         }
         Cmd::Serve => mcp::serve(&root)?,
         Cmd::Hook { .. } | Cmd::Setup { .. } | Cmd::Update { .. } => {
