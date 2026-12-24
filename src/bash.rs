@@ -755,6 +755,8 @@ pub struct Guard<'a> {
     pub absolute: &'a dyn Fn(&str, &Path) -> PathBuf,
     pub is_protected: &'a dyn Fn(&Path) -> bool,
     pub is_sensitive: &'a dyn Fn(&Path) -> bool,
+    /// File cấu hình lint / test / CI: sửa thì hỏi người dùng (dễ bị nới cho qua).
+    pub is_quality_config: &'a dyn Fn(&Path) -> bool,
     /// File được bảo vệ nằm trong thư mục này (hoặc chính nó): xoá / đổi tên / chép đè thư mục
     /// là đụng tới chúng.
     pub protected_under: &'a dyn Fn(&Path) -> Vec<PathBuf>,
@@ -1508,6 +1510,9 @@ impl Guard<'_> {
                         "`{raw}` là file chứa bí mật (.env / khoá / credentials). Người dùng tự điền; AI chỉ sửa file mẫu (.env.example...)."
                     ),
                 );
+            }
+            if (self.is_quality_config)(p) {
+                return ask("guard.quality-config", quality_config_msg(raw));
             }
         }
         None
@@ -2663,6 +2668,13 @@ impl Guard<'_> {
             _ => None,
         }
     }
+}
+
+/// Lý do hỏi khi sửa cấu hình lint / test / CI.
+pub fn quality_config_msg(raw: &str) -> String {
+    format!(
+        "`{raw}` là cấu hình lint / test / CI. Sửa nó để lỗi biến mất (tắt luật, bỏ qua file, hạ ngưỡng, bỏ bước CI) là che lỗi: sửa code thay vì sửa cấu hình. Chỉ sửa khi người dùng yêu cầu."
+    )
 }
 
 /// `git add -A` / `git add .` / `git add -u`: đưa cả repo vào stage.
@@ -3831,6 +3843,7 @@ mod tests {
             protected_under: &under,
             is_protected: &prot,
             is_sensitive: &sens,
+            is_quality_config: &|p: &Path| p.ends_with(".rubocop.yml"),
         };
         g.check(&cmd.replace("{ROOT}", &root.to_string_lossy()))
             .map(|v| if v.ask { format!("ask:{}", v.id) } else { v.id })
@@ -4813,6 +4826,7 @@ mod tests {
             absolute: &abs,
             is_protected: &no,
             is_sensitive: &no,
+            is_quality_config: &no,
             protected_under: &|_| Vec::new(),
         };
         assert_eq!(g.check("git reset --hard origin/main"), None);
@@ -4910,6 +4924,11 @@ mod tests {
             ("git commit -am msg", Some("ask:git.commit-all")),
             ("git commit -m msg", None),
             ("pkill -f puma", Some("ask:proc.kill-by-name")),
+            ("echo x >> .rubocop.yml", Some("ask:guard.quality-config")),
+            (
+                "sed -i '' 's/a/b/' .rubocop.yml",
+                Some("ask:guard.quality-config"),
+            ),
         ] {
             let got = check(cmd);
             assert_eq!(got.as_deref(), want, "{cmd}");
@@ -4931,6 +4950,7 @@ mod tests {
             absolute: &abs,
             is_protected: &no,
             is_sensitive: &sens,
+            is_quality_config: &no,
             protected_under: &|_| Vec::new(),
         };
         assert_eq!(g.check("git reset --hard origin/main && echo ok"), None);

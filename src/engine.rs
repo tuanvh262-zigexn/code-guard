@@ -29,6 +29,7 @@ pub struct Engine {
     protected: GlobSet,
     sensitive: GlobSet,
     sensitive_allow: GlobSet,
+    quality_config: GlobSet,
     pub bash_allow: Vec<Regex>,
     pub bash_deny: Vec<(Regex, String)>,
     /// Checkpoint review (chung + module + dự án), đã bỏ cái bị tắt bằng `severity: off`.
@@ -367,7 +368,21 @@ impl Engine {
             canon_root: resolve(root),
             ignore: build_globs(&cfg.ignore, "ignore")?,
             protected: build_globs(&protected, "protected_paths")?,
-            sensitive: build_globs(&cfg.sensitive_paths, "sensitive_paths")?,
+            sensitive: build_globs(
+                &cfg.sensitive_paths
+                    .iter()
+                    .cloned()
+                    .chain(crate::config::CORE_SENSITIVE.iter().map(|s| s.to_string()))
+                    .collect::<Vec<_>>(),
+                "sensitive_paths",
+            )?,
+            quality_config: build_globs(
+                &crate::config::QUALITY_CONFIG
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>(),
+                "quality_config",
+            )?,
             sensitive_allow: build_globs(&cfg.sensitive_allow, "sensitive_allow")?,
             bash_allow,
             bash_deny,
@@ -803,6 +818,11 @@ impl Engine {
     /// File chứa bí mật (.env, khoá...) mà AI không được ghi / commit.
     pub fn is_sensitive_at(&self, raw: &str, base: &Path) -> bool {
         self.matches(&self.sensitive, raw, base) && !self.matches(&self.sensitive_allow, raw, base)
+    }
+
+    /// Cấu hình lint / test / CI (`raw` tương đối thì tính từ `base`).
+    pub fn is_quality_config_at(&self, raw: &str, base: &Path) -> bool {
+        self.matches(&self.quality_config, raw, base)
     }
 
     /// Quét một nội dung theo đường dẫn (file có thể chưa tồn tại trên đĩa).

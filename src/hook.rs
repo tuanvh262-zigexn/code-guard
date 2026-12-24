@@ -74,8 +74,13 @@ pub fn run(event: Event, input: &Value) -> Result<String> {
     let tool = str_field(input, "tool_name");
     let file = target_file(input).filter(|_| FILE_TOOLS.contains(&tool));
     let out = match (event, file) {
-        (Event::SessionStart, _) => session_start(&cwd),
-        (Event::PreToolUse, None) if tool == "Read" => pre_read(input, &cwd),
+        (Event::SessionStart, _) => session_start(&cwd, input),
+        (Event::PreToolUse, None) if tool == "Read" => pre_read(input, &cwd)?,
+        (Event::PreToolUse, None) if tool == "Grep" => pre_grep(input, &cwd)?,
+        (Event::PreToolUse, None) if tool.starts_with("mcp__aiguard__") => {
+            track_mcp(input, &cwd, tool)?;
+            None
+        }
         (Event::Stop, _) => match stop(&cwd, input) {
             Ok(v) => v,
             // Lỗi khi kiểm (git hỏng...) không được thành "không có vi phạm": chặn một lần để AI
@@ -98,47 +103,241 @@ pub fn run(event: Event, input: &Value) -> Result<String> {
                 _ => {
                     // Nhớ file phiên đã ghi để hook Stop chỉ kiểm phần của phiên này.
                     if !str_field(input, "session_id").is_empty() {
-                        session_of(input)?.record_written(std::slice::from_ref(&abs))?;
+                        let session = session_of(input)?;
+                        session.record_written(std::slice::from_ref(&abs))?;
+                        if engine
+                            .relative(&abs.to_string_lossy())
+                            .is_some_and(|r| is_source(&r))
+                        {
+                            session.stamp("write")?;
+                        }
                     }
                     post_file(&engine, &abs)?
                 }
             }
         }
-        (Event::PreToolUse, None) if tool == "Bash" => {
+        // Monitor chạy lệnh shell như Bash (theo dõi nền): cùng một lớp kiểm.
+        (Event::PreToolUse, None) if tool == "Bash" || tool == "Monitor" => {
             let engine = Engine::load(&cwd_root).context("nạp cấu hình aiguard")?;
             match pre_bash(&engine, input, &cwd) {
                 Some(denied) => Some(denied),
-                None => mark_bash_start(input, &cwd),
+                None if tool == "Bash" => {
+                    note_test_run(&engine, input)?;
+                    mark_bash_start(input, &cwd)
+                }
+                None => None,
             }
         }
         (Event::PostToolUse, None) if tool == "Bash" => post_bash(input, &cwd)?,
         _ => None,
     };
+    let out = match (event, out) {
+        (Event::PreToolUse, Some(v)) => Some(finalize_pre(input, &cwd, tool, v)?),
+        (_, out) => out,
+    };
     Ok(out.map(|v| v.to_string()).unwrap_or_default())
 }
 
-fn session_start(cwd: &Path) -> Option<Value> {
+/// File code (không phải test) mà sửa xong nên chạy lại test.
+fn is_source(rel: &str) -> bool {
+    crate::reuse::indexable(rel) && !crate::reuse::is_test_path(rel)
+}
+
+/// Câu nhắc thêm vào mọi lần chặn của guard: AI hay viết lại lệnh cho lọt thay vì dừng.
+const NO_BYPASS: &str = "Không viết lại / bọc / tách lệnh (script, ssh, docker, biến, code inline...) để lách guard. Không có cách an toàn thì dừng và hỏi người dùng.";
+
+/// Hoàn thiện quyết định PreToolUse: ghi nhật ký; chế độ không hỏi (`bypassPermissions` /
+/// `dontAsk`) thì câu hỏi thành chặn (không ai trả lời "ask"); lần chặn thêm câu nhắc không lách,
+/// và từ lần thứ 3 cùng luật trong phiên thì yêu cầu dừng hẳn.
+fn finalize_pre(input: &Value, cwd: &Path, tool: &str, mut v: Value) -> Result<Value> {
+    let Some(out) = v.get_mut("hookSpecificOutput") else {
+        return Ok(v);
+    };
+    let Some(decision) = out
+        .get("permissionDecision")
+        .and_then(Value::as_str)
+        .map(String::from)
+    else {
+        return Ok(v);
+    };
+    let reason = str_field(out, "permissionDecisionReason").to_string();
+    let rule = rule_of(&reason);
+    let mode = str_field(input, "permission_mode");
+    let mut decision = decision;
+    let mut reason = reason;
+    if decision == "ask" && matches!(mode, "bypassPermissions" | "dontAsk") {
+        decision = "deny".into();
+        reason = format!(
+            "{reason}\n(Phiên đang ở chế độ `{mode}` nên không có ai trả lời câu hỏi: chặn. Báo người dùng để họ tự chạy nếu cần.)"
+        );
+    }
+    if decision == "deny" {
+        let session_id = str_field(input, "session_id");
+        let n = if session_id.is_empty() {
+            1
+        } else {
+            session_of(input)?.count_deny(&rule)?
+        };
+        reason = if n >= 3 {
+            format!(
+                "[aiguard: luật `{rule}` đã chặn {n} lần trong phiên này. DỪNG thử tiếp: báo người dùng việc cần làm và lý do bị chặn, chờ họ quyết.]\n{reason}"
+            )
+        } else {
+            format!("{reason}\n{NO_BYPASS}")
+        };
+    }
+    crate::decision::log(&crate::decision::Entry {
+        tool,
+        rule: &rule,
+        decision: &decision,
+        cwd,
+        detail: &decision_detail(input, tool),
+    });
+    out["permissionDecision"] = json!(decision);
+    out["permissionDecisionReason"] = json!(reason);
+    Ok(v)
+}
+
+/// Id luật trong lý do `[aiguard <id>] ...`; không có thì `aiguard`.
+fn rule_of(reason: &str) -> String {
+    reason
+        .strip_prefix("[aiguard ")
+        .and_then(|r| r.split_once(']'))
+        .map(|(id, _)| id.to_string())
+        .filter(|id| !id.contains(' '))
+        .unwrap_or_else(|| "aiguard".into())
+}
+
+/// Lệnh / file của lần gọi tool, để ghi nhật ký.
+fn decision_detail(input: &Value, tool: &str) -> String {
+    let ti = input.get("tool_input").cloned().unwrap_or(Value::Null);
+    match tool {
+        "Bash" | "Monitor" => str_field(&ti, "command").to_string(),
+        "Grep" => format!("{} {}", str_field(&ti, "pattern"), str_field(&ti, "path")),
+        _ => target_file(input).unwrap_or_default().to_string(),
+    }
+}
+
+/// Lệnh Bash là lệnh chạy test (mặc định + `test_commands` của dự án): ghi mốc để hook Stop biết
+/// code có được sửa sau lần test cuối không.
+fn note_test_run(engine: &Engine, input: &Value) -> Result<()> {
+    if str_field(input, "session_id").is_empty() {
+        return Ok(());
+    }
+    let cmd = input
+        .get("tool_input")
+        .map(|t| str_field(t, "command"))
+        .unwrap_or("");
+    let mut hit = false;
+    for p in crate::config::DEFAULT_TEST_COMMANDS
+        .iter()
+        .copied()
+        .chain(engine.cfg.test_commands.iter().map(String::as_str))
+    {
+        let re = regex::Regex::new(p).with_context(|| format!("test_commands sai: {p}"))?;
+        if re.is_match(cmd) {
+            hit = true;
+            break;
+        }
+    }
+    if hit {
+        session_of(input)?.stamp("test")?;
+    }
+    Ok(())
+}
+
+/// Gọi tool MCP của aiguard: nhớ đường dẫn đã lấy ngữ cảnh (`aiguard_context`) để không nhắc lại
+/// khi tạo file đó.
+fn track_mcp(input: &Value, cwd: &Path, tool: &str) -> Result<()> {
+    if !tool.ends_with("aiguard_context") || str_field(input, "session_id").is_empty() {
+        return Ok(());
+    }
+    let raw = input
+        .get("tool_input")
+        .map(|t| str_field(t, "path"))
+        .unwrap_or("");
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let abs = resolve(&cwd.join(crate::engine::expand_home(raw)));
+    session_of(input)?.record_context(&abs)
+}
+
+fn session_start(cwd: &Path, input: &Value) -> Option<Value> {
     // MCP server `aiguard` đã gửi GUIDANCE trong phần hướng dẫn của nó: không nạp lại lần nữa.
     let mut context = if mcp_registered(cwd) {
         "aiguard đang bật: làm theo hướng dẫn BẮT BUỘC của MCP server `aiguard` (luật, tìm code dùng lại, kiểm tra trước khi báo xong).".to_string()
     } else {
         GUIDANCE.to_string()
     };
+    // Sau khi nén ngữ cảnh, luật đã nhận qua `aiguard_rules` bị tóm tắt mất.
+    if str_field(input, "source") == "compact" {
+        context.push_str("\n\nNgữ cảnh vừa được nén: luật aiguard đã nhận trước đó có thể đã mất. Trước khi sửa file code tiếp, gọi lại `aiguard_rules` với `path` đó và `full: true`.");
+    }
     if let Some(n) = crate::update::notice() {
         context.push_str("\n\n");
         context.push_str(&n);
     }
-    Some(json!({
+    let weakened = weakened_config(cwd);
+    let mut out = json!({
         "hookSpecificOutput": {
             "hookEventName": "SessionStart",
             "additionalContext": context,
         }
-    }))
+    });
+    if !weakened.is_empty() {
+        let msg = format!(
+            "aiguard: `.aiguard.yml` đang nới lớp chắn mặc định: {}. Kiểm tra lại nếu không phải bạn chủ ý.",
+            weakened.join("; ")
+        );
+        out["systemMessage"] = json!(msg);
+        out["hookSpecificOutput"]["additionalContext"] = json!(format!("{context}\n\n{msg}"));
+    }
+    Some(out)
+}
+
+/// Những chỗ cấu hình của repo tắt / thu hẹp lớp chắn lõi. Không đọc được cấu hình thì báo luôn.
+fn weakened_config(cwd: &Path) -> Vec<String> {
+    let root = git::toplevel(cwd).ok().flatten();
+    let Some(root) = root else {
+        return Vec::new();
+    };
+    let cfg = match crate::config::Config::load(&root) {
+        Ok(c) => c,
+        Err(e) => return vec![format!("không đọc được cấu hình ({e:#}), guard sẽ báo lỗi")],
+    };
+    let def = crate::config::Config::default();
+    let mut out = Vec::new();
+    if !cfg.bash_guard.enabled {
+        out.push("bash_guard.enabled = false (không kiểm lệnh shell)".into());
+    }
+    let removed: Vec<&String> = def
+        .protected_paths
+        .iter()
+        .filter(|p| !cfg.protected_paths.contains(p))
+        .collect();
+    if !removed.is_empty() {
+        out.push(format!(
+            "bỏ file bảo vệ mặc định {}",
+            removed
+                .iter()
+                .map(|p| format!("`{p}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !cfg.bash_guard.allow.is_empty() {
+        out.push(format!(
+            "bash_guard.allow cho qua {} mẫu lệnh",
+            cfg.bash_guard.allow.len()
+        ));
+    }
+    out
 }
 
 /// MCP server `aiguard` có đăng ký cho thư mục này không: mức user / dự án trong `~/.claude.json`,
 /// hoặc `.mcp.json` ở thư mục này / thư mục cha. Đọc không được thì coi như chưa (nạp đủ hướng dẫn).
-fn mcp_registered(cwd: &Path) -> bool {
+pub(crate) fn mcp_registered(cwd: &Path) -> bool {
     let has = |v: &Value| v.pointer("/mcpServers/aiguard").is_some();
     let read = |p: &Path| crate::init::read_json(p).unwrap_or(Value::Null);
     if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
@@ -157,31 +356,44 @@ fn mcp_registered(cwd: &Path) -> bool {
     cwd.ancestors().any(|d| has(&read(&d.join(".mcp.json"))))
 }
 
+/// Read: file bí mật thì chặn (lỗi cấu hình cũng chặn); file code lớn thì chỉ cách đọc từng đoạn.
+fn pre_read(input: &Value, cwd: &Path) -> Result<Option<Value>> {
+    let Some(ti) = input.get("tool_input") else {
+        return Ok(None);
+    };
+    let Some(raw) = ti.get("file_path").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let abs = resolve(&cwd.join(crate::engine::expand_home(raw)));
+    // Bí mật là lớp bảo mật: không nạp được cấu hình thì lỗi (hook chặn), không cho đọc.
+    let root = repo_of(&abs)?.unwrap_or_else(|| cwd.to_path_buf());
+    let engine = Engine::load(&root).context("nạp cấu hình aiguard")?;
+    if engine.is_sensitive_at(&abs.to_string_lossy(), cwd) {
+        return Ok(deny(secret_read_msg(raw)));
+    }
+    Ok(large_read(ti, raw, &abs, engine.cfg.read_outline_lines))
+}
+
+fn secret_read_msg(raw: &str) -> String {
+    format!(
+        "[aiguard secret.read] `{raw}` là file chứa bí mật (.env / khoá / credentials): AI không đọc nội dung. Cần biết có biến / khoá nào thì xem file mẫu (.env.example), `grep -c` / `grep -l`, hoặc hỏi người dùng tên biến."
+    )
+}
+
 /// Read nguyên một file code lớn (không `offset` / `limit`) thì chặn, chỉ cách xem outline rồi đọc
-/// đúng đoạn cần. Đây là để tiết kiệm token, không phải lớp bảo mật: có lỗi gì (không đọc được
-/// cấu hình, file) thì cho đọc.
-fn pre_read(input: &Value, cwd: &Path) -> Option<Value> {
-    let ti = input.get("tool_input")?;
+/// đúng đoạn cần. Để tiết kiệm token, không phải lớp bảo mật: không đọc được file thì cho đọc.
+fn large_read(ti: &Value, raw: &str, abs: &Path, limit: usize) -> Option<Value> {
     if ti.get("offset").is_some_and(|v| !v.is_null())
         || ti.get("limit").is_some_and(|v| !v.is_null())
+        || limit == 0
     {
         return None;
     }
-    let raw = ti.get("file_path").and_then(Value::as_str)?;
-    let abs = resolve(&cwd.join(crate::engine::expand_home(raw)));
     let lang = lang::detect(&abs.to_string_lossy())?;
     if lang.symbols.is_empty() {
         return None;
     }
-    let root = repo_of(&abs)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| cwd.to_path_buf());
-    let limit = crate::config::Config::load(&root).ok()?.read_outline_lines;
-    if limit == 0 {
-        return None;
-    }
-    let bytes = std::fs::read(&abs).ok()?;
+    let bytes = std::fs::read(abs).ok()?;
     let lines = bytecount_lines(&bytes);
     if lines <= limit {
         return None;
@@ -189,6 +401,41 @@ fn pre_read(input: &Value, cwd: &Path) -> Option<Value> {
     deny(format!(
         "[aiguard read.large-file] `{raw}` có {lines} dòng. Đừng đọc cả file: gọi MCP `aiguard_outline` với path này để thấy class / hàm kèm số dòng, rồi Read với `offset` / `limit` quanh đoạn cần (hoặc `aiguard_read_symbol`). Cần cả file thì Read từng đoạn có `offset` / `limit`."
     ))
+}
+
+/// Grep in nội dung (`output_mode: content`) của file bí mật, hoặc lọc theo glob trỏ vào file bí mật.
+/// Chỉ đếm / liệt kê tên file thì cho qua.
+fn pre_grep(input: &Value, cwd: &Path) -> Result<Option<Value>> {
+    let Some(ti) = input.get("tool_input") else {
+        return Ok(None);
+    };
+    if str_field(ti, "output_mode") != "content" {
+        return Ok(None);
+    }
+    let path = match str_field(ti, "path") {
+        "" => cwd.to_path_buf(),
+        p => resolve(&cwd.join(crate::engine::expand_home(p))),
+    };
+    let root = repo_of(&path.join("x"))?.unwrap_or_else(|| cwd.to_path_buf());
+    let engine = Engine::load(&root).context("nạp cấu hình aiguard")?;
+    let mut targets = vec![path.clone()];
+    let glob = str_field(ti, "glob");
+    if !glob.is_empty() {
+        // `{.env,*.yml}` / `.env*`: thử tên file mà glob nhắm tới.
+        let inner = glob.trim_start_matches("**/").trim_matches(['{', '}']);
+        for g in inner.split(',') {
+            targets.push(path.join(g.replace('*', "")));
+            targets.push(path.join(g.replace('*', "x")));
+        }
+    }
+    let hit = targets
+        .iter()
+        .find(|t| engine.is_sensitive_at(&t.to_string_lossy(), cwd));
+    Ok(hit.and_then(|t| {
+        deny(secret_read_msg(
+            &t.strip_prefix(cwd).unwrap_or(t).to_string_lossy(),
+        ))
+    }))
 }
 
 fn bytecount_lines(b: &[u8]) -> usize {
@@ -207,9 +454,27 @@ fn deny(reason: String) -> Option<Value> {
 
 fn pre_bash(engine: &Engine, input: &Value, cwd: &Path) -> Option<Value> {
     let ti = input.get("tool_input").cloned().unwrap_or(Value::Null);
+    let v = check_command(engine, cwd, str_field(&ti, "command"))?;
+    let reason = format!("[aiguard {}] {}", v.id, v.reason);
+    if v.ask {
+        return Some(json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "ask",
+                "permissionDecisionReason": reason,
+            }
+        }));
+    }
+    deny(reason)
+}
+
+/// Kiểm một lệnh shell bằng bash guard với cấu hình của `engine`, chạy ở `cwd` (dùng cho hook và
+/// `aiguard explain`).
+pub fn check_command(engine: &Engine, cwd: &Path, command: &str) -> Option<crate::bash::Verdict> {
     let absolute = |raw: &str, base: &Path| engine.absolute(raw, base);
     let protected = |p: &Path| engine.is_protected_at(&p.to_string_lossy(), cwd);
     let sensitive = |p: &Path| engine.is_sensitive_at(&p.to_string_lossy(), cwd);
+    let quality = |p: &Path| engine.is_quality_config_at(&p.to_string_lossy(), cwd);
     // Chỉ liệt kê khi lệnh xoá / đổi tên / chép đè thư mục (gọi git, tốn vài ms).
     let files = std::cell::OnceCell::new();
     let protected_under = |dir: &Path| -> Vec<std::path::PathBuf> {
@@ -235,20 +500,10 @@ fn pre_bash(engine: &Engine, input: &Value, cwd: &Path) -> Option<Value> {
         absolute: &absolute,
         is_protected: &protected,
         is_sensitive: &sensitive,
+        is_quality_config: &quality,
         protected_under: &protected_under,
     };
-    let v = guard.check(str_field(&ti, "command"))?;
-    let reason = format!("[aiguard {}] {}", v.id, v.reason);
-    if v.ask {
-        return Some(json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "ask",
-                "permissionDecisionReason": reason,
-            }
-        }));
-    }
-    deny(reason)
+    guard.check(command)
 }
 
 /// Số vi phạm in ra tối đa sau một lệnh Bash.
@@ -455,6 +710,15 @@ fn pre_file(engine: &Engine, input: &Value, tool: &str, abs: &Path) -> Result<Op
             "[aiguard secret.write-sensitive] `{raw}` là file chứa bí mật (.env / khoá / credentials). Người dùng tự điền; AI chỉ sửa file mẫu (.env.example...)."
         )));
     }
+    if engine.is_quality_config_at(&raw, &engine.root) {
+        return Ok(Some(json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "ask",
+                "permissionDecisionReason": format!("[aiguard guard.quality-config] {}", crate::bash::quality_config_msg(&raw)),
+            }
+        })));
+    }
     let Some(rel) = engine.relative(&raw) else {
         return Ok(None);
     };
@@ -524,11 +788,9 @@ fn pre_file(engine: &Engine, input: &Value, tool: &str, abs: &Path) -> Result<Op
     if errors.is_empty() {
         // Tạo file code mới: nhắc (không chặn) xem quy ước và code có sẵn. Chỉ là chuỗi, không dựng
         // kho symbol trong hook nên không tốn thời gian.
-        if is_new
-            && tool == "Write"
-            && crate::reuse::indexable(&rel)
-            && !crate::reuse::is_test_path(&rel)
-        {
+        let had_context =
+            !str_field(input, "session_id").is_empty() && session_of(input)?.has_context(abs)?;
+        if is_new && tool == "Write" && is_source(&rel) && !had_context {
             return Ok(Some(json!({
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
@@ -722,12 +984,34 @@ fn stop(cwd: &Path, input: &Value) -> Result<Option<Value>> {
             report::for_agent(&quality)
         ));
     }
+    if !active && let Some(q) = stale_test_question(input)? {
+        parts.push(q);
+    }
     if parts.is_empty() {
         return Ok(None);
     }
     Ok(Some(
         json!({ "decision": "block", "reason": parts.join("\n\n") }),
     ))
+}
+
+/// Code được sửa sau lần chạy test cuối của phiên (hoặc chưa chạy test lần nào): hỏi một lần.
+fn stale_test_question(input: &Value) -> Result<Option<String>> {
+    if str_field(input, "session_id").is_empty() {
+        return Ok(None);
+    }
+    let session = session_of(input)?;
+    let Some(write) = session.stamp_of("write")? else {
+        return Ok(None);
+    };
+    let tested = session.stamp_of("test")?;
+    if tested.is_some_and(|t| t >= write) || !session.once("stale-test")? {
+        return Ok(None);
+    }
+    Ok(Some(match tested {
+        None => "aiguard: phiên này đã sửa code nhưng chưa chạy test nào. Chạy test liên quan tới phần đã sửa (hoặc nói rõ cho người dùng vì sao không chạy được) trước khi báo xong.".into(),
+        Some(_) => "aiguard: code được sửa SAU lần chạy test cuối. Chạy lại test liên quan (hoặc nói rõ cho người dùng vì sao không cần) trước khi báo xong.".into(),
+    }))
 }
 
 /// File ghi vân tay các cảnh báo chất lượng đã hỏi AI.
@@ -1509,6 +1793,147 @@ mod tests {
         // Tắt bằng cấu hình.
         std::fs::write(d.path().join(".aiguard.yml"), "read_outline_lines: 0\n").unwrap();
         assert_eq!(read(json!({"file_path": d.path().join("big.rb")})), "");
+    }
+
+    #[test]
+    fn doc_grep_file_bi_mat_bi_chan() {
+        let d = repo();
+        std::fs::write(d.path().join(".env"), "A=1\n").unwrap();
+        let pre = |tool: &str, args: Value| {
+            run_at(
+                d.path(),
+                Event::PreToolUse,
+                json!({"tool_name": tool, "tool_input": args}),
+            )
+        };
+        let out = pre("Read", json!({"file_path": d.path().join(".env")}));
+        assert!(out.contains("secret.read") && out.contains("deny"), "{out}");
+        // Có offset / limit cũng chặn; file mẫu thì cho.
+        let out = pre(
+            "Read",
+            json!({"file_path": d.path().join(".env"), "offset": 1, "limit": 2}),
+        );
+        assert!(out.contains("secret.read"), "{out}");
+        assert_eq!(
+            pre("Read", json!({"file_path": d.path().join(".env.example")})),
+            ""
+        );
+        let out = pre(
+            "Grep",
+            json!({"pattern": "A", "path": d.path().join(".env"), "output_mode": "content"}),
+        );
+        assert!(out.contains("secret.read"), "{out}");
+        let out = pre(
+            "Grep",
+            json!({"pattern": "A", "glob": ".env*", "output_mode": "content"}),
+        );
+        assert!(out.contains("secret.read"), "{out}");
+        // Chỉ liệt kê file / đếm: cho qua.
+        assert_eq!(
+            pre(
+                "Grep",
+                json!({"pattern": "A", "path": d.path().join(".env"), "output_mode": "files_with_matches"})
+            ),
+            ""
+        );
+        assert_eq!(
+            pre(
+                "Grep",
+                json!({"pattern": "A", "glob": "*.rb", "output_mode": "content"})
+            ),
+            ""
+        );
+        // Monitor chạy lệnh shell: cùng lớp kiểm với Bash.
+        let out = pre("Monitor", json!({"command": "git reset --hard"}));
+        assert!(out.contains("git.reset-hard"), "{out}");
+    }
+
+    #[test]
+    fn chan_lap_lai_va_che_do_khong_hoi() {
+        let d = repo();
+        let bash = |cmd: &str, extra: Value| {
+            let mut input = json!({"tool_name": "Bash", "session_id": "sess-loop", "tool_input": {"command": cmd}});
+            for (k, v) in extra.as_object().unwrap() {
+                input[k] = v.clone();
+            }
+            let out = run_at(d.path(), Event::PreToolUse, input);
+            serde_json::from_str::<Value>(&out).unwrap()["hookSpecificOutput"].clone()
+        };
+        let first = bash("git reset --hard", json!({}));
+        let r = first["permissionDecisionReason"].as_str().unwrap();
+        assert!(r.contains("Không viết lại"), "{r}");
+        bash("git reset --hard HEAD", json!({}));
+        let third = bash("git reset --hard HEAD~1", json!({}));
+        let r = third["permissionDecisionReason"].as_str().unwrap();
+        assert!(r.contains("chặn 3 lần") && r.contains("DỪNG"), "{r}");
+        // `ask` khi không ai trả lời: thành chặn.
+        let ask = bash("git add -A", json!({}));
+        assert_eq!(ask["permissionDecision"], "ask");
+        let denied = bash(
+            "git add -A",
+            json!({"permission_mode": "bypassPermissions"}),
+        );
+        assert_eq!(denied["permissionDecision"], "deny");
+        assert_eq!(rule_of("[aiguard git.add-all] x"), "git.add-all");
+        assert_eq!(rule_of("lỗi"), "aiguard");
+    }
+
+    #[test]
+    fn stop_nhac_chay_test_sau_khi_sua_code() {
+        let d = repo();
+        let sid = "sess-test-stale";
+        let post_write = || {
+            run_at(
+                d.path(),
+                Event::PostToolUse,
+                json!({"tool_name": "Write", "session_id": sid, "tool_input": {"file_path": d.path().join("app/a.rb")}}),
+            )
+        };
+        let stop = || run_at(d.path(), Event::Stop, json!({"session_id": sid}));
+        std::fs::write(d.path().join("app/a.rb"), "def f\n  1\nend\n").unwrap();
+        post_write();
+        let out = stop();
+        assert!(out.contains("chưa chạy test"), "{out}");
+        // Hỏi một lần.
+        assert!(!stop().contains("chưa chạy test"));
+        // Chạy test sau khi sửa: không hỏi.
+        let sid2 = "sess-test-ok";
+        run_at(
+            d.path(),
+            Event::PostToolUse,
+            json!({"tool_name": "Write", "session_id": sid2, "tool_input": {"file_path": d.path().join("app/a.rb")}}),
+        );
+        run_at(
+            d.path(),
+            Event::PreToolUse,
+            json!({"tool_name": "Bash", "session_id": sid2, "tool_input": {"command": "bundle exec rspec spec/a_spec.rb"}}),
+        );
+        let out = run_at(d.path(), Event::Stop, json!({"session_id": sid2}));
+        assert!(!out.contains("test"), "{out}");
+    }
+
+    #[test]
+    fn dau_phien_bao_cau_hinh_noi_long_va_nen_ngu_canh() {
+        let d = repo();
+        std::fs::write(
+            d.path().join(".aiguard.yml"),
+            "bash_guard: {enabled: false}\n",
+        )
+        .unwrap();
+        let out = run_at(d.path(), Event::SessionStart, json!({"source": "compact"}));
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert!(
+            v["systemMessage"]
+                .as_str()
+                .unwrap()
+                .contains("bash_guard.enabled = false")
+        );
+        assert!(
+            v["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .contains("full: true")
+        );
     }
 
     #[test]

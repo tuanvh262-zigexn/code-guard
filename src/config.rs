@@ -67,7 +67,21 @@ pub struct Config {
     pub duplicate: DuplicateConfig,
     /// Hàm / class / hằng mới thêm mà không chỗ nào dùng.
     pub deadcode: DeadcodeConfig,
+    /// Regex nhận ra lệnh chạy test của dự án (thêm vào danh sách mặc định). Hook Stop hỏi lại khi
+    /// code được sửa sau lần chạy test cuối của phiên.
+    pub test_commands: Vec<String>,
 }
+
+/// Lệnh chạy test thường gặp (so với cả lệnh Bash).
+pub const DEFAULT_TEST_COMMANDS: &[&str] = &[
+    r"\b(rspec|pytest|jest|vitest|phpunit|minitest|mocha|ava|karma)\b",
+    r"\bcargo\s+(test|nextest)\b",
+    r"\bgo\s+test\b",
+    r"\b(npm|yarn|pnpm|bun)\s+(run\s+)?test\b",
+    r"\b(rails|rake|mix|dotnet|gradle|mvn)\s+test\b",
+    r"\brake\s+spec\b",
+    r"\bpython[0-9.]*\s+-m\s+(pytest|unittest)\b",
+];
 
 /// Ngưỡng độ phức tạp của một hàm. Vượt ngưỡng chỉ bị báo khi hàm mới, hoặc số đo tăng so với bản
 /// trước (hàm cũ đã lớn mà không bị làm tệ hơn thì không báo).
@@ -401,6 +415,66 @@ pub struct DenyRule {
     pub message: String,
 }
 
+/// File chứa bí mật luôn được coi là nhạy cảm, cộng thêm vào `sensitive_paths` của dự án (cấu hình
+/// không bỏ được): credentials của cloud / registry / git ở thư mục home, khoá riêng, két mật khẩu.
+pub const CORE_SENSITIVE: &[&str] = &[
+    "**/.env",
+    "**/.env.*",
+    "**/*.pem",
+    "**/*.key",
+    "**/*.p12",
+    "**/*.pfx",
+    "**/id_rsa*",
+    "**/id_dsa*",
+    "**/id_ecdsa*",
+    "**/id_ed25519*",
+    "**/*_rsa",
+    "**/*_ed25519",
+    "**/*_ecdsa",
+    "**/.aws/credentials",
+    "**/.aws/sso/cache/**",
+    "**/.aws/cli/cache/**",
+    "**/.config/gcloud/**",
+    "**/.gcp/**",
+    "**/.kube/config*",
+    "**/.docker/config.json",
+    "**/.config/gh/hosts.yml",
+    "**/.npmrc",
+    "**/.pypirc",
+    "**/.git-credentials",
+    "**/.netrc",
+    "**/.pgpass",
+    "**/.my.cnf",
+    "**/*.ovpn",
+    "**/*.kdbx",
+    "**/.claude/.credentials.json",
+    "**/.codex/auth.json",
+];
+
+/// Cấu hình lint / test / CI: AI sửa thì hỏi người dùng (hay bị nới để lỗi "biến mất").
+pub const QUALITY_CONFIG: &[&str] = &[
+    "**/.rubocop*.yml",
+    "**/.eslintrc*",
+    "**/eslint.config.*",
+    "**/.github/workflows/**",
+    "**/.gitlab-ci.yml",
+    "**/.circleci/**",
+    "**/jest.config.*",
+    "**/vitest.config.*",
+    "**/.rspec",
+    "**/.simplecov",
+    "**/phpunit.xml*",
+    "**/pytest.ini",
+    "**/.golangci.y*ml",
+    "**/.prettierrc*",
+    "**/.stylelintrc*",
+    "**/biome.json",
+    "**/Jenkinsfile",
+    "**/bitbucket-pipelines.yml",
+    "**/clippy.toml",
+    "**/rustfmt.toml",
+];
+
 /// File AI không được sửa, mặc định (cấu hình guard / hook / MCP).
 const PROTECTED_PATHS: &[&str] = &[
     "**/.aiguard.yml",
@@ -473,6 +547,8 @@ impl Default for Config {
                 "**/*.template",
                 "**/*.dist",
                 "**/*.pub",
+                "**/*.tpl",
+                "**/*.defaults",
             ]
             .map(String::from)
             .to_vec(),
@@ -490,6 +566,7 @@ impl Default for Config {
             complexity: ComplexityConfig::default(),
             duplicate: DuplicateConfig::default(),
             deadcode: DeadcodeConfig::default(),
+            test_commands: Vec::new(),
         }
     }
 }

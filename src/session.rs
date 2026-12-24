@@ -111,6 +111,73 @@ impl Session {
         }
     }
 
+    /// Tăng và trả số lần luật `rule` đã chặn trong phiên (để nhận ra AI cứ thử lách).
+    pub fn count_deny(&self, rule: &str) -> Result<usize> {
+        let path = self.dir.join("denies");
+        let text = crate::git::read_state(&path)?.unwrap_or_default();
+        let mut n = 1;
+        let mut out = String::new();
+        for line in text.lines() {
+            match line.rsplit_once(' ') {
+                Some((id, c)) if id == rule => n = c.parse::<usize>().unwrap_or(0) + 1,
+                _ => {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+        out.push_str(&format!("{rule} {n}\n"));
+        crate::git::write_state(&path, &out)?;
+        Ok(n)
+    }
+
+    /// Ghi mốc (giây từ epoch) của sự kiện `name` (`test`: lần chạy test cuối, `write`: lần ghi code
+    /// cuối).
+    pub fn stamp(&self, name: &str) -> Result<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        crate::git::write_state(&self.dir.join(format!("at-{name}")), &now.to_string())
+    }
+
+    /// Mốc của sự kiện `name`; chưa có thì `None`.
+    pub fn stamp_of(&self, name: &str) -> Result<Option<u64>> {
+        Ok(
+            crate::git::read_state(&self.dir.join(format!("at-{name}")))?
+                .and_then(|t| t.trim().parse().ok()),
+        )
+    }
+
+    /// Đánh dấu một việc chỉ làm một lần trong phiên; trả `true` nếu đây là lần đầu.
+    pub fn once(&self, name: &str) -> Result<bool> {
+        let path = self.dir.join(format!("once-{name}"));
+        if crate::git::read_state(&path)?.is_some() {
+            return Ok(false);
+        }
+        crate::git::write_state(&path, "1")?;
+        Ok(true)
+    }
+
+    /// Ghi đường dẫn đã gọi `aiguard_context`.
+    pub fn record_context(&self, path: &Path) -> Result<()> {
+        let file = self.dir.join("context");
+        let mut text = crate::git::read_state(&file)?.unwrap_or_default();
+        let s = path.to_string_lossy();
+        if s.contains('\n') || text.lines().any(|l| l == s) {
+            return Ok(());
+        }
+        text.push_str(&s);
+        text.push('\n');
+        crate::git::write_state(&file, &text)
+    }
+
+    /// Đã gọi `aiguard_context` cho `path` trong phiên chưa.
+    pub fn has_context(&self, path: &Path) -> Result<bool> {
+        let s = path.to_string_lossy();
+        Ok(crate::git::read_state(&self.dir.join("context"))?
+            .is_some_and(|t| t.lines().any(|l| l == s)))
+    }
+
     /// Ghi mốc bắt đầu lệnh Bash `tool_use_id` (nano giây từ epoch) và các repo lúc đó.
     pub fn mark_bash(&self, tool_use_id: &str, start: u128, roots: &[PathBuf]) -> Result<()> {
         let id = safe_id(tool_use_id)

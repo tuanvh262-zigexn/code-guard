@@ -525,7 +525,7 @@ fn setup_refresh_chi_lam_moi_phan_da_cai() {
     );
     assert_eq!(
         s["hooks"]["PreToolUse"][0]["matcher"],
-        "Bash|Read|Write|Edit|MultiEdit|NotebookEdit"
+        "Bash|Monitor|Read|Grep|Write|Edit|MultiEdit|NotebookEdit|mcp__aiguard__.*"
     );
     assert_eq!(s["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
 }

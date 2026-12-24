@@ -119,14 +119,14 @@ pub fn merge_ask_permissions(settings: &mut Value) -> Result<bool> {
     Ok(changed)
 }
 
+/// Tool mà hook PreToolUse của aiguard phải bắt (doctor kiểm theo danh sách này).
+pub const PRE_MATCHER: &str =
+    "Bash|Monitor|Read|Grep|Write|Edit|MultiEdit|NotebookEdit|mcp__aiguard__.*";
+
 /// Hook của aiguard: (sự kiện, matcher, đối số sau tên chương trình).
-const HOOKS: &[(&str, Option<&str>, &str)] = &[
+pub const HOOKS: &[(&str, Option<&str>, &str)] = &[
     ("SessionStart", None, "hook session-start"),
-    (
-        "PreToolUse",
-        Some("Bash|Read|Write|Edit|MultiEdit|NotebookEdit"),
-        "hook pre-tool-use",
-    ),
+    ("PreToolUse", Some(PRE_MATCHER), "hook pre-tool-use"),
     (
         "PostToolUse",
         Some("Bash|Write|Edit|MultiEdit|NotebookEdit"),
@@ -1014,17 +1014,11 @@ mod tests {
         assert_eq!(s["model"], "x");
         assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 2);
         assert_eq!(s["hooks"]["Stop"][1]["hooks"][0]["timeout"], 600);
-        assert_eq!(
-            s["hooks"]["PreToolUse"][0]["matcher"],
-            "Bash|Read|Write|Edit|MultiEdit|NotebookEdit"
-        );
+        assert_eq!(s["hooks"]["PreToolUse"][0]["matcher"], PRE_MATCHER);
         // Bản cũ thiếu Read trong matcher: cập nhật.
         s["hooks"]["PreToolUse"][0]["matcher"] = json!("Bash|Write|Edit|MultiEdit|NotebookEdit");
         assert!(merge_claude_hooks(&mut s, "aiguard").unwrap());
-        assert_eq!(
-            s["hooks"]["PreToolUse"][0]["matcher"],
-            "Bash|Read|Write|Edit|MultiEdit|NotebookEdit"
-        );
+        assert_eq!(s["hooks"]["PreToolUse"][0]["matcher"], PRE_MATCHER);
         // Cài lại ở chỗ khác: cập nhật đường dẫn, không thêm hook thứ hai.
         assert!(merge_claude_hooks(&mut s, "/opt/my tools/aiguard").unwrap());
         assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 2);

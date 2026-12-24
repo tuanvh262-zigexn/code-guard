@@ -3,6 +3,8 @@ mod baseline;
 mod bash;
 mod config;
 mod context;
+mod decision;
+mod doctor;
 mod engine;
 mod finding;
 mod git;
@@ -71,6 +73,20 @@ enum Cmd {
         /// Chỉ kiểm tra có bản mới không.
         #[arg(long)]
         check: bool,
+    },
+    /// Giải thích guard xử lý một lệnh shell thế nào (chặn / hỏi / cho qua, luật nào) ở thư mục
+    /// hiện tại.
+    Explain {
+        /// Lệnh shell, ví dụ `aiguard explain "git reset --hard"`.
+        command: String,
+    },
+    /// Kiểm cài đặt: hook đủ tool, không trùng, MCP, cấu hình đọc được, guard chặn đúng.
+    Doctor,
+    /// Thống kê các lần guard chặn / hỏi gần đây theo luật.
+    Stats {
+        /// Số ngày gần nhất.
+        #[arg(long, default_value_t = 7)]
+        days: u64,
     },
     /// Tạo .aiguard.yml, luật dự án, cắm hook + MCP vào Claude Code.
     Init {
@@ -270,6 +286,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
             );
         }
         return Ok(ExitCode::SUCCESS);
+    }
+
+    if let Cmd::Stats { days } = cli.cmd {
+        print!("{}", decision::stats(days)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Cmd::Doctor = cli.cmd {
+        let (report, ok) = doctor::run()?;
+        print!("{report}");
+        return Ok(if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
     }
 
     if let Cmd::Update { check } = cli.cmd {
@@ -531,7 +561,24 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("{}", context::context_text(&engine, &mut reg, &rel, want)?);
         }
         Cmd::Serve => mcp::serve(&root)?,
-        Cmd::Hook { .. } | Cmd::Setup { .. } | Cmd::Update { .. } => {
+        Cmd::Explain { command } => {
+            let engine = Engine::load(&root)?;
+            let cwd = std::env::current_dir()?;
+            match hook::check_command(&engine, &cwd, &command) {
+                Some(v) => println!(
+                    "{}: [{}] {}",
+                    if v.ask { "HỎI" } else { "CHẶN" },
+                    v.id,
+                    v.reason
+                ),
+                None => println!("CHO QUA: bash guard không chặn / hỏi lệnh này."),
+            }
+        }
+        Cmd::Hook { .. }
+        | Cmd::Setup { .. }
+        | Cmd::Update { .. }
+        | Cmd::Stats { .. }
+        | Cmd::Doctor => {
             unreachable!("đã xử lý ở trên")
         }
     }
