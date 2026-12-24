@@ -15,6 +15,10 @@ src/
   git.rs         file đã đổi / đã stage (nhận đổi tên), đọc nội dung hàng loạt bằng `cat-file --batch`
   hook.rs        hook Claude Code: PreToolUse / PostToolUse / Stop
   bash.rs        chặn lệnh shell nguy hiểm (phân tích token)
+  bash/extra.rs  lệnh chạy nơi khác (ssh, docker / kubectl exec, script, code inline), đọc file bí mật, xoá dữ liệu
+  session.rs     trạng thái theo phiên (file đã ghi, mốc ghi / test, đếm lần chặn, việc chỉ làm một lần)
+  decision.rs    nhật ký chặn / hỏi (JSONL, che bí mật) + `aiguard stats`
+  doctor.rs      `aiguard doctor`: kiểm hook / MCP / cấu hình, tự thử guard
   mcp.rs         MCP server stdio: tool guard + tool đọc tiết kiệm token (outline, read_symbol, references, search,
                  find_reuse, context); mỗi tool có `annotations` (chỉ promote_rule là tool ghi)
   reuse.rs       kho symbol của repo (cache .git/aiguard-symbols), xếp hạng tìm code có sẵn, reuse_roots / golden_examples
@@ -444,6 +448,62 @@ Program.cs, 1 `Assert.True(true)`); trước khi sửa bắt nhầm là 30 (Dapp
 class Tailwind `truncate` là TRUNCATE. Module `rust` trên chính repo này (edition 2024, Rust 1.89): 0 error ngoài một
 chuỗi trong test; `.unwrap()` từ 326 xuống 37 cảnh báo nhờ coi phần `#[cfg(test)]` là test.
 
+## Lớp chắn thêm ở 0.6.0 (học từ dcg, cc-safety-net, claude-code-guardrails, guardrails-skill)
+
+**Lệnh chạy nơi khác.** `ssh host 'cmd'` (và heredoc vào `ssh host bash`), `docker / podman exec|run`,
+`docker compose exec|run`, `kubectl / oc exec -- cmd`: lệnh bên trong được kiểm như lệnh thường, lý do ghi
+"(chạy trên máy X qua ssh)" / "(chạy trong container X)". Ở máy / container khác không biết thư mục hiện tại nên
+các luật dựa vào đường dẫn (đích không giải được, `rm -r` ngoài dự án, file bảo vệ / bí mật) chuyển từ chặn sang hỏi.
+Lồng quá 4 lớp thì chặn (`shell.nested`).
+
+**Script và code inline.** `bash x.sh`, `./x.sh`, `source x.sh`: đọc file (một file, dưới 512 KB) và kiểm từng
+lệnh; luật bảo vệ guard và câu hỏi giữ nguyên, các chặn khác thành hỏi (script có thể `cd` đi nơi khác).
+`python -c` / `ruby -e` / `node -e`...: lấy chuỗi lệnh trong `os.system`, `subprocess.run([...])`, `system`,
+backtick, `exec`... rồi kiểm như lệnh shell.
+
+**Bí mật.** `CORE_SENSITIVE` (env, khoá, credentials của AWS / GCP / kube / docker / gh / npm / pypi / netrc /
+pgpass / mysql / Claude / Codex) luôn được cộng vào `sensitive_paths`. Đọc nội dung (`cat`, `grep` in dòng, `jq`,
+`diff`..., tool Read, Grep `output_mode: content`) bị chặn `secret.read`; `grep -c` / `-l` / `-q`, file
+`*.example` / `*.sample` / `*.tpl` cho qua. `docker compose config` (in env đã nội suy) cũng bị chặn.
+
+**Xoá dữ liệu.** Khi có client DB (mysql, psql, sqlite3, redis-cli, mongosh, rails db / runner...): `DROP`,
+`TRUNCATE`, `FLUSHALL`, `FLUSHDB`, `dropDatabase()` chặn `db.drop`; `DELETE FROM` / `UPDATE ... SET` không `WHERE`
+chặn `db.delete-all` (xét từng câu tách theo `;`, cả SQL đưa qua stdin / heredoc). Volume docker
+(`compose down -v`, `volume rm|prune`, `system prune --volumes`) hỏi người dùng.
+
+**Mất code chưa commit.** `git add -A` / `.` / `-u` và `git commit -a` hỏi (dễ gom file rác / bí mật). `rm -r dir`
+trong dự án mà `git status` thấy file sửa / mới chưa commit (không tính file bị gitignore) thì hỏi; git lỗi cũng hỏi.
+Ghi tay vào `.git/HEAD`, `index`, `refs/`, `objects/`, `config`, `packed-refs` chặn `git.internal-write`.
+`pkill` / `killall` hỏi (`proc.kill-by-name`).
+
+**Cấu hình chất lượng.** Sửa `.rubocop*.yml`, eslint, `.github/workflows/**`, jest / vitest, `.rspec`,
+`.golangci.yml`, `clippy.toml`... (Write / Edit hoặc ghi qua shell) hỏi người dùng (`guard.quality-config`): AI hay
+nới luật cho qua thay vì sửa code.
+
+**allow theo lệnh con.** `bash_guard.allow` so với từng lệnh con, không so cả câu: `lệnh-được-phép && git reset
+--hard` vẫn bị chặn. Luật `guard.*` và `secret.*` không bao giờ được allow.
+
+**Quyết định cuối ở hook** (`finalize_pre`):
+- chế độ `bypassPermissions` / `dontAsk` không có người trả lời: `ask` thành `deny`;
+- mỗi lần chặn kèm câu "không viết lại / bọc / tách lệnh để lách guard";
+- cùng một luật chặn từ lần thứ 3 trong phiên: yêu cầu AI dừng, báo người dùng (circuit breaker, đếm ở
+  `sessions/<id>/denies`);
+- ghi nhật ký `~/.local/state/aiguard/decisions.jsonl` (`$XDG_STATE_HOME`): giá trị sau `password=` / `token:` /
+  `Bearer`, chuỗi ngẫu nhiên ≥ 32 ký tự bị che, cắt 300 ký tự; quá 5 MB thì xoay sang `.1`. Ghi lỗi thì bỏ qua (chỉ
+  để thống kê, không đổi quyết định).
+
+**Monitor** chạy lệnh shell nên đi qua bash guard như Bash. Matcher PreToolUse:
+`Bash|Monitor|Read|Grep|Write|Edit|MultiEdit|NotebookEdit|mcp__aiguard__.*`; `aiguard setup` / `update` cập nhật.
+
+**Theo phiên.** Gọi `aiguard_context` cho một file thì tạo file đó không nhắc lại. Ghi file code (không phải test)
+đóng mốc `write`; lệnh Bash khớp lệnh test (mặc định + `test_commands`) đóng mốc `test`; Stop thấy `write` mới hơn
+`test` (hoặc chưa test) thì hỏi một lần. SessionStart sau khi nén ngữ cảnh (`source: compact`) nhắc gọi lại
+`aiguard_rules` với `full: true`; `.aiguard.yml` tắt bash guard / bỏ file bảo vệ mặc định / có `allow` thì cảnh
+báo cả AI và người dùng (`systemMessage`).
+
+**Checkpoint review mới.** `review.bugfix-siblings` (nhánh fix/: grep lỗi cùng mẫu, cân nhắc `promote_rule`),
+`review.new-unit-wiring` (class job / worker / mailer / handler mới: đã có chỗ gọi, cấu hình đi kèm chưa).
+
 ## Giới hạn hiện tại
 
 - Luật regex so từng dòng; không hiểu comment nhiều dòng (`/* */`, `=begin`) và chuỗi nhiều dòng.
@@ -470,7 +530,8 @@ chuỗi trong test; `.unwrap()` từ 326 xuống 37 cảnh báo nhờ coi phần
 - Ước lượng thận trọng: `for` lấy danh sách từ `$(...)` / glob / quá 200 giá trị thì biến vòng lặp là "không biết"; `cd` trong `if` / `case` / vòng lặp làm thư mục hiện tại thành "không biết"; tải cả thư mục
   lên storage (`aws s3 sync`, `gsutil cp -r`) chỉ xét file bí mật ở cấp đầu của thư mục đó.
 - Chưa xử lý: alias / hàm shell, `rsync --delete`, giải nén (`tar x`, `unzip`) đè file, ghi bằng chương trình tự
-  viết rồi chạy (`python x.py`, `make`).
+  viết rồi chạy (`python x.py`, `make`). Script shell chỉ đọc một cấp (script gọi script khác qua biến thì không
+  theo được); lệnh qua `ssh` / container chạy với cwd không biết nên nhiều chặn thành hỏi.
 - Code chạy bằng trình thông dịch (`python -c`, `ruby -e`, heredoc) chỉ được dò theo chữ: xoá cả thư mục, hoặc tên
   file được bảo vệ đi kèm thao tác ghi. Ghép chuỗi (`'.code' + 'guard.yml'`) qua được. Lớp sau cùng là Stop /
   pre-commit / CI: vi phạm trong nội dung vẫn bị bắt, file cấu hình guard đổi hiện trong `git diff`.

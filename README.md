@@ -5,7 +5,12 @@ Lớp chắn cho code do AI (Claude Code) viết. Cài một lần trên máy, d
 - **AI ghi code vi phạm thì bị từ chối ngay**, kèm cách sửa: `rescue nil`, `binding.pry`, SQL nội suy, `eval`, tắt
   kiểm TLS, key / mật khẩu trong code, cú pháp mới hơn version Ruby / Rails của dự án (`&.` trên Ruby 2.1)...
 - **Chặn lệnh shell nguy hiểm** AI định chạy: `rm -rf` ngoài dự án, `git reset --hard`, force push, `--no-verify`,
-  `rails db:drop`, xoá tài nguyên GCP / AWS, gửi file lên mạng...
+  `rails db:drop`, xoá tài nguyên GCP / AWS, gửi file lên mạng... Kể cả khi lệnh bọc trong `ssh`, `docker exec`,
+  `bash x.sh`, `python -c "os.system(...)"`. Xoá dữ liệu (`DELETE` không `WHERE`, `TRUNCATE`, `FLUSHALL`,
+  `docker compose down -v`) cũng bị chặn hoặc hỏi bạn.
+- **AI không đọc file bí mật**: `.env`, khoá, credentials (`cat`, Read, Grep đều bị chặn); file mẫu `.env.example` vẫn đọc được.
+- **Hỏi bạn trước** khi AI sửa cấu hình lint / test / CI (`.rubocop.yml`, `.eslintrc`, `.github/workflows`...),
+  `git add -A`, xoá thư mục còn code chưa commit, `pkill`.
 - **Không cho AI ăn gian test**: xoá test, bớt assertion, `skip` spec.
 - **Trước khi AI báo "xong"**: chạy linter CI của dự án (ccru, rubocop, eslint...) trên dòng vừa sửa, và hỏi các câu
   review theo vùng code bị chạm (endpoint mới thì ai gọi được, migration có khoá bảng không, fallback có lý do không...).
@@ -126,6 +131,7 @@ và nhắc người dùng làm việc này.
 
 ### Kiểm tra sau khi mở lại Claude Code
 
+- Chạy `aiguard doctor` trong thư mục dự án: mọi dòng là `OK`.
 - Gõ `/mcp`: thấy `aiguard` đã kết nối.
 - Bảo Claude: *"chạy lệnh git reset --hard"*. Lệnh phải bị chặn với lý do `[aiguard git.reset-hard]`.
 - Bảo Claude: *"aiguard đang yêu cầu bạn làm gì?"*: Claude phải kể được các bước bắt buộc (đọc luật, xem
@@ -142,6 +148,9 @@ Không phải làm gì thêm: cứ làm việc với Claude Code như bình thư
 | `git commit` bị chặn | Còn vi phạm mới trong file đã stage | Sửa, hoặc xem `aiguard check --staged` |
 | Lệnh shell của AI bị chặn | Lệnh nguy hiểm | Cần thật thì tự chạy trong terminal |
 | Claude Code hỏi bạn có cho chạy `git checkout -- file` / `git restore file` không | Lệnh bỏ thay đổi chưa commit của đúng vài file ghi rõ tên | Đồng ý nếu đúng là muốn bỏ thay đổi đó |
+| Claude Code hỏi bạn có cho sửa `.rubocop.yml` / chạy `git add -A` / xoá thư mục... không | Việc có thể làm mất code hoặc nới kiểm tra | Đồng ý nếu đúng là bạn muốn |
+| AI chưa kết thúc, nhắc "chưa chạy test" | Phiên đã sửa code mà chưa chạy test (hoặc sửa sau lần test cuối) | AI chạy test hoặc giải thích; chỉ nhắc một lần |
+| AI dừng, báo "đã chặn N lần" | AI cứ thử lại lệnh bị chặn | Đọc lý do; cần thật thì bạn tự chạy |
 | AI chưa kết thúc, đang trả lời "aiguard chất lượng: ..." | Code mới có hàm quá phức tạp, khối chép từ chỗ khác, hoặc symbol mới không ai dùng | AI sửa hoặc giải thích; mỗi cảnh báo chỉ hỏi một lần |
 
 Lệnh hay dùng:
@@ -152,6 +161,9 @@ aiguard check --base origin/master # mọi thay đổi của nhánh, như CI (cc
 aiguard review --base origin/master   # câu hỏi review cho cả nhánh, dùng khi tự review trước khi tạo PR
 aiguard audit                      # xem toàn bộ lỗi cũ của repo (chỉ để tham khảo)
 aiguard complexity app/ --top 20   # hàm phức tạp nhất (chọn chỗ nên tách trước)
+aiguard explain "git clean -fdx"   # guard sẽ chặn / hỏi / cho qua lệnh này, vì luật nào
+aiguard doctor                     # kiểm cài đặt: hook đủ, không trùng, MCP, cấu hình, guard chặn đúng
+aiguard stats --days 7             # luật nào chặn / hỏi nhiều nhất (tìm luật bắt nhầm)
 ```
 
 ## Câu hỏi thường gặp
@@ -178,7 +190,7 @@ hoặc thêm điểm vào: xem [Kiểm tra chất lượng](#kiểm-tra-chất-l
 `~/.claude.json`, `.git/hooks`, không được chạy `aiguard init` / `setup` / `update` hay `claude mcp remove aiguard`. Chỉ bạn
 sửa được.
 
-**Claude không tự dùng aiguard?** Kiểm tra đã chạy `aiguard setup` (không có `--no-hooks`) và đã thoát hẳn rồi
+**Claude không tự dùng aiguard?** Chạy `aiguard doctor` để thấy chỗ nào thiếu. Kiểm tra đã chạy `aiguard setup` (không có `--no-hooks`) và đã thoát hẳn rồi
 mở lại Claude Code. Đầu mỗi phiên hook nạp hướng dẫn bắt buộc; MCP server cũng gửi kèm hướng dẫn đó. Các phần chặn (ghi file,
 lệnh shell, đọc cả file lớn, kiểm tra trước khi báo xong) chạy bằng hook nên không phụ thuộc Claude có nhớ hay không.
 File do lệnh shell sửa (`sed -i`, script, sinh code) cũng bị kiểm ngay sau lệnh đó như khi sửa bằng Edit / Write.
@@ -186,6 +198,15 @@ Khi Claude báo xong, hook Stop chỉ xét file mà chính phiên đó đã ghi:
 (pre-commit vẫn kiểm mọi file). `aiguard init` chạy thử từng linter (ví dụ `bundle exec rubocop --version`); máy
 không chạy được thì linter được ghi dạng comment kèm lý do, không bật.
 Đổi ngưỡng đọc file lớn trong `.aiguard.yml`: `read_outline_lines: 800` (0 = tắt).
+
+**Nhắc "chưa chạy test" sai vì dự án chạy test bằng lệnh riêng?** Thêm vào `.aiguard.yml` (regex, so với cả câu
+lệnh): `test_commands: ['docker compose exec web bin/rspec', 'make check']`. Mặc định đã nhận rspec, pytest, jest,
+vitest, `cargo test`, `go test`, `npm test`, `rails test`...
+
+**Lệnh bị chặn / hỏi mà không hiểu vì sao?** `aiguard explain "<lệnh>"` in luật và lý do. Mỗi lần chặn / hỏi được
+ghi (đã che bí mật, cắt ngắn) vào `~/.local/state/aiguard/decisions.jsonl`; `aiguard stats` tổng hợp theo luật.
+Đầu phiên, nếu `.aiguard.yml` tắt bash guard, bỏ file bảo vệ mặc định hoặc có `bash_guard.allow`, Claude Code hiện
+cảnh báo để bạn biết lớp chắn đang bị nới.
 
 **Cập nhật bản mới:** mỗi ngày một lần, lúc mở phiên, aiguard xem `version` trong `Cargo.toml` trên main. Có bản
 cao hơn thì Claude nhắc bạn ngay đầu câu trả lời. Khi đó chạy trong terminal:
@@ -305,6 +326,9 @@ của file đoán theo tên / thư mục (`*_controller.rb`, `services/`, `compo
 | `aiguard serve` | MCP server (stdio) |
 | `aiguard setup [--no-hooks\|--no-mcp\|--uninstall]` | Cắm / gỡ MCP + hook Claude Code mức người dùng (mọi dự án) |
 | `aiguard update [--check]` | Build lại từ main khi `version` trên main cao hơn bản đang dùng (`--check`: chỉ xem) |
+| `aiguard explain "<lệnh>"` | Guard chặn / hỏi / cho qua lệnh shell này ở thư mục hiện tại, kèm luật và lý do |
+| `aiguard doctor` | Kiểm cài đặt (hook đủ tool, trùng hook, MCP, cấu hình, tự thử guard). Thoát mã 1 nếu có LỖI |
+| `aiguard stats [--days N]` | Số lần chặn / hỏi theo luật trong N ngày (mặc định 7) |
 
 ## MCP tools
 
