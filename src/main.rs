@@ -600,7 +600,19 @@ pub fn review_text(engine: &Engine, base: Option<&str>) -> anyhow::Result<String
         None => engine.review_changes_worktree()?,
     };
     let hits = engine.review_hits(&changes);
-    Ok(if hits.is_empty() {
+    // Có `base` thì chỉ so các commit: thay đổi chưa commit không nằm trong danh sách này.
+    let pending = match base {
+        Some(_) => git::changed_files(&engine.root)?.len(),
+        None => 0,
+    };
+    let note = if pending > 0 {
+        format!(
+            "\nLưu ý: {pending} file có thay đổi CHƯA commit không được xét ở đây (chỉ so commit với `base`). Gọi thêm `aiguard_review` không có `base` để xem phần đó."
+        )
+    } else {
+        String::new()
+    };
+    let text = if hits.is_empty() {
         format!(
             "{} file đổi, không chạm vùng nào cần câu hỏi review.",
             changes.len()
@@ -611,5 +623,6 @@ pub fn review_text(engine: &Engine, base: Option<&str>) -> anyhow::Result<String
             changes.len(),
             review::report(&hits)
         )
-    })
+    };
+    Ok(text + &note)
 }

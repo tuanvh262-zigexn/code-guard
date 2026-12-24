@@ -352,11 +352,12 @@ rules:
     exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**', '**/fixtures/**']
     pattern: '(?i)\bUPDATE\s+[`"\w.]+\s+SET\b'
     not_pattern: '(?i)\bWHERE\b'
-    message: UPDATE không có WHERE trên cùng dòng (sửa toàn bộ bảng nếu thật sự thiếu).
-    fix: Thêm điều kiện WHERE; câu SQL nhiều dòng thì đặt WHERE rõ ràng và cập nhật theo lô.
+    not_after: '(?i)\bWHERE\b'
+    message: UPDATE không có WHERE (cùng dòng hoặc vài dòng ngay dưới) sửa toàn bộ bảng.
+    fix: Thêm điều kiện WHERE và cập nhật theo lô.
     examples:
-      bad: ['execute("UPDATE users SET point = 0")']
-      good: ['execute("UPDATE users SET point = 0 WHERE id = ?", id)']
+      bad: ['execute("UPDATE users SET point = 0")', "  UPDATE users SET point = 0\nSQL\nlog(\"where\")"]
+      good: ['execute("UPDATE users SET point = 0 WHERE id = ?", id)', "UPDATE cars SET a = 1\n  WHERE id = 3"]
 
   - id: universal.db.alter-table
     severity: warning

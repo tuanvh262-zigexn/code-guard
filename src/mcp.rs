@@ -52,7 +52,8 @@ fn tool_defs() -> Value {
             "description": "Liệt kê luật aiguard áp cho một file (hoặc một ngôn ngữ). Gọi TRƯỚC khi viết code để biết điều cấm và cách viết đúng.",
             "inputSchema": {"type": "object", "properties": {
                 "path": {"type": "string", "description": "Đường dẫn file sắp sửa/tạo (tương đối từ gốc repo hoặc tuyệt đối)."},
-                "language": {"type": "string", "description": "Id ngôn ngữ (ruby, typescript, python...) nếu chưa có file."}
+                "language": {"type": "string", "description": "Id ngôn ngữ (ruby, typescript, python...) nếu chưa có file."},
+                "full": {"type": "boolean", "description": "Gửi lại đủ nội dung cả luật đã gửi trước trong phiên (subagent, sau khi hội thoại được tóm tắt)."}
             }}
         },
         {
@@ -187,6 +188,14 @@ fn str_arg(a: &Value, key: &str) -> Result<Option<String>> {
     }
 }
 
+fn bool_arg(a: &Value, key: &str) -> Result<bool> {
+    match a.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => bail!("`{key}` phải là true/false"),
+    }
+}
+
 fn required(a: &Value, key: &str) -> Result<String> {
     str_arg(a, key)?
         .filter(|s| !s.is_empty())
@@ -250,6 +259,8 @@ pub struct Server {
     cache: HashMap<PathBuf, (Stamp, Engine)>,
     /// Kho symbol theo từng repo, giữ trong bộ nhớ giữa các lần gọi (làm mới theo mtime file).
     registries: HashMap<PathBuf, crate::reuse::Registry>,
+    /// Id luật `aiguard_rules` đã gửi trong phiên (theo repo): lần gọi sau chỉ gửi luật mới.
+    sent_rules: HashMap<PathBuf, std::collections::HashSet<String>>,
 }
 
 impl Server {
@@ -258,12 +269,14 @@ impl Server {
             root: root.to_path_buf(),
             cache: HashMap::new(),
             registries: HashMap::new(),
+            sent_rules: HashMap::new(),
         }
     }
 
     /// Repo chứa đường dẫn mà tool nhắc tới (`path`, hoặc `repo` cho tool không có `path`);
     /// không nhắc tới đường dẫn nào thì là thư mục Claude chạy.
     fn root_for(&self, a: &Value) -> Result<PathBuf> {
+        let base = self.base_for(a)?;
         let raw = match str_arg(a, "path")? {
             Some(p) if !p.is_empty() => p,
             _ => match str_arg(a, "repo")? {
@@ -272,7 +285,7 @@ impl Server {
             },
         };
         let raw = crate::engine::expand_home(&raw);
-        let abs = crate::engine::resolve(&self.root.join(raw));
+        let abs = crate::engine::resolve(&base.join(raw));
         // Đường dẫn có thể chưa tồn tại (file sắp tạo): lấy thư mục gần nhất có thật.
         let mut dir = Some(abs.as_path());
         while let Some(d) = dir {
@@ -282,6 +295,29 @@ impl Server {
             dir = d.parent();
         }
         Ok(self.root.clone())
+    }
+
+    /// Thư mục để tính `path` tương đối: thư mục Claude chạy; có `repo` mà `path` không có ở thư mục
+    /// Claude chạy thì tính từ gốc repo đó (`repo: ~/w/usedcar`, `path: app/models`).
+    fn base_for(&self, a: &Value) -> Result<PathBuf> {
+        let (Some(path), Some(repo)) = (str_arg(a, "path")?, str_arg(a, "repo")?) else {
+            return Ok(self.root.clone());
+        };
+        let path = crate::engine::expand_home(&path);
+        if path.is_empty()
+            || repo.is_empty()
+            || Path::new(&path).is_absolute()
+            || self.root.join(&path).exists()
+        {
+            return Ok(self.root.clone());
+        }
+        let repo = crate::engine::resolve(&self.root.join(crate::engine::expand_home(&repo)));
+        let dir = if repo.is_dir() {
+            repo.as_path()
+        } else {
+            repo.parent().unwrap_or(&repo)
+        };
+        Ok(git::toplevel(dir)?.unwrap_or_else(|| self.root.clone()))
     }
 
     /// Engine của repo, nạp lại khi cấu hình / luật dự án đổi. Hàm tự do (không mượn cả `self`) để
@@ -308,10 +344,11 @@ impl Server {
                 root.display()
             );
         }
-        // Đường dẫn tương đối tính từ thư mục Claude chạy, không phải từ gốc repo tìm được.
-        let base = self.root.clone();
+        // Đường dẫn tương đối tính từ thư mục Claude chạy (hoặc gốc `repo`, xem `base_for`).
+        let base = self.base_for(a)?;
         let engine = Self::engine(&mut self.cache, &root)?;
         let registries = &mut self.registries;
+        let sent_rules = &mut self.sent_rules;
         let rel_of = |key: &str| -> Result<String> {
             let p = required(a, key)?;
             let abs = base.join(crate::engine::expand_home(&p));
@@ -336,7 +373,11 @@ impl Server {
                     ),
                     (None, None) => None,
                 };
-                Ok(rules_text(engine, rel.as_deref(), language))
+                let sent = sent_rules.entry(engine.root.clone()).or_default();
+                if bool_arg(a, "full")? {
+                    sent.clear();
+                }
+                Ok(rules_text(engine, rel.as_deref(), language, sent))
             }
             "aiguard_check_file" => {
                 let rel = rel_of("path")?;
@@ -552,15 +593,37 @@ fn registry<'r>(
     })
 }
 
-fn rules_text(engine: &Engine, rel: Option<&str>, language: Option<&lang::Language>) -> String {
+/// Luật áp cho file / ngôn ngữ. Luật đã gửi trong phiên (`sent`) chỉ nhắc id, không gửi lại nội
+/// dung: mỗi lần gửi đủ tốn vài nghìn token mà AI hay gọi cho từng file.
+fn rules_text(
+    engine: &Engine,
+    rel: Option<&str>,
+    language: Option<&lang::Language>,
+    sent: &mut std::collections::HashSet<String>,
+) -> String {
     let rules = applicable_rules(engine, rel, language);
     if rules.is_empty() {
         return "Không có luật nào áp dụng.".into();
     }
     let mut out = String::new();
+    let mut old = Vec::new();
     for r in rules {
-        out += &rule_line(r);
-        out.push('\n');
+        if sent.insert(r.def.id.clone()) {
+            out += &rule_line(r);
+            out.push('\n');
+        } else {
+            old.push(r.def.id.as_str());
+        }
+    }
+    if !old.is_empty() {
+        if out.is_empty() {
+            out += "Không có luật mới. ";
+        }
+        out += &format!(
+            "{} luật đã gửi ở lần gọi trước trong phiên vẫn áp dụng: {}. Không còn thấy nội dung các luật đó (subagent, hội thoại đã tóm tắt) thì gọi lại với `full: true`.\n",
+            old.len(),
+            old.join(", ")
+        );
     }
     out
 }
@@ -1065,6 +1128,27 @@ mod tests {
         assert_eq!(unknown["error"]["code"], -32601);
         let (_, text) = call(&mut s, "aiguard_rules", json!({"path": "spec/a_spec.rb"}));
         assert!(text.contains("ruby.test.focused") && !text.contains("js.console"));
+        // Lần gọi sau trong phiên: luật đã gửi chỉ nhắc id; `full: true` gửi lại đủ.
+        let (_, again) = call(&mut s, "aiguard_rules", json!({"path": "spec/b_spec.rb"}));
+        assert!(
+            again.starts_with("Không có luật mới.") && again.contains("ruby.test.focused"),
+            "{again}"
+        );
+        assert!(again.len() * 3 < text.len(), "{again}");
+        let (_, full) = call(
+            &mut s,
+            "aiguard_rules",
+            json!({"path": "spec/b_spec.rb", "full": true}),
+        );
+        assert_eq!(full, text);
+        assert!(
+            call(
+                &mut s,
+                "aiguard_rules",
+                json!({"path": "spec/b_spec.rb", "full": "yes"})
+            )
+            .0
+        );
         assert!(call(&mut s, "aiguard_rules", json!({"path": "/etc/passwd"})).0);
         assert!(call(&mut s, "aiguard_check_file", json!({})).0);
         assert!(call(&mut s, "khong_co", json!({})).0);
@@ -1126,6 +1210,19 @@ mod tests {
         // File sắp tạo (chưa có) vẫn tìm được repo theo thư mục cha.
         let (err, text) = call(&mut s, "aiguard_rules", json!({"path": "a/app/new.rb"}));
         assert!(!err && text.contains("ruby."), "{text}");
+        // `path` tương đối từ gốc `repo` khi thư mục Claude chạy không có nó.
+        let (err, text) = call(
+            &mut s,
+            "aiguard_complexity",
+            json!({"repo": abs, "path": "x.rb", "min_cc": 1}),
+        );
+        assert!(!err && text.contains("trong 1 file"), "{text}");
+        let (err, text) = call(
+            &mut s,
+            "aiguard_complexity",
+            json!({"repo": abs, "path": "khong_co"}),
+        );
+        assert!(err && text.contains("không có file code"), "{text}");
         // Ngoài mọi repo: báo lỗi, không đọc.
         assert!(call(&mut s, "aiguard_outline", json!({"path": "/etc/hosts"})).0);
     }

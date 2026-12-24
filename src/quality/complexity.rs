@@ -192,6 +192,13 @@ pub fn audit(engine: &Engine) -> Result<String> {
 /// Bảng xếp hạng hàm phức tạp nhất (CLI `aiguard complexity`, MCP `aiguard_complexity`, `audit`).
 pub fn ranking(engine: &Engine, scope: Option<&str>, top: usize, min_cc: usize) -> Result<String> {
     let (files, mut all) = measure_repo(engine, scope)?;
+    if files == 0 {
+        anyhow::bail!(
+            "không có file code nào (trừ test) trong `{}` của repo {}: kiểm lại `path` (tương đối từ thư mục Claude chạy, hoặc từ gốc `repo`)",
+            scope.unwrap_or("."),
+            engine.root.display()
+        );
+    }
     let total = all.len();
     let count = |name: &str| all.iter().filter(|r| r.2.contains(&name)).count();
     let c = &engine.cfg.complexity;

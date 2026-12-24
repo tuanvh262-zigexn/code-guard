@@ -760,6 +760,38 @@ impl Engine {
         Ok(out)
     }
 
+    /// File được bảo vệ trong thư mục `dir`, duyệt thẳng trên đĩa (dùng khi git không liệt kê được).
+    /// Thư mục `.git` chỉ xét `config` và `hooks/`. `None` = quá nhiều file, không duyệt hết.
+    pub fn protected_on_disk(&self, dir: &Path, cwd: &Path) -> Option<Vec<PathBuf>> {
+        const MAX_ENTRIES: usize = 50_000;
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        let mut seen = 0usize;
+        while let Some(p) = stack.pop() {
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                return None;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if self.is_protected_at(&p.to_string_lossy(), cwd) {
+                out.push(p.clone());
+            }
+            if !meta.is_dir() {
+                continue;
+            }
+            if p.file_name().is_some_and(|n| n == ".git") {
+                stack.push(p.join("config"));
+                stack.push(p.join("hooks"));
+                continue;
+            }
+            let entries = std::fs::read_dir(&p).ok()?;
+            stack.extend(entries.flatten().map(|e| e.path()));
+        }
+        Some(out)
+    }
+
     /// Chính binary aiguard đang chạy (hook gọi nó từ PATH): AI ghi đè là tắt được guard.
     fn is_guard_binary(&self, abs: &Path) -> bool {
         static EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -817,7 +849,10 @@ impl Engine {
                 &active
             };
             for r in active {
-                if !r.matches_line(line, is_comment) || r.excused_by(&lines[..i]) {
+                if !r.matches_line(line, is_comment)
+                    || r.excused_by(&lines[..i])
+                    || r.excused_after(&lines[i + 1..])
+                {
                     continue;
                 }
                 let prev = if i > 0 { lines[i - 1] } else { "" };
@@ -930,6 +965,7 @@ impl Engine {
             out.extend(self.test_shrink(rel, text, prev, stage));
         }
         out.extend(quality::complexity::check(self, rel, text, prev)?);
+        out.extend(quality::yaml::check(self, rel, text, prev));
         Ok(out)
     }
 

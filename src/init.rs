@@ -84,7 +84,7 @@ pub(crate) fn read_json(path: &Path) -> Result<Value> {
         return Ok(json!({}));
     }
     let text = std::fs::read_to_string(path)?;
-    serde_json::from_str(&text)
+    serde_json::from_str(crate::config::strip_bom(&text))
         .with_context(|| format!("{} không phải JSON hợp lệ; sửa tay trước", path.display()))
 }
 
@@ -900,6 +900,14 @@ pub fn init(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doc_json_co_bom_duoc() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("global.json");
+        std::fs::write(&p, "\u{feff}{\"sdk\": {\"version\": \"8.0.100\"}}").unwrap();
+        assert_eq!(read_json(&p).unwrap()["sdk"]["version"], "8.0.100");
+    }
 
     #[test]
     fn goi_y_linter_theo_tool_cua_du_an_va_yaml_doc_lai_duoc() {

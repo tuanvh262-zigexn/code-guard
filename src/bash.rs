@@ -15,13 +15,34 @@ use std::sync::OnceLock;
 pub struct Verdict {
     pub id: String,
     pub reason: String,
+    /// `true`: hỏi người dùng (Claude Code hiện hộp xác nhận) thay vì chặn hẳn. Chỉ dùng cho thao
+    /// tác người dùng hay cần thật mà phạm vi hẹp, nhìn lệnh là biết (khôi phục đúng một file).
+    pub ask: bool,
 }
 
 fn deny(id: &str, reason: impl Into<String>) -> Option<Verdict> {
     Some(Verdict {
         id: id.into(),
         reason: reason.into(),
+        ask: false,
     })
+}
+
+fn ask(id: &str, reason: impl Into<String>) -> Option<Verdict> {
+    if SKIP_ASK.with(std::cell::Cell::get) {
+        return None;
+    }
+    Some(Verdict {
+        id: id.into(),
+        reason: reason.into(),
+        ask: true,
+    })
+}
+
+thread_local! {
+    /// Lượt kiểm thứ hai của `Guard::check`: bỏ qua chỗ cần hỏi để xem phần còn lại của lệnh có gì
+    /// phải chặn hẳn không.
+    static SKIP_ASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 // --- Tách token ----------------------------------------------------------------
@@ -737,13 +758,15 @@ pub struct Guard<'a> {
     pub protected_under: &'a dyn Fn(&Path) -> Vec<PathBuf>,
 }
 
-const PROTECTED_MSG: &str = "là file được bảo vệ (cấu hình guard / hook). Chỉ người dùng được sửa; đưa nội dung cần đổi để họ tự sửa.";
+const PROTECTED_MSG: &str = "là file được bảo vệ (cấu hình guard / hook). Chỉ người dùng được sửa: đưa họ lệnh / đoạn cần đổi để họ tự gõ `! <lệnh>` trong ô chat của Claude Code.";
 
 /// Trạng thái khi đi qua từng đoạn lệnh: thư mục hiện tại (`None` sau `cd` không giải được) và biến đã gán.
 #[derive(Clone)]
 struct State {
     cwd: Option<PathBuf>,
     vars: HashMap<String, String>,
+    /// Biến của vòng `for x in a b c` đang mở: mỗi đường dẫn dùng `$x` được kiểm với từng giá trị.
+    loops: Vec<(String, Vec<String>)>,
     /// Symlink tạo trong cùng lệnh (`ln -s ~ h`): đường dẫn qua link trỏ về đích thật.
     links: Vec<(PathBuf, PathBuf)>,
 }
@@ -765,6 +788,36 @@ enum Target {
 
 /// Biến môi trường dùng để giải đường dẫn (giá trị lấy từ máy đang chạy).
 const ENV_VARS: &[&str] = &["HOME", "TMPDIR", "USER"];
+
+/// Số giá trị tối đa của một vòng `for` được kiểm từng giá trị.
+const MAX_LOOP_VALUES: usize = 200;
+
+/// `raw` có dùng biến `name` (`$name`, `${name}`).
+fn uses_var(raw: &str, name: &str) -> bool {
+    raw.contains(&format!("${{{name}}}"))
+        || raw.match_indices(&format!("${name}")).any(|(i, m)| {
+            !raw[i + m.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+/// Số thứ tự các lệnh con (`$SUBn`) xuất hiện trong một đoạn lệnh.
+fn sub_refs(seg: &Segment) -> Vec<usize> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"\$SUB(\d+)").expect("regex hằng"));
+    seg.words
+        .iter()
+        .chain(&seg.redirects)
+        .chain(&seg.stdin)
+        .flat_map(|w| {
+            re.captures_iter(w)
+                .filter_map(|c| c[1].parse().ok())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
 
 fn has_glob(s: &str) -> bool {
     s.contains(['*', '?', '['])
@@ -977,6 +1030,18 @@ fn patch_paths(body: &str) -> Vec<String> {
 
 impl Guard<'_> {
     pub fn check(&self, command: &str) -> Option<Verdict> {
+        let first = self.check_once(command)?;
+        if !first.ask {
+            return Some(first);
+        }
+        // Phần cần hỏi không được che phần phải chặn hẳn ở sau nó (`git checkout -- a && rm -rf ~`).
+        SKIP_ASK.with(|c| c.set(true));
+        let rest = self.check_once(command);
+        SKIP_ASK.with(|c| c.set(false));
+        Some(rest.unwrap_or(first))
+    }
+
+    fn check_once(&self, command: &str) -> Option<Verdict> {
         if !self.enabled {
             return None;
         }
@@ -998,6 +1063,7 @@ impl Guard<'_> {
         let mut st = State {
             cwd: Some(self.cwd.to_path_buf()),
             vars: HashMap::new(),
+            loops: Vec::new(),
             links: Vec::new(),
         };
         self.check_script(command, 0, &mut st)
@@ -1011,11 +1077,12 @@ impl Guard<'_> {
             );
         }
         let p = parse(script);
-        for sub in &p.subs {
-            if let Some(v) = self.check_script(sub, depth + 1, &mut st.clone()) {
-                return Some(v);
-            }
-        }
+        // Lệnh con kiểm ở đúng chỗ của nó, với biến đã gán trước đó (`K=./bin/x; for s in $($K -h)`);
+        // lệnh con không thấy chỗ đứng (lồng trong lệnh con khác) kiểm với trạng thái đầu.
+        let start = st.clone();
+        let mut checked = vec![false; p.subs.len()];
+        // Vòng lặp / khối đang mở, để `done` biết đóng biến `for` nào.
+        let mut loop_stack: Vec<Option<String>> = Vec::new();
         // Trạng thái trước mỗi subshell `(`; đóng `)` thì quay lại.
         let mut saved: Vec<State> = Vec::new();
         let mut pending_close = 0;
@@ -1029,10 +1096,31 @@ impl Guard<'_> {
                     st.links = links;
                 }
             }
+            for n in sub_refs(seg) {
+                if n < checked.len() && !checked[n] {
+                    checked[n] = true;
+                    if let Some(v) = self.check_script(&p.subs[n], depth + 1, &mut st.clone()) {
+                        return Some(v);
+                    }
+                }
+            }
             // `if` / `case` / vòng lặp: lệnh bên trong có thể không chạy, hoặc chạy nhiều lần.
             match seg.words.first().map(String::as_str) {
                 Some("if" | "case" | "while" | "until" | "for" | "select") => block_depth += 1,
                 Some("fi" | "esac" | "done") => block_depth = block_depth.saturating_sub(1),
+                _ => {}
+            }
+            match seg.words.first().map(String::as_str) {
+                Some("for") => {
+                    let name = self.open_for_loop(st, &seg.words, &p.subs);
+                    loop_stack.push(name);
+                }
+                Some("while" | "until" | "select") => loop_stack.push(None),
+                Some("done") => {
+                    if let Some(Some(name)) = loop_stack.pop() {
+                        st.loops.retain(|(n, _)| *n != name);
+                    }
+                }
                 _ => {}
             }
             // Đoạn trong pipeline / chạy nền chạy ở subshell riêng.
@@ -1076,7 +1164,12 @@ impl Guard<'_> {
                 }
                 continue;
             };
-            if is_dynamic(first) {
+            // `X='rm -rf ~'; $X`: biến đã biết nhưng giá trị có khoảng trắng, shell tách thành lệnh
+            // + tham số nên không kiểm được như một tên lệnh.
+            if is_dynamic(first)
+                || (first.chars().any(char::is_whitespace)
+                    && seg.words.iter().any(|w| is_dynamic(w)))
+            {
                 return deny(
                     "shell.dynamic-command",
                     format!(
@@ -1187,7 +1280,38 @@ impl Guard<'_> {
                 self.record_link(st, args);
             }
         }
+        for (n, sub) in p.subs.iter().enumerate() {
+            if !checked[n]
+                && let Some(v) = self.check_script(sub, depth + 1, &mut start.clone())
+            {
+                return Some(v);
+            }
+        }
         None
+    }
+
+    /// `for x in a b c`: nhớ các giá trị của `x` nếu biết hết (chữ, biến đã gán, glob); có lệnh con
+    /// hay biến lạ thì `x` là không biết. Trả tên biến đã nhớ.
+    fn open_for_loop(&self, st: &mut State, words: &[String], subs: &[String]) -> Option<String> {
+        let name = words.get(1)?.clone();
+        st.vars.remove(&name);
+        st.loops.retain(|(n, _)| *n != name);
+        if words.get(2).map(String::as_str) != Some("in") {
+            return None;
+        }
+        let mut values = Vec::new();
+        for w in &words[3..] {
+            let w = substitute(st, &self.known_subs(st, w, subs))?;
+            if w.contains(SUB) || w.contains('`') {
+                return None;
+            }
+            values.push(w);
+        }
+        if values.is_empty() || values.len() > MAX_LOOP_VALUES {
+            return None;
+        }
+        st.loops.push((name.clone(), values));
+        Some(name)
     }
 
     /// Lệnh con có kết quả biết trước (`$(pwd)`, `$(git rev-parse --show-toplevel)`, `$(mktemp)`)
@@ -1250,6 +1374,19 @@ impl Guard<'_> {
     /// Giải một đường dẫn trong lệnh thành đường dẫn thật; `{a,b}` được bung, glob ở tên cuối
     /// được mở theo đĩa.
     fn resolve(&self, st: &State, raw: &str) -> Target {
+        if let Some((name, values)) = st.loops.iter().rev().find(|(n, _)| uses_var(raw, n)) {
+            let mut out = Vec::new();
+            for v in values {
+                let mut one = st.clone();
+                one.loops.retain(|(n, _)| n != name);
+                one.vars.insert(name.clone(), v.clone());
+                match self.resolve(&one, raw) {
+                    Target::Paths(p) => out.extend(p),
+                    Target::Unknown => return Target::Unknown,
+                }
+            }
+            return Target::Paths(out);
+        }
         let Some(s) = substitute(st, raw) else {
             return Target::Unknown;
         };
@@ -1319,6 +1456,24 @@ impl Guard<'_> {
         Target::Paths(out)
     }
 
+    /// Danh sách file cụ thể (không rỗng, không thư mục / glob / pathspec `:`, không file được bảo
+    /// vệ): khôi phục những file này thì hỏi người dùng thay vì chặn hẳn.
+    fn plain_files(&self, st: &State, files: &[String]) -> bool {
+        !files.is_empty()
+            && files.len() <= 20
+            && files.iter().all(|f| {
+                !f.starts_with(':')
+                    && !has_glob(f)
+                    && f != "."
+                    && match self.resolve(st, f) {
+                        Target::Paths(p) => {
+                            p.len() == 1 && !p[0].is_dir() && !(self.is_protected)(&p[0])
+                        }
+                        Target::Unknown => false,
+                    }
+            })
+    }
+
     /// Kiểm một đích ghi: không giải được thì chặn; file bảo vệ luôn chặn; file bí mật chặn khi ghi nội dung.
     fn check_write(&self, st: &State, raw: &str, sets_content: bool) -> Option<Verdict> {
         let Target::Paths(paths) = self.resolve(st, raw) else {
@@ -1355,9 +1510,17 @@ impl Guard<'_> {
                 ),
             );
         };
-        let f = paths
+        let (dir, f) = paths
             .iter()
-            .find_map(|p| (self.protected_under)(p).into_iter().next())?;
+            .find_map(|p| (self.protected_under)(p).into_iter().next().map(|f| (p, f)))?;
+        if &f == dir && !(self.is_protected)(dir) {
+            return deny(
+                "guard.protected-path",
+                format!(
+                    "Không liệt kê hết được file trong `{raw}` (thư mục quá lớn / không đọc được) nên không chắc trong đó không có file cấu hình guard / hook. Xoá thư mục con cụ thể hơn, hoặc đưa lệnh để người dùng tự chạy."
+                ),
+            );
+        }
         deny(
             "guard.protected-path",
             format!("`{raw}` chứa `{}` {PROTECTED_MSG}", f.display()),
@@ -1874,6 +2037,7 @@ impl Guard<'_> {
         leaks.then(|| Verdict {
             id: "network.upload-secret".into(),
             reason: "Gửi file chứa bí mật (.env / khoá / credentials) ra ngoài. Việc này người dùng phải tự làm.".into(),
+            ask: false,
         })
     }
 
@@ -2300,20 +2464,38 @@ impl Guard<'_> {
                             matches!(a.as_str(), "-b" | "-B" | "-t" | "--track" | "--orphan")
                         })) =>
             {
-                deny(
-                    "git.checkout-discard",
-                    "git checkout -- / . / -f bỏ thay đổi chưa commit. Dùng `git stash` nếu cần giữ lại.",
-                )
+                let files = rest.iter().position(|a| a == "--").map(|i| &rest[i + 1..]);
+                match files {
+                    Some(f) if !ghas(rest, "--force") && !short_flag_has(rest, 'f') && self.plain_files(st, f) => ask(
+                        "git.checkout-discard",
+                        format!("Bỏ thay đổi chưa commit của: {}. Người dùng xác nhận thì chạy.", f.join(", ")),
+                    ),
+                    _ => deny(
+                        "git.checkout-discard",
+                        "git checkout -- / . / -f bỏ thay đổi chưa commit. Dùng `git stash` nếu cần giữ lại; khôi phục từng file thì ghi rõ `git checkout -- <file>` (người dùng sẽ được hỏi).",
+                    ),
+                }
             }
             "restore"
                 if !ghas(rest, "--staged")
                     || ghas(rest, "--worktree")
                     || short_flag_has(rest, 'W') =>
             {
-                deny(
-                    "git.restore-worktree",
-                    "git restore bỏ thay đổi chưa commit trong working tree. Dùng `git stash` hoặc `git restore --staged`.",
-                )
+                let files: Vec<String> = rest.iter().filter(|a| !a.starts_with('-')).cloned().collect();
+                let only_flags = rest.iter().filter(|a| a.starts_with('-')).all(|a| {
+                    matches!(a.as_str(), "--" | "-W" | "--worktree" | "-S" | "--staged")
+                });
+                if only_flags && self.plain_files(st, &files) {
+                    ask(
+                        "git.restore-worktree",
+                        format!("Bỏ thay đổi chưa commit của: {}. Người dùng xác nhận thì chạy.", files.join(", ")),
+                    )
+                } else {
+                    deny(
+                        "git.restore-worktree",
+                        "git restore bỏ thay đổi chưa commit trong working tree. Dùng `git stash` hoặc `git restore --staged`; khôi phục từng file thì ghi rõ `git restore <file>` (người dùng sẽ được hỏi).",
+                    )
+                }
             }
             "switch"
                 if ghas(rest, "--force")
@@ -2414,6 +2596,7 @@ impl Guard<'_> {
                 paths.iter().any(|p| (self.is_sensitive)(p)).then(|| Verdict {
                     id: "secret.add-sensitive".into(),
                     reason: format!("`{a}` là file chứa bí mật (.env / khoá / credentials), không được đưa vào git. Thêm vào .gitignore."),
+                    ask: false,
                 })
             }),
             "commit" | "push" | "merge" | "rebase" | "am" | "cherry-pick" | "revert" | "pull"
@@ -3532,7 +3715,72 @@ mod tests {
             is_sensitive: &sens,
         };
         g.check(&cmd.replace("{ROOT}", &root.to_string_lossy()))
-            .map(|v| v.id)
+            .map(|v| if v.ask { format!("ask:{}", v.id) } else { v.id })
+    }
+
+    #[test]
+    fn vong_for_va_lenh_con_dung_bien() {
+        for cmd in [
+            "for f in a.txt b.txt; do echo x > \"$f\"; done",
+            "for f in /tmp/a.txt /tmp/b.txt; do echo x > $f; done",
+            "for f in src/*.rb; do sed -i '' 's/a/b/' \"${f}\"; done",
+            "D=/tmp/x; for n in 1 2; do cp a.txt \"$D/$n.txt\"; done",
+            "K=./target/debug/kk; for s in $($K --help); do echo $s; done",
+            "B=./bin/tool; echo \"$($B version)\"",
+        ] {
+            assert_eq!(check(cmd), None, "{cmd}");
+        }
+        for (cmd, id) in [
+            (
+                "for f in a.txt .aiguard.yml; do echo x > $f; done",
+                "guard.protected-path",
+            ),
+            (
+                "for f in $(ls); do echo x > $f; done",
+                "shell.unknown-target",
+            ),
+            (
+                "for d in /etc /tmp; do rm -rf $d; done",
+                "fs.rm-recursive-outside",
+            ),
+            // Biến vòng lặp hết hiệu lực sau `done`.
+            (
+                "for f in a.txt; do :; done; echo x > $f",
+                "shell.unknown-target",
+            ),
+            ("X='rm -rf ~'; echo $($X)", "shell.dynamic-command"),
+            ("X='rm -rf ~'; $X", "shell.dynamic-command"),
+        ] {
+            assert_eq!(check(cmd).as_deref(), Some(id), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn khoi_phuc_tung_file_thi_hoi_nguoi_dung() {
+        for (cmd, want) in [
+            ("git checkout -- src/a.rb", "ask:git.checkout-discard"),
+            (
+                "git checkout HEAD -- src/a.rb spec/a_spec.rb",
+                "ask:git.checkout-discard",
+            ),
+            ("git restore src/a.rb", "ask:git.restore-worktree"),
+            ("git checkout -- .", "git.checkout-discard"),
+            ("git checkout -- src", "git.checkout-discard"),
+            ("git checkout -- '*.rb'", "git.checkout-discard"),
+            ("git checkout -f -- src/a.rb", "git.checkout-discard"),
+            ("git checkout -- .aiguard.yml", "guard.protected-path"),
+            (
+                "git restore --source=HEAD~3 src/a.rb",
+                "git.restore-worktree",
+            ),
+            // Phần cần hỏi không che phần phải chặn ở sau.
+            (
+                "git checkout -- src/a.rb && git reset --hard",
+                "git.reset-hard",
+            ),
+        ] {
+            assert_eq!(check(cmd).as_deref(), Some(want), "{cmd}");
+        }
     }
 
     #[test]
@@ -3598,7 +3846,7 @@ mod tests {
             ("cd x && git reset --hard HEAD~1", "git.reset-hard"),
             ("git clean -fd", "git.clean-force"),
             ("git checkout -- .", "git.checkout-discard"),
-            ("git restore app/a.rb", "git.restore-worktree"),
+            ("git restore app/a.rb", "ask:git.restore-worktree"),
             ("git push -f origin main", "git.push-force"),
             ("git push origin main --force", "git.push-force"),
             ("git push origin +main", "git.push-force"),

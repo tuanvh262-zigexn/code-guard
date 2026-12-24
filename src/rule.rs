@@ -81,6 +81,10 @@ pub struct RuleDef {
     /// dòng cuối là dòng xét, các dòng trước là ngữ cảnh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_before: Option<String>,
+    /// Như `not_before` nhưng xét tối đa `CONTEXT_LINES_AFTER` dòng ngay phía dưới, dừng ở dòng trống
+    /// / dòng đóng heredoc (câu SQL nhiều dòng có WHERE ở dòng sau). Ví dụ nhiều dòng của luật có `not_after`: dòng ĐẦU là dòng xét.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_after: Option<String>,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix: Option<String>,
@@ -118,6 +122,7 @@ pub struct Rule {
     re: Regex,
     not_re: Option<Regex>,
     not_before: Option<Regex>,
+    not_after: Option<Regex>,
     paths: Option<GlobSet>,
     exclude: Option<GlobSet>,
 }
@@ -158,6 +163,12 @@ impl Rule {
             .map(Regex::new)
             .transpose()
             .with_context(ctx)?;
+        let not_after = def
+            .not_after
+            .as_deref()
+            .map(Regex::new)
+            .transpose()
+            .with_context(ctx)?;
         for (component, c) in &def.requires {
             crate::version::satisfies("0", c)
                 .with_context(|| format!("{}: điều kiện `{component}: {c}`", ctx()))?;
@@ -170,6 +181,7 @@ impl Rule {
             re,
             not_re,
             not_before,
+            not_after,
             paths,
             exclude,
         })
@@ -215,6 +227,25 @@ impl Rule {
             .any(|l| re.is_match(l))
     }
 
+    /// Dòng khớp được miễn nhờ các dòng ngay phía dưới (`not_after`); `below` là các dòng sau dòng
+    /// đang xét, chỉ xét tối đa `CONTEXT_LINES_AFTER` dòng đầu.
+    pub fn excused_after(&self, below: &[&str]) -> bool {
+        let Some(re) = &self.not_after else {
+            return false;
+        };
+        for l in below.iter().take(CONTEXT_LINES_AFTER) {
+            let t = l.trim();
+            // Hết khối: dòng trống, hoặc dòng đóng heredoc (`SQL`, `EOS`).
+            if t.is_empty() || t.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
+                return false;
+            }
+            if re.is_match(l) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// `None` nếu dự án thoả `requires`; ngược lại là lý do luật không chạy.
     pub fn version_gap(&self, versions: &BTreeMap<String, String>) -> Result<Option<String>> {
         for (component, c) in &self.def.requires {
@@ -236,6 +267,10 @@ impl Rule {
         let as_comment = self.def.scope == Scope::Comment;
         let hit = |example: &str| {
             let lines: Vec<&str> = example.lines().collect();
+            if self.not_after.is_some() {
+                let (first, below) = lines.split_first().unwrap_or((&"", &[]));
+                return self.matches_line(first, as_comment) && !self.excused_after(below);
+            }
             let (last, above) = lines.split_last().unwrap_or((&"", &[]));
             self.matches_line(last, as_comment) && !self.excused_by(above)
         };
@@ -256,9 +291,12 @@ impl Rule {
 /// Số dòng phía trên mà `not_before` xét (comment nhiều dòng / attribute giữa comment và dòng vi phạm).
 pub const CONTEXT_LINES: usize = 3;
 
+/// Số dòng phía dưới mà `not_after` xét.
+pub const CONTEXT_LINES_AFTER: usize = 6;
+
 pub fn parse_file(text: &str, origin: &str) -> Result<Vec<Rule>> {
-    let file: RuleFile =
-        serde_yaml::from_str(text).with_context(|| format!("YAML luật hỏng: {origin}"))?;
+    let file: RuleFile = serde_yaml::from_str(crate::config::strip_bom(text))
+        .with_context(|| format!("YAML luật hỏng: {origin}"))?;
     file.rules
         .into_iter()
         .map(|d| Rule::compile(d, origin))

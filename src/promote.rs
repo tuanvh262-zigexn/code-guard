@@ -42,6 +42,7 @@ pub fn new_def(id: String, pattern: String, message: String) -> RuleDef {
         pattern,
         not_pattern: None,
         not_before: None,
+        not_after: None,
         message,
         fix: None,
         examples: Examples::default(),
@@ -156,7 +157,7 @@ pub fn promote(engine: &Engine, def: RuleDef, dry_run: bool, caller: Caller) -> 
 
     let path = engine.cfg_home.join(&rel_file);
     let mut file: RuleFile = if path.exists() {
-        serde_yaml::from_str(&std::fs::read_to_string(&path)?)
+        serde_yaml::from_str(crate::config::strip_bom(&std::fs::read_to_string(&path)?))
             .with_context(|| format!("{rel_file} hỏng"))?
     } else {
         RuleFile::default()

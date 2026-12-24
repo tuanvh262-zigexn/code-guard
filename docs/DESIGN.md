@@ -454,7 +454,12 @@ chuỗi trong test; `.unwrap()` từ 326 xuống 37 cảnh báo nhờ coi phần
     `$(git rev-parse --show-toplevel)`.
   - Glob (mở theo đĩa), `{a,b}`, `$'...'`, symlink tạo cùng lệnh, `-t DIR`, cờ ghi file của lệnh khác
     (`curl -o`, `sort -o`, `git diff --output`).
-  - Xoá / đổi tên / chép đè cả thư mục có chứa file được bảo vệ, kể cả qua `find` (theo bộ lọc tên).
+  - Xoá / đổi tên / chép đè cả thư mục có chứa file được bảo vệ, kể cả qua `find` (theo bộ lọc tên). Thư mục
+    ngoài repo git thì duyệt đĩa (tối đa 50.000 mục; quá hoặc không đọc được thì chặn và nói rõ lý do).
+  - `for x in a b c; do ...; done` với danh sách giá trị đã biết: đích chứa `$x` được xét theo từng giá trị.
+    Lệnh con `$(...)` được xét với biến đã gán trước nó (`K=...; $($K --help)`).
+  - `git checkout -- f` / `git restore f` với vài file ghi rõ tên (không glob, không `.`): hỏi người dùng
+    (`permissionDecision: ask`) thay vì chặn; nếu cùng lệnh còn thao tác bị chặn thì vẫn chặn.
   - `| sh`, tên lệnh động, lớp bọc (`bundle exec`, `uv run`, `flock`...), tiền tố tham số dài.
   - Biến môi trường đổi cấu hình git (`GIT_CONFIG_*`, `GIT_EXTERNAL_DIFF`, `HOME` trước `git`) hoặc tắt hook
     (`HUSKY=0`, `SKIP=`), `pre-commit` / `husky uninstall`. Editor / pager / ssh thông dụng (`GIT_PAGER=cat`,
@@ -462,7 +467,7 @@ chuỗi trong test; `.unwrap()` từ 326 xuống 37 cảnh báo nhờ coi phần
   - `cd` trong subshell `( ... )` không ảnh hưởng đoạn sau; `git -C dir`, `env -C dir` đổi thư mục chạy.
   - Đích ghi / xoá không giải được thì chặn: `> "$OUT"` với biến lạ bị chặn, và `xargs` kèm lệnh ghi file cũng bị
     chặn (dùng `find -exec` để guard kiểm được).
-- Ước lượng thận trọng: `cd` trong `if` / `case` / vòng lặp làm thư mục hiện tại thành "không biết"; tải cả thư mục
+- Ước lượng thận trọng: `for` lấy danh sách từ `$(...)` / glob / quá 200 giá trị thì biến vòng lặp là "không biết"; `cd` trong `if` / `case` / vòng lặp làm thư mục hiện tại thành "không biết"; tải cả thư mục
   lên storage (`aws s3 sync`, `gsutil cp -r`) chỉ xét file bí mật ở cấp đầu của thư mục đó.
 - Chưa xử lý: alias / hàm shell, `rsync --delete`, giải nén (`tar x`, `unzip`) đè file, ghi bằng chương trình tự
   viết rồi chạy (`python x.py`, `make`).

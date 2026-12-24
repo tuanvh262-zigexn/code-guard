@@ -141,6 +141,7 @@ Không phải làm gì thêm: cứ làm việc với Claude Code như bình thư
 | AI chưa kết thúc, đang trả lời "aiguard review: ..." | Thay đổi chạm vùng rủi ro, AI tự soát lại code | Đọc phần AI báo; mỗi câu chỉ hỏi một lần cho mỗi file |
 | `git commit` bị chặn | Còn vi phạm mới trong file đã stage | Sửa, hoặc xem `aiguard check --staged` |
 | Lệnh shell của AI bị chặn | Lệnh nguy hiểm | Cần thật thì tự chạy trong terminal |
+| Claude Code hỏi bạn có cho chạy `git checkout -- file` / `git restore file` không | Lệnh bỏ thay đổi chưa commit của đúng vài file ghi rõ tên | Đồng ý nếu đúng là muốn bỏ thay đổi đó |
 | AI chưa kết thúc, đang trả lời "aiguard chất lượng: ..." | Code mới có hàm quá phức tạp, khối chép từ chỗ khác, hoặc symbol mới không ai dùng | AI sửa hoặc giải thích; mỗi cảnh báo chỉ hỏi một lần |
 
 Lệnh hay dùng:
@@ -309,7 +310,7 @@ của file đoán theo tên / thư mục (`*_controller.rb`, `services/`, `compo
 
 | Tool | Việc |
 |---|---|
-| `aiguard_rules` | Luật áp cho một file/ngôn ngữ: AI đọc trước khi viết |
+| `aiguard_rules` | Luật áp cho một file/ngôn ngữ: AI đọc trước khi viết. Trong một phiên chỉ trả luật chưa gửi (luật đã gửi chỉ liệt kê id); `full: true` để lấy lại đủ |
 | `aiguard_check_file` | Vi phạm mới của một file so với HEAD |
 | `aiguard_check_changes` | Vi phạm mới của mọi file đã đổi |
 | `aiguard_review` | Câu hỏi review theo vùng rủi ro mà diff chạm tới (tham số `base` để so như PR) |
@@ -336,16 +337,19 @@ server (vẫn nhanh từ lần gọi thứ hai).
 
 `path` tương đối tính từ thư mục Claude chạy, tuyệt đối thì dùng thẳng; tool không có `path` (`check_changes`,
 `review`, `search`, `references`, `find_reuse`, `promote_rule`) nhận `repo` để chọn repo khi Claude chạy ở thư mục cha của nhiều repo.
+Có cả `repo` và `path` tương đối mà `path` không có dưới thư mục Claude chạy thì `path` tính từ gốc repo đó.
+`aiguard_review` có `base` chỉ xét thay đổi đã commit; còn file sửa chưa commit thì câu trả lời ghi rõ để gọi thêm lần không có `base`.
 
 ## Kiểm tra chất lượng
 
-Ba kiểm tra dựa trên AST, chỉ báo cái **mới** do thay đổi đưa vào (nợ cũ không bị báo), mặc định mức warning:
+Các kiểm tra dựa trên AST, chỉ báo cái **mới** do thay đổi đưa vào (nợ cũ không bị báo), mặc định mức warning:
 
 | Id | Báo khi | Chạy ở |
 |---|---|---|
 | `quality.complexity.cyclomatic` / `.nesting` / `.length` / `.params` | Hàm mới vượt ngưỡng, hoặc hàm cũ bị làm tệ hơn ở số đo đã vượt ngưỡng (`tăng 22 -> 24`) | AI sửa file, AI dừng, `check`, pre-commit |
 | `quality.duplicate` | Khối dòng mới thêm trùng (so theo token, đổi tên biến / giá trị vẫn tính) với code có sẵn: "Khối dòng 30-48 trùng với `x.rb:10-28`" | AI dừng, `check`, pre-commit |
 | `quality.deadcode` | Hàm / class / method mới thêm mà không chỗ nào dùng, hoặc chỉ test dùng | AI dừng, `check`, pre-commit |
+| `quality.yaml.syntax` (mức error) | File `.yml` / `.yaml` bị sửa thành không đọc được (thụt lề, `:`, khoá trùng). File template (`<%`, `{{`, `{%`) và file vốn đã hỏng thì bỏ qua | AI sửa file, AI dừng, `check`, pre-commit |
 
 Khi AI dừng, mỗi cảnh báo chất lượng được hỏi AI một lần (sửa hoặc giải thích cho người dùng), không chặn mãi.
 `check --all` / `audit` / `baseline` không chạy trùng lặp và code chết (chỉ có nghĩa với thay đổi); `audit` in
@@ -392,6 +396,7 @@ rules:
     requires: {vue: ">=3"}       # chỉ chạy khi version dự án khớp
     pattern: '\baxios\.(get|post)\s*\('        # regex Rust, so từng dòng
     not_pattern: 'mock'
+    # not_after: '(?i)\bWHERE\b'  # bỏ qua khi tối đa 6 dòng ngay dưới khớp (SQL viết nhiều dòng); dừng ở dòng trống / dòng kết heredoc
     message: Không gọi thẳng axios.
     fix: Dùng apiClient trong src/services/httpClient.ts.
     examples:

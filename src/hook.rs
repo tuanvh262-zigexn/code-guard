@@ -26,7 +26,7 @@ pub enum Event {
 /// Hướng dẫn bắt buộc cho AI: nạp vào đầu mỗi phiên (hook SessionStart) và gửi kèm MCP server
 /// (`instructions`). Claude Code cắt hướng dẫn MCP ở 4.096 ký tự: giữ ngắn.
 pub const GUIDANCE: &str = "aiguard đang bật trên máy này (lớp chắn cho code AI viết). BẮT BUỘC:
-1. Trước khi TẠO file mới: gọi MCP `aiguard_context` với `path` của file đó (luật, file mẫu, file cùng vai trò, quy ước tên file / class / chỗ đặt test, code có sẵn liên quan) và làm theo. Trước khi sửa một file code: gọi `aiguard_rules` với `path` đó, viết theo các luật trả về.
+1. Trước khi TẠO file mới: gọi MCP `aiguard_context` với `path` của file đó (luật, file mẫu, file cùng vai trò, quy ước tên file / class / chỗ đặt test, code có sẵn liên quan) và làm theo. Trước khi sửa một file code: gọi `aiguard_rules` với `path` đó, viết theo các luật trả về (lần gọi sau trong phiên chỉ trả luật mới; luật đã nhận vẫn áp dụng).
 2. Trước khi viết một helper / component / composable / service / hàm / class / hằng mới: gọi `aiguard_find_reuse` với tên hoặc vài từ tiếng Anh của thứ cần. Có sẵn thì dùng lại (đọc bằng `aiguard_read_symbol`), không viết bản trùng.
 3. Tìm hiểu code: dùng `aiguard_outline` (mục lục file / thư mục kèm số dòng) và `aiguard_search` trước, rồi đọc đúng đoạn cần bằng `aiguard_read_symbol` hoặc Read có `offset` / `limit`. Không Read nguyên một file code lớn (hook sẽ chặn). Trước khi đổi tên, đổi chữ ký / tham số, xoá hay đổi hành vi một hàm / class / hằng: gọi `aiguard_references` với tên đó (chỗ dùng theo AST, không tính comment / chuỗi) và sửa đủ mọi chỗ gọi. Sửa trong hàm đã phức tạp (`aiguard_complexity`) thì tách hàm thay vì thêm nhánh.
 4. Trước khi báo xong: gọi `aiguard_check_changes` và `aiguard_review`; sửa hết lỗi, trả lời từng câu review bằng cách đọc code thật.
@@ -74,7 +74,7 @@ pub fn run(event: Event, input: &Value) -> Result<String> {
     let tool = str_field(input, "tool_name");
     let file = target_file(input).filter(|_| FILE_TOOLS.contains(&tool));
     let out = match (event, file) {
-        (Event::SessionStart, _) => session_start(),
+        (Event::SessionStart, _) => session_start(&cwd),
         (Event::PreToolUse, None) if tool == "Read" => pre_read(input, &cwd),
         (Event::Stop, _) => match stop(&cwd, input) {
             Ok(v) => v,
@@ -117,8 +117,13 @@ pub fn run(event: Event, input: &Value) -> Result<String> {
     Ok(out.map(|v| v.to_string()).unwrap_or_default())
 }
 
-fn session_start() -> Option<Value> {
-    let mut context = GUIDANCE.to_string();
+fn session_start(cwd: &Path) -> Option<Value> {
+    // MCP server `aiguard` đã gửi GUIDANCE trong phần hướng dẫn của nó: không nạp lại lần nữa.
+    let mut context = if mcp_registered(cwd) {
+        "aiguard đang bật: làm theo hướng dẫn BẮT BUỘC của MCP server `aiguard` (luật, tìm code dùng lại, kiểm tra trước khi báo xong).".to_string()
+    } else {
+        GUIDANCE.to_string()
+    };
     if let Some(n) = crate::update::notice() {
         context.push_str("\n\n");
         context.push_str(&n);
@@ -129,6 +134,27 @@ fn session_start() -> Option<Value> {
             "additionalContext": context,
         }
     }))
+}
+
+/// MCP server `aiguard` có đăng ký cho thư mục này không: mức user / dự án trong `~/.claude.json`,
+/// hoặc `.mcp.json` ở thư mục này / thư mục cha. Đọc không được thì coi như chưa (nạp đủ hướng dẫn).
+fn mcp_registered(cwd: &Path) -> bool {
+    let has = |v: &Value| v.pointer("/mcpServers/aiguard").is_some();
+    let read = |p: &Path| crate::init::read_json(p).unwrap_or(Value::Null);
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let user = read(&Path::new(&home).join(".claude.json"));
+        if has(&user) {
+            return true;
+        }
+        if let Some(projects) = user.get("projects").and_then(Value::as_object)
+            && cwd
+                .ancestors()
+                .any(|d| projects.get(&*d.to_string_lossy()).is_some_and(has))
+        {
+            return true;
+        }
+    }
+    cwd.ancestors().any(|d| has(&read(&d.join(".mcp.json"))))
 }
 
 /// Read nguyên một file code lớn (không `offset` / `limit`) thì chặn, chỉ cách xem outline rồi đọc
@@ -193,8 +219,11 @@ fn pre_bash(engine: &Engine, input: &Value, cwd: &Path) -> Option<Value> {
                 .filter(|f| f.starts_with(dir))
                 .cloned()
                 .collect(),
-            // Không liệt kê được: coi như thư mục có file được bảo vệ (chặn thay vì cho qua).
-            Err(_) => vec![dir.to_path_buf()],
+            // Không liệt kê được qua git (cwd không phải repo, ví dụ thư mục cha chứa nhiều repo):
+            // duyệt thư mục trên đĩa; quá lớn thì coi như có file được bảo vệ (chặn thay vì cho qua).
+            Err(_) => engine
+                .protected_on_disk(dir, cwd)
+                .unwrap_or_else(|| vec![dir.to_path_buf()]),
         }
     };
     let guard = Guard {
@@ -208,9 +237,18 @@ fn pre_bash(engine: &Engine, input: &Value, cwd: &Path) -> Option<Value> {
         is_sensitive: &sensitive,
         protected_under: &protected_under,
     };
-    guard
-        .check(str_field(&ti, "command"))
-        .and_then(|v| deny(format!("[aiguard {}] {}", v.id, v.reason)))
+    let v = guard.check(str_field(&ti, "command"))?;
+    let reason = format!("[aiguard {}] {}", v.id, v.reason);
+    if v.ask {
+        return Some(json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "ask",
+                "permissionDecisionReason": reason,
+            }
+        }));
+    }
+    deny(reason)
 }
 
 /// Số vi phạm in ra tối đa sau một lệnh Bash.
@@ -409,7 +447,7 @@ fn pre_file(engine: &Engine, input: &Value, tool: &str, abs: &Path) -> Result<Op
     let raw = abs.to_string_lossy();
     if engine.is_protected_at(&raw, &engine.root) {
         return Ok(deny(format!(
-            "[aiguard guard.protected-path] `{raw}` là file được bảo vệ (cấu hình guard / hook). Chỉ người dùng được sửa; hãy đưa nội dung cần đổi để họ tự sửa."
+            "[aiguard guard.protected-path] `{raw}` là file được bảo vệ (cấu hình guard / hook). Chỉ người dùng được sửa: đưa họ đường dẫn + đoạn cần đổi (dạng diff), hoặc một lệnh shell để họ tự gõ `! <lệnh>` trong ô chat của Claude Code."
         )));
     }
     if engine.is_sensitive_at(&raw, &engine.root) {
@@ -527,6 +565,11 @@ fn post_file(engine: &Engine, abs: &Path) -> Result<Option<Value>> {
     let Some(rel) = engine.relative(&abs.to_string_lossy()) else {
         return Ok(None);
     };
+    // Ngoài repo git (file nháp trong /tmp, thư mục cha chứa nhiều repo): không có HEAD để so, và
+    // pre-commit / `aiguard check` cũng không kiểm ở đây.
+    if git::toplevel(&engine.root)?.is_none() {
+        return Ok(None);
+    }
     let text = match engine.read_source(&rel)? {
         Source::Text(t) => t,
         // Không quét file quá lớn (chậm); báo để AI / người dùng biết file này không được kiểm.
@@ -804,6 +847,46 @@ mod tests {
 
     fn edit(d: &Path, json_input: Value) -> String {
         run_at(d, Event::PreToolUse, json_input)
+    }
+
+    #[test]
+    fn xoa_thu_muc_ngoai_repo_git_duyet_dia() {
+        // cwd không phải repo (thư mục cha chứa nhiều repo, Desktop...): git không liệt kê được.
+        let d = tempfile::tempdir().unwrap();
+        let feed = d.path().join("feed_20261103");
+        std::fs::create_dir_all(feed.join("sub")).unwrap();
+        std::fs::write(feed.join("sub/a.csv"), "x").unwrap();
+        let bash = |cmd: String| {
+            edit(
+                d.path(),
+                json!({"tool_name": "Bash", "tool_input": {"command": cmd}}),
+            )
+        };
+        let allowed = |out: String| !out.contains("permissionDecision");
+        assert!(allowed(bash(format!("rm -rf {}", feed.display()))));
+        assert!(allowed(bash("rm -rf ./khong_co".into())));
+        let api = d.path().join("api");
+        std::fs::create_dir_all(&api).unwrap();
+        std::fs::write(api.join(CONFIG_FILE), "version: 1\n").unwrap();
+        let out = bash("rm -rf api".into());
+        assert!(
+            out.contains("guard.protected-path") && out.contains(CONFIG_FILE),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn khoi_phuc_mot_file_thi_hoi_nguoi_dung() {
+        let d = repo();
+        let out = edit(
+            d.path(),
+            json!({"tool_name": "Bash", "tool_input": {"command": "git checkout -- app/a.rb"}}),
+        );
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["hookSpecificOutput"]["permissionDecision"], "ask",
+            "{out}"
+        );
     }
 
     #[test]
@@ -1380,6 +1463,22 @@ mod tests {
                 .unwrap()
                 .contains("aiguard_check_changes")
         );
+        // Có `.mcp.json` đăng ký aiguard: hướng dẫn đủ đã nằm trong MCP, đầu phiên chỉ nhắc ngắn.
+        std::fs::write(
+            d.path().join(".mcp.json"),
+            r#"{"mcpServers": {"aiguard": {"command": "aiguard", "args": ["serve"]}}}"#,
+        )
+        .unwrap();
+        let out = run_at(d.path(), Event::SessionStart, json!({"source": "startup"}));
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let ctx = v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            ctx.contains("MCP server `aiguard`") && ctx.len() < 400,
+            "{ctx}"
+        );
+        std::fs::remove_file(d.path().join(".mcp.json")).unwrap();
         assert!(GUIDANCE.chars().count() < 4096);
         assert!(GUIDANCE.contains("aiguard_context") && GUIDANCE.contains("aiguard_find_reuse"));
 

@@ -511,7 +511,7 @@ impl Config {
             return Ok(Self::default());
         }
         let text = std::fs::read_to_string(&path)?;
-        let cfg: Self = serde_yaml::from_str(&text)
+        let cfg: Self = serde_yaml::from_str(strip_bom(&text))
             .with_context(|| format!("{} sai cấu trúc", path.display()))?;
         inside_repo(&cfg.rules_dir, "rules_dir")?;
         inside_repo(&cfg.baseline, "baseline")?;
@@ -586,6 +586,11 @@ pub fn config_home(root: &Path) -> std::path::PathBuf {
         Ok(Some(main)) if main.join(CONFIG_FILE).is_file() => main,
         _ => root.to_path_buf(),
     }
+}
+
+/// Bỏ BOM UTF-8 ở đầu file (Notepad / PowerShell trên Windows hay ghi kèm); serde không chịu BOM.
+pub fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
 #[cfg(test)]

@@ -142,7 +142,7 @@ pub fn clean_version(raw: &str) -> Option<String> {
 pub fn read_json(dir: &Path, rel: &str) -> Result<Option<serde_json::Value>> {
     read(dir, rel)?
         .map(|t| {
-            serde_json::from_str(&t)
+            serde_json::from_str(crate::config::strip_bom(&t))
                 .with_context(|| format!("{} không phải JSON hợp lệ", dir.join(rel).display()))
         })
         .transpose()

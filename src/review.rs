@@ -169,8 +169,8 @@ impl Checkpoint {
 
 /// Đọc phần `checkpoints:` của một file luật (cùng file với `rules:`).
 pub fn parse_file(text: &str, origin: &str) -> Result<Vec<Checkpoint>> {
-    let file: crate::rule::RuleFile =
-        serde_yaml::from_str(text).with_context(|| format!("YAML hỏng: {origin}"))?;
+    let file: crate::rule::RuleFile = serde_yaml::from_str(crate::config::strip_bom(text))
+        .with_context(|| format!("YAML hỏng: {origin}"))?;
     file.checkpoints
         .into_iter()
         .map(|d| Checkpoint::compile(d, origin))

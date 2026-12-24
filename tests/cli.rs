@@ -184,7 +184,14 @@ fn review_theo_nhanh_nhu_diff_cua_pr() {
     assert!(t.contains("app/models/u.rb"), "{t}");
     // Không có thay đổi so với chính nó.
     let t = text(&aiguard(d.path(), &["review", "--base", "HEAD"]));
-    assert!(t.contains("0 file đổi"), "{t}");
+    assert!(
+        t.contains("0 file đổi") && !t.contains("CHƯA commit"),
+        "{t}"
+    );
+    // Thay đổi chưa commit không nằm trong review theo `base`: phải nói rõ.
+    write(d.path(), "app/models/u.rb", "def n\n  name\nend\n");
+    let t = text(&aiguard(d.path(), &["review", "--base", "main"]));
+    assert!(t.contains("1 file có thay đổi CHƯA commit"), "{t}");
 }
 
 #[test]
@@ -600,5 +607,29 @@ fn reuse_va_context_tu_cli() {
         !aiguard(d.path(), &["reuse", "x", "--limit", "0"])
             .status
             .success()
+    );
+}
+
+#[test]
+fn yaml_hong_cu_phap_bi_bao_template_thi_bo_qua() {
+    let d = repo();
+    write(d.path(), "config/a.yml", "a: 1\n");
+    write(d.path(), "config/old.yml", "a: [1\n");
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-qm", "init"]);
+    write(d.path(), "config/a.yml", "a: 1\nb: [1, 2\n");
+    write(d.path(), "config/db.yml", "url: <%= ENV['X'] %>\nb: [1\n");
+    // Hỏng sẵn từ trước: không tính cho lần sửa này.
+    write(d.path(), "config/old.yml", "a: [1\nb: 2\n");
+    let o = aiguard(d.path(), &["check"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(
+        t.contains("config/a.yml") && t.contains("quality.yaml.syntax"),
+        "{t}"
+    );
+    assert!(
+        !t.contains("config/db.yml") && !t.contains("config/old.yml"),
+        "{t}"
     );
 }

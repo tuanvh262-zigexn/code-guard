@@ -9,6 +9,7 @@
 pub mod complexity;
 pub mod deadcode;
 pub mod duplicate;
+pub mod yaml;
 
 use crate::config::Level;
 use crate::engine::{Engine, suppressed};

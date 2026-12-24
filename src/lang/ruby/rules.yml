@@ -106,6 +106,9 @@ rules:
     severity: warning
     category: reliability
     languages: [ruby]
+    # Spec / test dọn dữ liệu bằng delete_all, dựng dữ liệu bằng update_column là bình thường.
+    files: source
+    exclude: ['db/seeds*', 'spec/**', 'test/**']
     pattern: '\.(update_column|update_columns|update_all|delete_all|insert_all|upsert_all)\b|\bsave!?\s*\(\s*validate:\s*false'
     message: Bỏ qua validation/callback của model.
     fix: Dùng update/save thường, trừ khi chủ đích bỏ qua (ghi rõ lý do).
