@@ -160,6 +160,43 @@ checkpoints:
       hit: ['app/models/master/car_client.rb', 'app/controllers/search_controller.rb']
       miss: ['spec/models/car_client_spec.rb', 'test/controllers/search_controller_test.rb']
 
+  - id: review.bugfix-siblings
+    lens: correctness
+    title: 'Sửa bug: cùng lỗi có ở chỗ khác không'
+    branch: '(?i)^(fix|hotfix|bugfix|bug)[/_-]'
+    paths: ['**']
+    files: source
+    questions:
+      - 'Lỗi vừa sửa có cùng mẫu ở chỗ khác trong repo không (grep đúng đoạn code / lời gọi gây lỗi)? Liệt kê chỗ tìm được và sửa luôn, hoặc nói rõ vì sao không cần.'
+      - 'Mẫu lỗi này có thể tái phạm: dò được bằng regex thì đề xuất luật bằng `aiguard_promote_rule` (hỏi người dùng trước khi ghi).'
+    examples:
+      hit: ['app/models/master/car_client.rb']
+      miss: ['spec/models/car_client_spec.rb']
+
+  - id: review.new-unit-wiring
+    lens: correctness
+    title: 'Job / worker / mailer / listener mới: đã được gọi tới chưa'
+    paths:
+      - '**/jobs/**'
+      - '**/workers/**'
+      - '**/mailers/**'
+      - '**/listeners/**'
+      - '**/subscribers/**'
+      - '**/consumers/**'
+      - '**/handlers/**'
+      - '**/Jobs/**'
+      - '**/Handlers/**'
+      - '**/Consumers/**'
+    files: source
+    exclude: ['**/spec/**', '**/test/**', '**/tests/**', '**/__tests__/**']
+    pattern: '^\s*(export\s+)?(public\s+)?(abstract\s+)?(class|module)\s+\w+'
+    questions:
+      - 'Class mới này được gọi ở đâu (enqueue / perform_later, lịch cron / schedule, route, đăng ký DI / subscriber, gọi mailer)? Grep tên class: không có chỗ gọi thì code không bao giờ chạy.'
+      - 'Cấu hình đi kèm đã có chưa (queue name, retry, lịch chạy, biến môi trường, đăng ký trong initializer)?'
+    examples:
+      hit: ['app/jobs/import_job.rb :: class ImportJob < ApplicationJob', 'app/mailers/user_mailer.rb :: class UserMailer < ApplicationMailer']
+      miss: ['app/models/job.rb :: class Job < ApplicationRecord', 'app/jobs/import_job.rb :: def perform']
+
   - id: review.migration
     lens: db
     title: Migration / schema / SQL

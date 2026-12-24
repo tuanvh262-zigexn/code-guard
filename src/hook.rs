@@ -491,6 +491,14 @@ pub fn check_command(engine: &Engine, cwd: &Path, command: &str) -> Option<crate
                 .unwrap_or_else(|| vec![dir.to_path_buf()]),
         }
     };
+    // Thư mục không thuộc repo git nào thì không có khái niệm "chưa commit".
+    let dirty_under = |dir: &Path| -> Result<Vec<String>, String> {
+        let root = git::toplevel(dir).map_err(|e| format!("{e:#}"))?;
+        match root {
+            None => Ok(Vec::new()),
+            Some(root) => git::dirty_under(&root, dir).map_err(|e| format!("{e:#}")),
+        }
+    };
     let guard = Guard {
         enabled: engine.cfg.bash_guard.enabled,
         allow: &engine.bash_allow,
@@ -502,6 +510,7 @@ pub fn check_command(engine: &Engine, cwd: &Path, command: &str) -> Option<crate
         is_sensitive: &sensitive,
         is_quality_config: &quality,
         protected_under: &protected_under,
+        dirty_under: &dirty_under,
     };
     guard.check(command)
 }

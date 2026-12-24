@@ -760,6 +760,9 @@ pub struct Guard<'a> {
     /// File được bảo vệ nằm trong thư mục này (hoặc chính nó): xoá / đổi tên / chép đè thư mục
     /// là đụng tới chúng.
     pub protected_under: &'a dyn Fn(&Path) -> Vec<PathBuf>,
+    /// File chưa commit (sửa / mới, không tính file bị gitignore) trong thư mục này. Lỗi khi không
+    /// liệt kê được (guard hỏi người dùng, không cho qua).
+    pub dirty_under: &'a dyn Fn(&Path) -> Result<Vec<String>, String>,
 }
 
 const PROTECTED_MSG: &str = "là file được bảo vệ (cấu hình guard / hook). Chỉ người dùng được sửa: đưa họ lệnh / đoạn cần đổi để họ tự gõ `! <lệnh>` trong ô chat của Claude Code.";
@@ -1503,6 +1506,14 @@ impl Guard<'_> {
             if (self.is_protected)(p) {
                 return deny("guard.protected-path", format!("`{raw}` {PROTECTED_MSG}"));
             }
+            if git_internal(p) {
+                return deny(
+                    "git.internal-write",
+                    format!(
+                        "`{raw}` là dữ liệu nội bộ của git (HEAD / index / refs / objects / config). Ghi tay làm hỏng repo: dùng lệnh git tương ứng."
+                    ),
+                );
+            }
             if sets_content && (self.is_sensitive)(p) {
                 return deny(
                     "secret.write-sensitive",
@@ -2221,6 +2232,30 @@ impl Guard<'_> {
                         format!("`{t}` chứa `{}` {PROTECTED_MSG}", f.display()),
                     );
                 }
+                // Code chưa commit trong thư mục: xoá là mất hẳn (git không khôi phục được).
+                if abs.is_dir() && abs.starts_with(self.root) {
+                    match (self.dirty_under)(abs) {
+                        Ok(files) if files.is_empty() => {}
+                        Ok(files) => {
+                            return ask(
+                                "fs.rm-uncommitted",
+                                format!(
+                                    "`rm -r {t}` xoá {} file chưa commit (vd `{}`): mất hẳn, git không khôi phục được. Hỏi người dùng trước.",
+                                    files.len(),
+                                    files[0]
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            return ask(
+                                "fs.rm-uncommitted",
+                                format!(
+                                    "`rm -r {t}`: không kiểm được trong đó có file chưa commit không ({e}). Hỏi người dùng trước."
+                                ),
+                            );
+                        }
+                    }
+                }
             }
         }
         None
@@ -2722,6 +2757,24 @@ fn git_config_env() -> Option<Verdict> {
 
 /// Tên (có thể là glob như `.gi?`) trỏ tới thư mục `.git`.
 /// So không phân biệt hoa thường: ổ macOS mặc định không phân biệt (`.GIT` là `.git`).
+/// Đường dẫn là dữ liệu nội bộ của git mà ghi tay sẽ làm hỏng repo.
+fn git_internal(p: &Path) -> bool {
+    let parts: Vec<String> = p
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let Some(i) = parts.iter().rposition(|c| c.eq_ignore_ascii_case(".git")) else {
+        return false;
+    };
+    match parts.get(i + 1).map(String::as_str) {
+        Some("HEAD" | "ORIG_HEAD" | "FETCH_HEAD" | "index" | "packed-refs" | "config") => {
+            parts.len() == i + 2
+        }
+        Some("refs" | "objects") => true,
+        _ => false,
+    }
+}
+
 fn names_git(name: &str) -> bool {
     name.eq_ignore_ascii_case(".git")
         || (has_glob(name)
@@ -3771,6 +3824,8 @@ mod tests {
                 "#!/bin/bash\ncd /srv/app\ngit reset --hard\n",
             ),
             ("bin/ok.sh", "#!/bin/sh\necho ok\nls -la\n"),
+            ("wip/new.rb", "x"),
+            ("unknown/a.rb", "x"),
             (
                 "bin/edit_guard",
                 "#!/usr/bin/env bash\necho x > .aiguard.yml\n",
@@ -3844,6 +3899,15 @@ mod tests {
             is_protected: &prot,
             is_sensitive: &sens,
             is_quality_config: &|p: &Path| p.ends_with(".rubocop.yml"),
+            dirty_under: &|p: &Path| {
+                if p.ends_with("wip") {
+                    Ok(vec!["wip/new.rb".into()])
+                } else if p.ends_with("unknown") {
+                    Err("git lỗi".into())
+                } else {
+                    Ok(Vec::new())
+                }
+            },
         };
         g.check(&cmd.replace("{ROOT}", &root.to_string_lossy()))
             .map(|v| if v.ask { format!("ask:{}", v.id) } else { v.id })
@@ -3917,6 +3981,10 @@ mod tests {
     #[test]
     fn chan_lenh_nguy_hiem() {
         for (cmd, id) in [
+            ("rm -rf wip", "ask:fs.rm-uncommitted"),
+            ("rm -r unknown", "ask:fs.rm-uncommitted"),
+            ("echo x > .git/HEAD", "git.internal-write"),
+            ("echo x > .git/refs/heads/main", "git.internal-write"),
             ("rm -rf /", "fs.rm-recursive-root"),
             ("sudo rm -rf /", "fs.rm-recursive-root"),
             ("rm -rf ~", "fs.rm-recursive-root"),
@@ -4828,6 +4896,7 @@ mod tests {
             is_sensitive: &no,
             is_quality_config: &no,
             protected_under: &|_| Vec::new(),
+            dirty_under: &|_| Ok(Vec::new()),
         };
         assert_eq!(g.check("git reset --hard origin/main"), None);
         assert_eq!(
@@ -4952,6 +5021,7 @@ mod tests {
             is_sensitive: &sens,
             is_quality_config: &no,
             protected_under: &|_| Vec::new(),
+            dirty_under: &|_| Ok(Vec::new()),
         };
         assert_eq!(g.check("git reset --hard origin/main && echo ok"), None);
         assert_eq!(

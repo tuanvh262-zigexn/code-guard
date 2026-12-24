@@ -257,6 +257,37 @@ pub fn unstaged_paths(root: &Path, paths: &[String]) -> Result<std::collections:
     Ok(split_z(&git_ok(root, &args)?).into_iter().collect())
 }
 
+/// File đã sửa / chưa commit / chưa track (không tính file bị gitignore) nằm dưới `dir`, đường dẫn
+/// tương đối từ gốc repo `root`.
+pub fn dirty_under(root: &Path, dir: &Path) -> Result<Vec<String>> {
+    let dir = dir.to_string_lossy();
+    let out = git_ok(
+        root,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            &dir,
+        ],
+    )?;
+    // Mỗi mục `XY path`; mục đổi tên có thêm một đường dẫn gốc ngay sau.
+    let mut files = Vec::new();
+    let mut parts = split_z(&out).into_iter();
+    while let Some(e) = parts.next() {
+        if e.len() > 3 {
+            if e.starts_with('R') || e.starts_with('C') {
+                parts.next();
+            }
+            files.push(e[3..].to_string());
+        }
+    }
+    Ok(files)
+}
+
 /// Commit điểm rẽ nhánh của HEAD từ `base` (như `git merge-base base HEAD`).
 pub fn merge_base(root: &Path, base: &str) -> Result<String> {
     if base.starts_with('-') {
